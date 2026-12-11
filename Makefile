@@ -11,7 +11,7 @@ ifeq ($(HAVE_IBVERBS),1)
   LDFLAGS += -libverbs
 endif
 
-SRCS := src/arch.c src/gzla.c src/kfd.c src/hsaco.c src/rdma.c src/engine.c src/gguf.c src/qwen4.c
+SRCS := src/arch.c src/gzla.c src/kfd.c src/hsaco.c src/rdma.c src/engine.c src/gguf.c src/qwen4.c src/server.c
 
 .PHONY: all kernels test clean
 

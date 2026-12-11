@@ -152,6 +152,15 @@ int  gzla_kfd_dispatch_sync(gzla_kfd_t *ctx,
                             uint64_t timeout_us);
 
 /* Async submit (returns signal ptr) + wait helper for pipelined chains */
+int  gzla_kfd_dispatch_ex(gzla_kfd_t *ctx,
+                          uint64_t kernel_object,
+                          uint32_t group_segment_size,
+                          uint32_t private_segment_size,
+                          uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
+                          uint16_t wg_x,   uint16_t wg_y,   uint16_t wg_z,
+                          const void *kernargs, size_t kernargs_size,
+                          bool barrier, bool ring_doorbell,
+                          gzla_amd_signal_t *sig);
 int  gzla_kfd_dispatch_async(gzla_kfd_t *ctx,
                              uint64_t kernel_object,
                              uint32_t group_segment_size,

@@ -533,14 +533,15 @@ void gzla_kfd_close(gzla_kfd_t *ctx) {
     }
 }
 
-int gzla_kfd_dispatch_async(gzla_kfd_t *ctx,
-                            uint64_t kernel_object,
-                            uint32_t group_segment_size,
-                            uint32_t private_segment_size,
-                            uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
-                            uint16_t wg_x,   uint16_t wg_y,   uint16_t wg_z,
-                            const void *kernargs, size_t kernargs_size,
-                            gzla_amd_signal_t *sig) {
+int gzla_kfd_dispatch_ex(gzla_kfd_t *ctx,
+                         uint64_t kernel_object,
+                         uint32_t group_segment_size,
+                         uint32_t private_segment_size,
+                         uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
+                         uint16_t wg_x,   uint16_t wg_y,   uint16_t wg_z,
+                         const void *kernargs, size_t kernargs_size,
+                         bool barrier, bool ring_doorbell,
+                         gzla_amd_signal_t *sig) {
     if (kernargs_size > ctx->kernarg_cap) return -1;
 
     uint64_t idx  = ctx->write_idx++;
@@ -581,18 +582,33 @@ int gzla_kfd_dispatch_async(gzla_kfd_t *ctx,
     pkt->completion_signal    = sig ? (uint64_t)(uintptr_t)sig : 0;
 
     /* Publish header LAST with release semantics so CP sees a complete packet.
-     * GTT unified-memory buffers on gfx1151 require SYSTEM fence scope for
-     * producer->consumer cache coherency between pipelined dispatches. */
-    uint16_t hdr = gzla_aql_header(GZLA_HSA_PKT_TYPE_KERNEL_DISPATCH, true,
-                                   GZLA_HSA_FENCE_SCOPE_SYSTEM,
-                                   GZLA_HSA_FENCE_SCOPE_SYSTEM);
+     * Use AGENT scope for GPU->GPU pipelined ops (keeps activations hot in L2/MALL)
+     * and SYSTEM scope when signaling completion back to the host CPU. */
+    uint16_t scope = sig ? GZLA_HSA_FENCE_SCOPE_SYSTEM : GZLA_HSA_FENCE_SCOPE_AGENT;
+    uint16_t hdr = gzla_aql_header(GZLA_HSA_PKT_TYPE_KERNEL_DISPATCH, barrier,
+                                   scope, scope);
     atomic_store_explicit((_Atomic uint16_t *)&pkt->header, hdr, memory_order_release);
 
-    /* Advance write pointer and ring the MMIO doorbell (ZERO SYSCALLS) */
+    /* Advance write pointer; ring MMIO doorbell on batch boundaries or signal */
     atomic_store_explicit((_Atomic uint64_t *)ctx->wptr, idx + 1, memory_order_release);
-    atomic_thread_fence(memory_order_seq_cst);
-    *ctx->doorbell = idx;
+    if (ring_doorbell || sig || ((idx & 31u) == 31u)) {
+        atomic_thread_fence(memory_order_seq_cst);
+        *ctx->doorbell = idx;
+    }
     return 0;
+}
+
+int gzla_kfd_dispatch_async(gzla_kfd_t *ctx,
+                            uint64_t kernel_object,
+                            uint32_t group_segment_size,
+                            uint32_t private_segment_size,
+                            uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
+                            uint16_t wg_x,   uint16_t wg_y,   uint16_t wg_z,
+                            const void *kernargs, size_t kernargs_size,
+                            gzla_amd_signal_t *sig) {
+    return gzla_kfd_dispatch_ex(ctx, kernel_object, group_segment_size, private_segment_size,
+                                grid_x, grid_y, grid_z, wg_x, wg_y, wg_z,
+                                kernargs, kernargs_size, true, false, sig);
 }
 
 int gzla_kfd_wait_signal(gzla_amd_signal_t *sig, uint64_t timeout_us) {

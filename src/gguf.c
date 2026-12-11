@@ -3,6 +3,7 @@
 
 #include <fcntl.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -439,22 +440,24 @@ size_t gzla_repack_q4_0_bytes(uint64_t n_rows, uint32_t K) {
     return (size_t)n_rows * (size_t)(K / 32) * 20u;
 }
 
-void gzla_repack_q4_0_to_g32(const void *src, uint8_t *dst, uint64_t n_rows, uint32_t K) {
-    uint32_t L = lanes_for_k(K);
-    uint32_t n_sb = K / (L * 32u);
-    size_t src_row_bytes = (size_t)(K / 32u) * 18u;
-    size_t sb_bytes = (size_t)L * 20u;
-    size_t dst_row_bytes = (size_t)n_sb * sb_bytes;
-    const uint8_t *sbase = (const uint8_t *)src;
+typedef struct {
+    const uint8_t *sbase;
+    uint8_t       *dst;
+    uint64_t       r0, r1;
+    uint32_t       L, n_sb;
+    size_t         src_row_bytes, sb_bytes, dst_row_bytes;
+} repack_job_t;
 
-    for (uint64_t r = 0; r < n_rows; r++) {
-        const uint8_t *srow = sbase + r * src_row_bytes;
-        uint8_t *drow = dst + r * dst_row_bytes;
-        for (uint32_t sb = 0; sb < n_sb; sb++) {
-            float   *scales = (float *)(drow + (size_t)sb * sb_bytes);
-            uint8_t *quants = (uint8_t *)(scales + L);
-            for (uint32_t l = 0; l < L; l++) {
-                const uint8_t *blk = srow + (size_t)(sb * L + l) * 18u;
+static void *repack_q4_0_worker(void *arg) {
+    const repack_job_t *j = (const repack_job_t *)arg;
+    for (uint64_t r = j->r0; r < j->r1; r++) {
+        const uint8_t *srow = j->sbase + r * j->src_row_bytes;
+        uint8_t *drow = j->dst + r * j->dst_row_bytes;
+        for (uint32_t sb = 0; sb < j->n_sb; sb++) {
+            float   *scales = (float *)(drow + (size_t)sb * j->sb_bytes);
+            uint8_t *quants = (uint8_t *)(scales + j->L);
+            for (uint32_t l = 0; l < j->L; l++) {
+                const uint8_t *blk = srow + (size_t)(sb * j->L + l) * 18u;
                 uint16_t dh; memcpy(&dh, blk, 2);
                 scales[l] = gzla_fp16_to_f32(dh);
                 const uint8_t *qs = blk + 2;
@@ -470,6 +473,33 @@ void gzla_repack_q4_0_to_g32(const void *src, uint8_t *dst, uint64_t n_rows, uin
             }
         }
     }
+    return NULL;
+}
+
+void gzla_repack_q4_0_to_g32(const void *src, uint8_t *dst, uint64_t n_rows, uint32_t K) {
+    uint32_t L = lanes_for_k(K);
+    uint32_t n_sb = K / (L * 32u);
+    size_t src_row_bytes = (size_t)(K / 32u) * 18u;
+    size_t sb_bytes = (size_t)L * 20u;
+    size_t dst_row_bytes = (size_t)n_sb * sb_bytes;
+    int nt = (n_rows >= 4096) ? 16 : 1;
+    if (nt == 1) {
+        repack_job_t j = { (const uint8_t *)src, dst, 0, n_rows, L, n_sb, src_row_bytes, sb_bytes, dst_row_bytes };
+        repack_q4_0_worker(&j);
+        return;
+    }
+    pthread_t th[16];
+    repack_job_t jobs[16];
+    for (int t = 0; t < nt; t++) {
+        jobs[t] = (repack_job_t){
+            (const uint8_t *)src, dst,
+            (n_rows * (uint64_t)t) / (uint64_t)nt,
+            (n_rows * (uint64_t)(t + 1)) / (uint64_t)nt,
+            L, n_sb, src_row_bytes, sb_bytes, dst_row_bytes
+        };
+        pthread_create(&th[t], NULL, repack_q4_0_worker, &jobs[t]);
+    }
+    for (int t = 0; t < nt; t++) pthread_join(th[t], NULL);
 }
 
 size_t gzla_repack_q4_1_bytes(uint64_t n_rows, uint32_t K) {
@@ -477,23 +507,17 @@ size_t gzla_repack_q4_1_bytes(uint64_t n_rows, uint32_t K) {
     return (size_t)n_rows * (size_t)(K / 32) * 24u;
 }
 
-void gzla_repack_q4_1_to_g32a(const void *src, uint8_t *dst, uint64_t n_rows, uint32_t K) {
-    uint32_t L = lanes_for_k(K);
-    uint32_t n_sb = K / (L * 32u);
-    size_t src_row_bytes = (size_t)(K / 32u) * 20u;
-    size_t sb_bytes = (size_t)L * 24u;
-    size_t dst_row_bytes = (size_t)n_sb * sb_bytes;
-    const uint8_t *sbase = (const uint8_t *)src;
-
-    for (uint64_t r = 0; r < n_rows; r++) {
-        const uint8_t *srow = sbase + r * src_row_bytes;
-        uint8_t *drow = dst + r * dst_row_bytes;
-        for (uint32_t sb = 0; sb < n_sb; sb++) {
-            float   *scales = (float *)(drow + (size_t)sb * sb_bytes);
-            float   *mins   = scales + L;
-            uint8_t *quants = (uint8_t *)(mins + L);
-            for (uint32_t l = 0; l < L; l++) {
-                const uint8_t *blk = srow + (size_t)(sb * L + l) * 20u;
+static void *repack_q4_1_worker(void *arg) {
+    const repack_job_t *j = (const repack_job_t *)arg;
+    for (uint64_t r = j->r0; r < j->r1; r++) {
+        const uint8_t *srow = j->sbase + r * j->src_row_bytes;
+        uint8_t *drow = j->dst + r * j->dst_row_bytes;
+        for (uint32_t sb = 0; sb < j->n_sb; sb++) {
+            float   *scales = (float *)(drow + (size_t)sb * j->sb_bytes);
+            float   *mins   = scales + j->L;
+            uint8_t *quants = (uint8_t *)(mins + j->L);
+            for (uint32_t l = 0; l < j->L; l++) {
+                const uint8_t *blk = srow + (size_t)(sb * j->L + l) * 20u;
                 uint16_t dh, mh;
                 memcpy(&dh, blk, 2); memcpy(&mh, blk + 2, 2);
                 scales[l] = gzla_fp16_to_f32(dh);
@@ -511,6 +535,33 @@ void gzla_repack_q4_1_to_g32a(const void *src, uint8_t *dst, uint64_t n_rows, ui
             }
         }
     }
+    return NULL;
+}
+
+void gzla_repack_q4_1_to_g32a(const void *src, uint8_t *dst, uint64_t n_rows, uint32_t K) {
+    uint32_t L = lanes_for_k(K);
+    uint32_t n_sb = K / (L * 32u);
+    size_t src_row_bytes = (size_t)(K / 32u) * 20u;
+    size_t sb_bytes = (size_t)L * 24u;
+    size_t dst_row_bytes = (size_t)n_sb * sb_bytes;
+    int nt = (n_rows >= 4096) ? 16 : 1;
+    if (nt == 1) {
+        repack_job_t j = { (const uint8_t *)src, dst, 0, n_rows, L, n_sb, src_row_bytes, sb_bytes, dst_row_bytes };
+        repack_q4_1_worker(&j);
+        return;
+    }
+    pthread_t th[16];
+    repack_job_t jobs[16];
+    for (int t = 0; t < nt; t++) {
+        jobs[t] = (repack_job_t){
+            (const uint8_t *)src, dst,
+            (n_rows * (uint64_t)t) / (uint64_t)nt,
+            (n_rows * (uint64_t)(t + 1)) / (uint64_t)nt,
+            L, n_sb, src_row_bytes, sb_bytes, dst_row_bytes
+        };
+        pthread_create(&th[t], NULL, repack_q4_1_worker, &jobs[t]);
+    }
+    for (int t = 0; t < nt; t++) pthread_join(th[t], NULL);
 }
 
 /* GPT-2 byte-level BPE unicode -> raw byte table */
@@ -616,4 +667,14 @@ int gzla_gguf_encode_simple(const gzla_gguf_t *g, const char *text, int32_t *out
     }
     free(enc);
     return ntok;
+}
+
+int32_t gzla_gguf_find_token(const gzla_gguf_t *g, const char *piece) {
+    size_t len = strlen(piece);
+    for (uint32_t id = 0; id < g->n_vocab; id++) {
+        if (g->vocab_lens[id] == len && memcmp(g->vocab_tokens[id], piece, len) == 0) {
+            return (int32_t)id;
+        }
+    }
+    return -1;
 }

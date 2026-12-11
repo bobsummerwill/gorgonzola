@@ -10,6 +10,11 @@ Gorgonzola talks directly to the Linux `amdkfd` kernel driver (`/dev/kfd`), maps
 
 Verified directly on `gfx1151` (`gpu_id=25886`, 40 CUs / 80 SIMDs, 128 GB unified LPDDR5X-8000, KFD ABI v1.23):
 
+- **End-to-End `Qwen4-35B-A3B` (`Q4_0`, 30 GiB, 40L hybrid Gated DeltaNet + QSA + 256-expert MoE + 11.5 GB zero-copy host-mmap PLE):**
+  - **Decode throughput:** **`72.9 tok/s`** (32 tok) / **`72.6 tok/s`** (64 tok) / **`71.6 tok/s`** (128 tok) — **+18–20% faster** than `llama.cpp` HIP (`60.7–61.2 tok/s`) on the same box and GGUF.
+  - **Cold load time:** **`1.42 s`** (16-thread parallel GGUF → wave32 repacker + `clflush`, vs `2.40 s` for `llama.cpp` HIP).
+  - **Correctness:** **`96/96` greedy tokens bit-for-bit identical** to `llama.cpp` HIP across prose and code prompts.
+  - **OpenAI HTTP/1.1 + SSE server (`gorgonzola serve`):** Zero-dependency C11 server (`/health`, `/v1/models`, `/v1/completions`, `/v1/chat/completions` JSON + SSE streaming) delivering **`72.7 tok/s`** completions.
 - **Full 14-op Transformer Decoder Layer + WMMA Prefill GEMM (GPU `/dev/kfd` vs CPU FP32 oracle):**
   - `RoPE + Q/K/V cache update (H=8, HD=128)` — **`cosine = 1.0000000`**
   - `GQA online-softmax attention (SEQ=16)` — **`cosine = 1.0000000`**
@@ -44,7 +49,9 @@ Verified directly on `gfx1151` (`gpu_id=25886`, 40 CUs / 80 SIMDs, 128 GB unifie
 - `src/arch.{h,c}` — Compile-time and runtime profiles for **Ryzen AI Max+ 395 (Strix Halo, `gfx1151`)** and **495 (Gorgon Halo)** (`make TARGET=495`).
 - `src/gzla.{h,c}` & `tools/gzla_pack.py` — Open-source `.gzla` offline wave32-pre-swizzled 4-bit weight format (640 B per 1024 weights = 5.0 bpw; 100% coalesced 32-lane cache-line reads).
 - `src/rdma.{h,c}` — Intel E810-XXVDA2 25GbE SFP28 RoCEv2 (`libibverbs`) transport (auto-detected at build time; clean fallback when `libibverbs` is absent).
-- `src/engine.{h,c}` & `src/main.c` — Hardware verification (`verify`), microbenchmark suite (`bench`), and system inspector (`info`, `rdma`).
+- `src/gguf.{h,c}` & `src/qwen4.{h,c}` — Native GGUF reader, 16-thread parallel wave32 repacker, zero-copy mmap PLE table, and full 40-layer `Qwen4-35B-A3B` runner with GPU argmax.
+- `src/server.{h,c}` — Zero-dependency C11 OpenAI-compatible HTTP/1.1 + SSE streaming server (`serve`).
+- `src/engine.{h,c}` & `src/main.c` — Hardware verification (`verify`), microbenchmark suite (`bench`), CLI runner (`run`), HTTP server (`serve`), and system inspector (`info`, `rdma`).
 - `kernels/*.cl` & `kernels/build_kernels.sh` — Native RDNA 3.5+ OpenCL-C kernels using `__builtin_amdgcn_*` intrinsics (`ds_bpermute`, `v_rsq_f32`, `v_exp_f32`), compiled with `-nogpulib` and linked with `ld.lld`.
 - `tests/` — C unit tests (`test_unit.c`) and Python `.gzla` packer round-trip tests (`test_pack.py`).
 
@@ -61,6 +68,8 @@ make kernels
 # Run on Strix Halo (395) or Gorgon Halo (495) hardware
 ./build/gorgonzola verify
 ./build/gorgonzola bench
+./build/gorgonzola run /path/to/Qwen4-35B-A3B-Q4_0.gguf "The capital of France is" 64
+./build/gorgonzola serve /path/to/Qwen4-35B-A3B-Q4_0.gguf 8080 0.0.0.0
 
 # Target Gorgon Halo (495) compile-time profile
 make clean all TARGET=495

@@ -77,24 +77,34 @@ typedef struct {
     gzla_hsaco_t  mod_qwen4;
     gzla_hsaco_t  mod_swiglu;
     gzla_kernel_t k_gemv_q4_scaled;
+    gzla_kernel_t k_gemv_q4_smallm;
     gzla_kernel_t k_gemv_q4_k256;
     gzla_kernel_t k_gemv_q4_k512;
     gzla_kernel_t k_gemv_q4a_scaled;
+    gzla_kernel_t k_gemv_q4a_smallm;
     gzla_kernel_t k_gemv_q4a_k512;
     gzla_kernel_t k_gemv_f32;
     gzla_kernel_t k_gemv_q6k;
+    gzla_kernel_t k_argmax1;
+    gzla_kernel_t k_argmax2;
     gzla_kernel_t k_moe_topk;
+    gzla_kernel_t k_moe_topk_shexp;
+    gzla_kernel_t k_sh_gate_up;
     gzla_kernel_t k_moe_gate_up;
     gzla_kernel_t k_moe_down_red;
     gzla_kernel_t k_moe_down_red_q4;
     gzla_kernel_t k_hc_norm;
     gzla_kernel_t k_silu;
     gzla_kernel_t k_hc_pre_mix;
+    gzla_kernel_t k_hc_up_gate_mean;
     gzla_kernel_t k_hc_post;
+    gzla_kernel_t k_hc_post_norm;
     gzla_kernel_t k_gdn_conv;
     gzla_kernel_t k_gdn_l2;
+    gzla_kernel_t k_gdn_conv_l2;
     gzla_kernel_t k_gdn_bg;
     gzla_kernel_t k_gdn_rec;
+    gzla_kernel_t k_gdn_rec_fused;
     gzla_kernel_t k_gdn_norm;
     gzla_kernel_t k_qsa_rope;
     gzla_kernel_t k_qsa_attn;
@@ -152,6 +162,9 @@ typedef struct {
     gzla_kfd_buf_t b_sh_act;     /* [512] */
     gzla_kfd_buf_t b_sh_down;    /* [2048] */
     gzla_kfd_buf_t b_logits;     /* [vocab_size] */
+    gzla_kfd_buf_t b_arg_val;    /* [128] */
+    gzla_kfd_buf_t b_arg_idx;    /* [128] */
+    gzla_kfd_buf_t b_arg_out;    /* [1] int32 */
 
     /* Token history for PLE n-gram hashing */
     int32_t *tok_hist;
@@ -164,5 +177,7 @@ void gzla_qwen4_reset(gzla_qwen4_t *m);
 
 /* Run 1 token through all 40 layers + LM head; returns logits pointer (vocab_size floats) */
 const float *gzla_qwen4_forward(gzla_qwen4_t *m, int32_t token_id, bool compute_logits);
+/* Run 1 token through all 40 layers + LM head + GPU argmax; returns next token_id (-1 on err) */
+int32_t gzla_qwen4_forward_argmax(gzla_qwen4_t *m, int32_t token_id);
 
 #endif /* GORGONZOLA_QWEN4_H */

@@ -2,6 +2,7 @@
  * Gorgonzola native RDNA 3.5 (gfx1151, -nogpulib) kernels for Qwen4-35B-A3B.
  * Zero ROCm/HIP/Vulkan runtime dependencies.
  */
+#pragma OPENCL EXTENSION cl_khr_fp16 : enable
 
 static __attribute__((always_inline)) float fast_exp(float x) {
     return __builtin_amdgcn_exp2f(x * 1.4426950408889634f);
@@ -105,36 +106,91 @@ static __attribute__((always_inline)) float sum_f4(float4 v) {
     return (v.x + v.y) + (v.z + v.w);
 }
 
-/* 1. Scaled Q4_G32 GEMV (K multiple of 1024, 4 rows/WG, wg_x=128) */
+/* 1. High-BW Scaled Q4_G32 GEMV (K multiple of 1024, 2 rows/wave, 16 rows/WG, wg_x=256, LDS x cache) */
+static __attribute__((always_inline)) float dot_u32_s4_lds(unsigned int w, local const float *xp) {
+    float acc = (float)(int)__builtin_amdgcn_sbfe(w,  0u, 4u) * xp[0];
+    acc = fma((float)(int)__builtin_amdgcn_sbfe(w,  4u, 4u), xp[1], acc);
+    acc = fma((float)(int)__builtin_amdgcn_sbfe(w,  8u, 4u), xp[2], acc);
+    acc = fma((float)(int)__builtin_amdgcn_sbfe(w, 12u, 4u), xp[3], acc);
+    acc = fma((float)(int)__builtin_amdgcn_sbfe(w, 16u, 4u), xp[4], acc);
+    acc = fma((float)(int)__builtin_amdgcn_sbfe(w, 20u, 4u), xp[5], acc);
+    acc = fma((float)(int)__builtin_amdgcn_sbfe(w, 24u, 4u), xp[6], acc);
+    acc = fma((float)(int)__builtin_amdgcn_sbfe(w, 28u, 4u), xp[7], acc);
+    return acc;
+}
+
+static __attribute__((always_inline)) float dot_u32_u4_lds(unsigned int w, local const float *xp) {
+    float acc = (float)__builtin_amdgcn_ubfe(w,  0u, 4u) * xp[0];
+    acc = fma((float)__builtin_amdgcn_ubfe(w,  4u, 4u), xp[1], acc);
+    acc = fma((float)__builtin_amdgcn_ubfe(w,  8u, 4u), xp[2], acc);
+    acc = fma((float)__builtin_amdgcn_ubfe(w, 12u, 4u), xp[3], acc);
+    acc = fma((float)__builtin_amdgcn_ubfe(w, 16u, 4u), xp[4], acc);
+    acc = fma((float)__builtin_amdgcn_ubfe(w, 20u, 4u), xp[5], acc);
+    acc = fma((float)__builtin_amdgcn_ubfe(w, 24u, 4u), xp[6], acc);
+    acc = fma((float)__builtin_amdgcn_ubfe(w, 28u, 4u), xp[7], acc);
+    return acc;
+}
+
 kernel void gemv_q4_scaled(global const unsigned char *restrict w_q4,
                            global const float4 *restrict x,
                            global float *restrict y,
                            unsigned int M,
                            unsigned int K,
                            float scale_out) {
+    local float x_lds[32][33];
     unsigned int tid     = __builtin_amdgcn_workitem_id_x();
     unsigned int wave_id = tid >> 5;
     unsigned int lane    = tid & 31u;
-    unsigned int row     = __builtin_amdgcn_workgroup_id_x() * 4u + wave_id;
-    if (row >= M) return;
+    unsigned int row0    = (__builtin_amdgcn_workgroup_id_x() * 8u + wave_id) * 2u;
+    unsigned int valid0  = (row0 < M);
+    unsigned int valid1  = (row0 + 1u < M);
 
     unsigned int n_sb = K >> 10;
-    global const unsigned char *rp = w_q4 + (unsigned long)row * (unsigned long)n_sb * 640ul;
+    unsigned long row_stride = (unsigned long)n_sb * 640ul;
+    global const unsigned char *rp0 = w_q4 + (unsigned long)(valid0 ? row0 : 0u) * row_stride;
+    global const unsigned char *rp1 = w_q4 + (unsigned long)(valid1 ? (row0 + 1u) : 0u) * row_stride;
 
-    float acc = 0.0f;
+    unsigned int dst_lane = tid >> 3;
+    unsigned int dst_off  = (tid & 7u) * 4u;
+
+    float acc0 = 0.0f, acc1 = 0.0f;
     for (unsigned int sb = 0; sb < n_sb; sb++) {
-        global const unsigned char *sbp = rp + (unsigned long)sb * 640ul;
-        float s = ((global const float *)sbp)[lane];
-        uint4 q = ((global const uint4 *)(sbp + 128u))[lane];
-        global const float4 *xp = x + (unsigned long)sb * 256ul + (unsigned long)lane * 8ul;
-        float d = dot_u32_s4(q.x, xp[0], xp[1])
-                + dot_u32_s4(q.y, xp[2], xp[3])
-                + dot_u32_s4(q.z, xp[4], xp[5])
-                + dot_u32_s4(q.w, xp[6], xp[7]);
-        acc = fma(d, s, acc);
+        float4 xv = x[(unsigned long)sb * 256ul + tid];
+        x_lds[dst_lane][dst_off + 0u] = xv.x;
+        x_lds[dst_lane][dst_off + 1u] = xv.y;
+        x_lds[dst_lane][dst_off + 2u] = xv.z;
+        x_lds[dst_lane][dst_off + 3u] = xv.w;
+        __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+        __builtin_amdgcn_s_barrier();
+
+        local const float *xp = &x_lds[lane][0];
+        if (valid0) {
+            global const unsigned char *sb0 = rp0 + (unsigned long)sb * 640ul;
+            float s0 = ((global const float *)sb0)[lane];
+            uint4 q0 = ((global const uint4 *)(sb0 + 128u))[lane];
+            float d0 = dot_u32_s4_lds(q0.x, xp +  0u) + dot_u32_s4_lds(q0.y, xp +  8u)
+                     + dot_u32_s4_lds(q0.z, xp + 16u) + dot_u32_s4_lds(q0.w, xp + 24u);
+            acc0 = fma(d0, s0, acc0);
+        }
+        if (valid1) {
+            global const unsigned char *sb1 = rp1 + (unsigned long)sb * 640ul;
+            float s1 = ((global const float *)sb1)[lane];
+            uint4 q1 = ((global const uint4 *)(sb1 + 128u))[lane];
+            float d1 = dot_u32_s4_lds(q1.x, xp +  0u) + dot_u32_s4_lds(q1.y, xp +  8u)
+                     + dot_u32_s4_lds(q1.z, xp + 16u) + dot_u32_s4_lds(q1.w, xp + 24u);
+            acc1 = fma(d1, s1, acc1);
+        }
+        __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+        __builtin_amdgcn_s_barrier();
     }
-    float total = wave32_sum(acc);
-    if (lane == 0u) y[row] = total * scale_out;
+    if (valid0) {
+        float t0 = wave32_sum(acc0);
+        if (lane == 0u) y[row0] = t0 * scale_out;
+    }
+    if (valid1) {
+        float t1 = wave32_sum(acc1);
+        if (lane == 0u) y[row0 + 1u] = t1 * scale_out;
+    }
 }
 
 /* 2. Q4_G32 GEMV for K=256 (L=8 lanes/row, 4 rows/wave32, 16 rows/WG, wg_x=128) */
@@ -183,8 +239,131 @@ kernel void gemv_q4_k512(global const unsigned char *restrict w_q4,
     if (lane16 == 0u) y[row] = total;
 }
 
-/* 3. Scaled Q4A_G32 (Q4_1 asymmetric) GEMV (K multiple of 1024, 4 rows/WG, wg_x=128) */
+/* 3. High-BW Scaled Q4A_G32 (Q4_1) GEMV (K multiple of 1024, 2 rows/wave, 16 rows/WG, wg_x=256, LDS x cache) */
 kernel void gemv_q4a_scaled(global const unsigned char *restrict w_q4a,
+                            global const float4 *restrict x,
+                            global float *restrict y,
+                            unsigned int M,
+                            unsigned int K,
+                            float scale_out) {
+    local float x_lds[32][33];
+    unsigned int tid     = __builtin_amdgcn_workitem_id_x();
+    unsigned int wave_id = tid >> 5;
+    unsigned int lane    = tid & 31u;
+    unsigned int row0    = (__builtin_amdgcn_workgroup_id_x() * 8u + wave_id) * 2u;
+    unsigned int valid0  = (row0 < M);
+    unsigned int valid1  = (row0 + 1u < M);
+
+    unsigned int n_sb = K >> 10;
+    unsigned long row_stride = (unsigned long)n_sb * 768ul;
+    global const unsigned char *rp0 = w_q4a + (unsigned long)(valid0 ? row0 : 0u) * row_stride;
+    global const unsigned char *rp1 = w_q4a + (unsigned long)(valid1 ? (row0 + 1u) : 0u) * row_stride;
+
+    unsigned int dst_lane = tid >> 3;
+    unsigned int dst_off  = (tid & 7u) * 4u;
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (unsigned int sb = 0; sb < n_sb; sb++) {
+        float4 xv = x[(unsigned long)sb * 256ul + tid];
+        x_lds[dst_lane][dst_off + 0u] = xv.x;
+        x_lds[dst_lane][dst_off + 1u] = xv.y;
+        x_lds[dst_lane][dst_off + 2u] = xv.z;
+        x_lds[dst_lane][dst_off + 3u] = xv.w;
+        __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+        __builtin_amdgcn_s_barrier();
+
+        local const float *xp = &x_lds[lane][0];
+        float xs = 0.0f;
+        for (unsigned int i = 0; i < 32u; i++) xs += xp[i];
+        if (valid0) {
+            global const unsigned char *sb0 = rp0 + (unsigned long)sb * 768ul;
+            float s0 = ((global const float *)sb0)[lane];
+            float m0 = ((global const float *)(sb0 + 128u))[lane];
+            uint4 q0 = ((global const uint4 *)(sb0 + 256u))[lane];
+            float d0 = dot_u32_u4_lds(q0.x, xp +  0u) + dot_u32_u4_lds(q0.y, xp +  8u)
+                     + dot_u32_u4_lds(q0.z, xp + 16u) + dot_u32_u4_lds(q0.w, xp + 24u);
+            acc0 = fma(d0, s0, fma(xs, m0, acc0));
+        }
+        if (valid1) {
+            global const unsigned char *sb1 = rp1 + (unsigned long)sb * 768ul;
+            float s1 = ((global const float *)sb1)[lane];
+            float m1 = ((global const float *)(sb1 + 128u))[lane];
+            uint4 q1 = ((global const uint4 *)(sb1 + 256u))[lane];
+            float d1 = dot_u32_u4_lds(q1.x, xp +  0u) + dot_u32_u4_lds(q1.y, xp +  8u)
+                     + dot_u32_u4_lds(q1.z, xp + 16u) + dot_u32_u4_lds(q1.w, xp + 24u);
+            acc1 = fma(d1, s1, fma(xs, m1, acc1));
+        }
+        __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+        __builtin_amdgcn_s_barrier();
+    }
+    if (valid0) {
+        float t0 = wave32_sum(acc0);
+        if (lane == 0u) y[row0] = t0 * scale_out;
+    }
+    if (valid1) {
+        float t1 = wave32_sum(acc1);
+        if (lane == 0u) y[row0 + 1u] = t1 * scale_out;
+    }
+}
+
+/* 4. Q4A_G32 (Q4_1) GEMV for K=512 (L=16 lanes/row, 2 rows/wave32, 8 rows/WG, wg_x=128) */
+kernel void gemv_q4a_k512(global const unsigned char *restrict w_q4a,
+                          global const float4 *restrict x,
+                          global float *restrict y,
+                          unsigned int M) {
+    unsigned int tid    = __builtin_amdgcn_workitem_id_x();
+    unsigned int sub    = tid >> 4;   /* 0..7 */
+    unsigned int lane16 = tid & 15u;  /* 0..15 */
+    unsigned int row    = __builtin_amdgcn_workgroup_id_x() * 8u + sub;
+    if (row >= M) return;
+
+    global const unsigned char *rp = w_q4a + (unsigned long)row * 384ul;
+    float s = ((global const float *)rp)[lane16];
+    float m = ((global const float *)(rp + 64u))[lane16];
+    uint4 q = ((global const uint4 *)(rp + 128u))[lane16];
+    global const float4 *xp = x + (unsigned long)lane16 * 8ul;
+    float4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+    float4 x4 = xp[4], x5 = xp[5], x6 = xp[6], x7 = xp[7];
+    float d = dot_u32_u4(q.x, x0, x1) + dot_u32_u4(q.y, x2, x3)
+            + dot_u32_u4(q.z, x4, x5) + dot_u32_u4(q.w, x6, x7);
+    float xs = sum_f4(x0) + sum_f4(x1) + sum_f4(x2) + sum_f4(x3)
+             + sum_f4(x4) + sum_f4(x5) + sum_f4(x6) + sum_f4(x7);
+    float total = wave16_sum(fma(d, s, xs * m));
+    if (lane16 == 0u) y[row] = total;
+}
+
+/* 1b. Small-M Q4_G32 GEMV (0 LDS, 0 barriers, 4 rows/WG, wg_x=128 -> x hot in L1/L2, saturates 40 CUs) */
+kernel void gemv_q4_smallm(global const unsigned char *restrict w_q4,
+                           global const float4 *restrict x,
+                           global float *restrict y,
+                           unsigned int M,
+                           unsigned int K,
+                           float scale_out) {
+    unsigned int tid     = __builtin_amdgcn_workitem_id_x();
+    unsigned int wave_id = tid >> 5;
+    unsigned int lane    = tid & 31u;
+    unsigned int row     = __builtin_amdgcn_workgroup_id_x() * 4u + wave_id;
+    if (row >= M) return;
+
+    unsigned int n_sb = K >> 10;
+    global const unsigned char *rp = w_q4 + (unsigned long)row * (unsigned long)n_sb * 640ul;
+
+    float acc = 0.0f;
+    for (unsigned int sb = 0; sb < n_sb; sb++) {
+        global const unsigned char *sbp = rp + (unsigned long)sb * 640ul;
+        float s = ((global const float *)sbp)[lane];
+        uint4 q = ((global const uint4 *)(sbp + 128u))[lane];
+        global const float4 *xp = x + (unsigned long)sb * 256ul + (unsigned long)lane * 8ul;
+        float d = dot_u32_s4(q.x, xp[0], xp[1]) + dot_u32_s4(q.y, xp[2], xp[3])
+                + dot_u32_s4(q.z, xp[4], xp[5]) + dot_u32_s4(q.w, xp[6], xp[7]);
+        acc = fma(d, s, acc);
+    }
+    float total = wave32_sum(acc);
+    if (lane == 0u) y[row] = total * scale_out;
+}
+
+/* 3b. Small-M Q4A_G32 (Q4_1) GEMV (0 LDS, 0 barriers, 4 rows/WG, wg_x=128) */
+kernel void gemv_q4a_smallm(global const unsigned char *restrict w_q4a,
                             global const float4 *restrict x,
                             global float *restrict y,
                             unsigned int M,
@@ -218,33 +397,7 @@ kernel void gemv_q4a_scaled(global const unsigned char *restrict w_q4a,
     if (lane == 0u) y[row] = total * scale_out;
 }
 
-/* 4. Q4A_G32 (Q4_1) GEMV for K=512 (L=16 lanes/row, 2 rows/wave32, 8 rows/WG, wg_x=128) */
-kernel void gemv_q4a_k512(global const unsigned char *restrict w_q4a,
-                          global const float4 *restrict x,
-                          global float *restrict y,
-                          unsigned int M) {
-    unsigned int tid    = __builtin_amdgcn_workitem_id_x();
-    unsigned int sub    = tid >> 4;   /* 0..7 */
-    unsigned int lane16 = tid & 15u;  /* 0..15 */
-    unsigned int row    = __builtin_amdgcn_workgroup_id_x() * 8u + sub;
-    if (row >= M) return;
-
-    global const unsigned char *rp = w_q4a + (unsigned long)row * 384ul;
-    float s = ((global const float *)rp)[lane16];
-    float m = ((global const float *)(rp + 64u))[lane16];
-    uint4 q = ((global const uint4 *)(rp + 128u))[lane16];
-    global const float4 *xp = x + (unsigned long)lane16 * 8ul;
-    float4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
-    float4 x4 = xp[4], x5 = xp[5], x6 = xp[6], x7 = xp[7];
-    float d = dot_u32_u4(q.x, x0, x1) + dot_u32_u4(q.y, x2, x3)
-            + dot_u32_u4(q.z, x4, x5) + dot_u32_u4(q.w, x6, x7);
-    float xs = sum_f4(x0) + sum_f4(x1) + sum_f4(x2) + sum_f4(x3)
-             + sum_f4(x4) + sum_f4(x5) + sum_f4(x6) + sum_f4(x7);
-    float total = wave16_sum(fma(d, s, xs * m));
-    if (lane16 == 0u) y[row] = total;
-}
-
-/* 5. F32 GEMV (K multiple of 128, 4 rows/WG, wg_x=128) */
+/* 5. High-BW F32 GEMV (0 LDS, 2 rows/wave, 8 rows/WG, wg_x=128 -> x hits L1/L2, 2x ILP) */
 kernel void gemv_f32(global const float4 *restrict w,
                      global const float4 *restrict x,
                      global float *restrict y,
@@ -253,22 +406,29 @@ kernel void gemv_f32(global const float4 *restrict w,
     unsigned int tid     = __builtin_amdgcn_workitem_id_x();
     unsigned int wave_id = tid >> 5;
     unsigned int lane    = tid & 31u;
-    unsigned int row     = __builtin_amdgcn_workgroup_id_x() * 4u + wave_id;
-    if (row >= M) return;
+    unsigned int row0    = (__builtin_amdgcn_workgroup_id_x() * 4u + wave_id) * 2u;
+    if (row0 >= M) return;
+    unsigned int valid1  = (row0 + 1u < M);
 
     unsigned int k4 = K >> 2;
-    global const float4 *wr = w + (unsigned long)row * k4;
-    float acc = 0.0f;
+    global const float4 *wr0 = w + (unsigned long)row0 * k4;
+    global const float4 *wr1 = w + (unsigned long)(valid1 ? (row0 + 1u) : row0) * k4;
+    float acc0 = 0.0f, acc1 = 0.0f;
     for (unsigned int i = lane; i < k4; i += 32u) {
-        float4 wv = wr[i];
-        float4 xv = x[i];
-        acc = fma(wv.x, xv.x, acc);
-        acc = fma(wv.y, xv.y, acc);
-        acc = fma(wv.z, xv.z, acc);
-        acc = fma(wv.w, xv.w, acc);
+        float4 xv  = x[i];
+        float4 wv0 = wr0[i];
+        acc0 = fma(wv0.x, xv.x, fma(wv0.y, xv.y, fma(wv0.z, xv.z, fma(wv0.w, xv.w, acc0))));
+        if (valid1) {
+            float4 wv1 = wr1[i];
+            acc1 = fma(wv1.x, xv.x, fma(wv1.y, xv.y, fma(wv1.z, xv.z, fma(wv1.w, xv.w, acc1))));
+        }
     }
-    float total = wave32_sum(acc);
-    if (lane == 0u) y[row] = total;
+    float t0 = wave32_sum(acc0);
+    if (lane == 0u) y[row0] = t0;
+    if (valid1) {
+        float t1 = wave32_sum(acc1);
+        if (lane == 0u) y[row0 + 1u] = t1;
+    }
 }
 
 /* 6. Exact GGUF Q6_K GEMV (K multiple of 256, 4 rows/WG, wg_x=128) for LM head */
@@ -290,8 +450,7 @@ kernel void gemv_q6k(global const unsigned char *restrict w_q6k,
     float acc = 0.0f;
     for (unsigned int b = 0; b < nb; b++) {
         global const unsigned char *blk = rp + (unsigned long)b * 210ul;
-        unsigned short dh = (unsigned short)blk[208] | ((unsigned short)blk[209] << 8);
-        float d = fp16_to_f32(dh);
+        float d = (float)(*(global const half *)(blk + 208));
         global const signed char *sc = (global const signed char *)(blk + 192);
         global const float *xb = x + (unsigned long)b * 256ul;
 
@@ -328,6 +487,62 @@ kernel void gemv_q6k(global const unsigned char *restrict w_q6k,
     }
     float total = wave32_sum(acc);
     if (l == 0u) y[row] = total;
+}
+
+/* 6b. GPU Argmax Stage 1 (128 WGs x 256 threads -> 128 partial (val, idx) pairs in MALL) */
+kernel void argmax_stage1(global const float *restrict logits,
+                          global float *restrict part_val,
+                          global unsigned int *restrict part_idx,
+                          unsigned int N) {
+    local float        s_val[8];
+    local unsigned int s_idx[8];
+    unsigned int wg      = __builtin_amdgcn_workgroup_id_x();
+    unsigned int tid     = __builtin_amdgcn_workitem_id_x();
+    unsigned int wave_id = tid >> 5;
+    unsigned int lane    = tid & 31u;
+    unsigned int stride  = 128u * 256u; /* 32768 */
+
+    float best_v = -1e30f;
+    unsigned int best_i = 0u;
+    for (unsigned int i = wg * 256u + tid; i < N; i += stride) {
+        float v = logits[i];
+        if (v > best_v) { best_v = v; best_i = i; }
+    }
+    float wmax = wave32_max(best_v);
+    unsigned int mask = (unsigned int)__builtin_amdgcn_ballot_w32(best_v == wmax);
+    unsigned int win_lane = (unsigned int)__builtin_ctz(mask);
+    unsigned int widx = (unsigned int)__builtin_amdgcn_ds_bpermute((int)(win_lane * 4u), (int)best_i);
+    if (lane == 0u) { s_val[wave_id] = wmax; s_idx[wave_id] = widx; }
+    __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+    __builtin_amdgcn_s_barrier();
+    if (tid == 0u) {
+        float bv = s_val[0]; unsigned int bi = s_idx[0];
+        for (unsigned int w = 1u; w < 8u; w++) {
+            if (s_val[w] > bv || (s_val[w] == bv && s_idx[w] < bi)) { bv = s_val[w]; bi = s_idx[w]; }
+        }
+        part_val[wg] = bv;
+        part_idx[wg] = bi;
+    }
+}
+
+/* 6c. GPU Argmax Stage 2 (1 WG x 32 threads reduces 128 partials -> 1 token ID) */
+kernel void argmax_stage2(global const float *restrict part_val,
+                          global const unsigned int *restrict part_idx,
+                          global int *restrict out_tok,
+                          unsigned int M) {
+    unsigned int lane = __builtin_amdgcn_workitem_id_x();
+    float best_v = -1e30f;
+    unsigned int best_i = 0u;
+    for (unsigned int i = lane; i < M; i += 32u) {
+        float v = part_val[i];
+        unsigned int idx = part_idx[i];
+        if (v > best_v || (v == best_v && idx < best_i)) { best_v = v; best_i = idx; }
+    }
+    float gmax = wave32_max(best_v);
+    unsigned int mask = (unsigned int)__builtin_amdgcn_ballot_w32(best_v == gmax);
+    unsigned int win_lane = (unsigned int)__builtin_ctz(mask);
+    unsigned int widx = (unsigned int)__builtin_amdgcn_ds_bpermute((int)(win_lane * 4u), (int)best_i);
+    if (lane == 0u) out_tok[0] = (int)widx;
 }
 
 /* 7. MoE Router Softmax + Top-K + Renorm + Shared Expert Sigmoid Gate (1 WG, wg_x=32) */
@@ -386,8 +601,148 @@ kernel void moe_topk_softmax(global const float *restrict router_logits,
     }
 }
 
-/* 8. FUSED 8-Expert MoE Gate + Up + SwiGLU (Q4_G32, K=2048, F=512)
- * Grid: grid_x = ((F+3)/4)*128, grid_y = top_k (8), wg_x = 128 */
+/* 7b. FUSED Shared-Expert Gate Dot + Parallel Wave32 Register Top-K Softmax (0 LDS, 0 barriers, wg_x=32) */
+kernel void moe_topk_softmax_shexp(global const float *restrict router_logits,
+                                   global const float4 *restrict w_sh_gate,
+                                   global const float4 *restrict x,
+                                   global unsigned int *restrict exp_ids,
+                                   global float *restrict exp_weights,
+                                   global float *restrict sh_gate_out,
+                                   unsigned int n_exp,
+                                   unsigned int top_k,
+                                   unsigned int K) {
+    unsigned int lane = __builtin_amdgcn_workitem_id_x() & 31u;
+
+    /* Compute shared-expert gate logit inline (eliminates 1-wave GEMV dispatch) */
+    unsigned int k4 = K >> 2;
+    float sh_acc = 0.0f;
+    for (unsigned int i = lane; i < k4; i += 32u) {
+        float4 wv = w_sh_gate[i];
+        float4 xv = x[i];
+        sh_acc = fma(wv.x, xv.x, fma(wv.y, xv.y, fma(wv.z, xv.z, fma(wv.w, xv.w, sh_acc))));
+    }
+    float sh_logit = wave32_sum(sh_acc);
+
+    /* Load 8 router logits/lane into registers (n_exp = 256) */
+    float p[8];
+    float lmax = -1e30f;
+    #pragma unroll
+    for (unsigned int j = 0; j < 8u; j++) {
+        unsigned int idx = lane + j * 32u;
+        float v = (idx < n_exp) ? router_logits[idx] : -1e30f;
+        p[j] = v;
+        if (v > lmax) lmax = v;
+    }
+    float gmax = wave32_max(lmax);
+
+    float lsum = 0.0f;
+    #pragma unroll
+    for (unsigned int j = 0; j < 8u; j++) {
+        unsigned int idx = lane + j * 32u;
+        float e = (idx < n_exp) ? fast_exp(p[j] - gmax) : 0.0f;
+        p[j] = e;
+        lsum += e;
+    }
+    float inv_sum = 1.0f / wave32_sum(lsum);
+    #pragma unroll
+    for (unsigned int j = 0; j < 8u; j++) p[j] *= inv_sum;
+
+    /* Parallel wave32 top-K in registers (32x faster than serial lane-0 scan) */
+    float top_w[8];
+    unsigned int top_i[8];
+    float wsum = 0.0f;
+    for (unsigned int k = 0; k < top_k; k++) {
+        float lv = -1.0f;
+        unsigned int lj = 0u;
+        #pragma unroll
+        for (unsigned int j = 0; j < 8u; j++) {
+            if (p[j] > lv) { lv = p[j]; lj = j; }
+        }
+        float gv = wave32_max(lv);
+        unsigned int mask = (unsigned int)__builtin_amdgcn_ballot_w32(lv == gv);
+        unsigned int win_lane = (unsigned int)__builtin_ctz(mask);
+        unsigned int my_idx = lane + lj * 32u;
+        unsigned int win_idx = (unsigned int)__builtin_amdgcn_ds_bpermute((int)(win_lane * 4u), (int)my_idx);
+        if (lane == win_lane) {
+            #pragma unroll
+            for (unsigned int j = 0; j < 8u; j++) {
+                if (j == lj) p[j] = -2.0f;
+            }
+        }
+        top_i[k] = win_idx;
+        top_w[k] = gv;
+        wsum += gv;
+    }
+    if (lane == 0u) {
+        float inv_w = (wsum > 0.0f) ? (1.0f / wsum) : 1.0f;
+        for (unsigned int k = 0; k < top_k; k++) {
+            exp_ids[k] = top_i[k];
+            exp_weights[k] = top_w[k] * inv_w;
+        }
+        sh_gate_out[0] = fast_sigmoid(sh_logit);
+    }
+}
+
+/* 7c. FUSED Shared-Expert Gate + Up + SwiGLU (Q4_G32, K multiple of 1024, 8 rows/WG, wg_x=256, LDS x cache) */
+kernel void sh_gate_up_swiglu_q4(global const unsigned char *restrict w_gate,
+                                 global const unsigned char *restrict w_up,
+                                 global const float4 *restrict x,
+                                 global float *restrict act_out,
+                                 unsigned int F,
+                                 unsigned int K) {
+    local float x_lds[32][33];
+    unsigned int tid     = __builtin_amdgcn_workitem_id_x();
+    unsigned int wave_id = tid >> 5;
+    unsigned int lane    = tid & 31u;
+    unsigned int row     = __builtin_amdgcn_workgroup_id_x() * 8u + wave_id;
+    unsigned int valid   = (row < F);
+
+    unsigned int n_sb = K >> 10;
+    unsigned long row_bytes = (unsigned long)n_sb * 640ul;
+    global const unsigned char *rg = w_gate + (unsigned long)(valid ? row : 0u) * row_bytes;
+    global const unsigned char *ru = w_up   + (unsigned long)(valid ? row : 0u) * row_bytes;
+
+    unsigned int dst_lane = tid >> 3;
+    unsigned int dst_off  = (tid & 7u) * 4u;
+
+    float ag = 0.0f, au = 0.0f;
+    for (unsigned int sb = 0; sb < n_sb; sb++) {
+        float4 xv = x[(unsigned long)sb * 256ul + tid];
+        x_lds[dst_lane][dst_off + 0u] = xv.x;
+        x_lds[dst_lane][dst_off + 1u] = xv.y;
+        x_lds[dst_lane][dst_off + 2u] = xv.z;
+        x_lds[dst_lane][dst_off + 3u] = xv.w;
+        __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+        __builtin_amdgcn_s_barrier();
+
+        if (valid) {
+            local const float *xp = &x_lds[lane][0];
+            global const unsigned char *sbg = rg + (unsigned long)sb * 640ul;
+            float sg = ((global const float *)sbg)[lane];
+            uint4 qg = ((global const uint4 *)(sbg + 128u))[lane];
+            float dg = dot_u32_s4_lds(qg.x, xp +  0u) + dot_u32_s4_lds(qg.y, xp +  8u)
+                     + dot_u32_s4_lds(qg.z, xp + 16u) + dot_u32_s4_lds(qg.w, xp + 24u);
+            ag = fma(dg, sg, ag);
+
+            global const unsigned char *sbu = ru + (unsigned long)sb * 640ul;
+            float su = ((global const float *)sbu)[lane];
+            uint4 qu = ((global const uint4 *)(sbu + 128u))[lane];
+            float du = dot_u32_s4_lds(qu.x, xp +  0u) + dot_u32_s4_lds(qu.y, xp +  8u)
+                     + dot_u32_s4_lds(qu.z, xp + 16u) + dot_u32_s4_lds(qu.w, xp + 24u);
+            au = fma(du, su, au);
+        }
+        __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+        __builtin_amdgcn_s_barrier();
+    }
+    if (valid) {
+        float tg = wave32_sum(ag);
+        float tu = wave32_sum(au);
+        if (lane == 0u) act_out[row] = fast_silu(tg) * tu;
+    }
+}
+
+/* 8. High-Occupancy FUSED 8-Expert MoE Gate + Up + SwiGLU (Q4_G32, K=2048, F=512, 0 LDS, 0 barriers, 8 rows/WG, wg_x=128)
+ * Grid: grid_x = ((F+7)/8)*128, grid_y = top_k (8), wg_x = 128 (2 rows/wave -> 4x weight reuse per x load) */
 kernel void moe_gate_up_swiglu_q4(global const unsigned char *restrict w_gate_exps,
                                   global const unsigned char *restrict w_up_exps,
                                   global const float4 *restrict x,
@@ -398,46 +753,61 @@ kernel void moe_gate_up_swiglu_q4(global const unsigned char *restrict w_gate_ex
     unsigned int tid     = __builtin_amdgcn_workitem_id_x();
     unsigned int wave_id = tid >> 5;
     unsigned int lane    = tid & 31u;
-    unsigned int row     = __builtin_amdgcn_workgroup_id_x() * 4u + wave_id;
+    unsigned int row0    = (__builtin_amdgcn_workgroup_id_x() * 4u + wave_id) * 2u;
     unsigned int k_idx   = __builtin_amdgcn_workgroup_id_y();
-    if (row >= F) return;
+    if (row0 >= F) return;
+    unsigned int valid1  = (row0 + 1u < F);
 
     unsigned int e = exp_ids[k_idx];
     unsigned int n_sb = K >> 10;
     unsigned long row_bytes = (unsigned long)n_sb * 640ul;
     unsigned long exp_bytes = (unsigned long)F * row_bytes;
-    global const unsigned char *rg = w_gate_exps + (unsigned long)e * exp_bytes + (unsigned long)row * row_bytes;
-    global const unsigned char *ru = w_up_exps   + (unsigned long)e * exp_bytes + (unsigned long)row * row_bytes;
+    global const unsigned char *rg0 = w_gate_exps + (unsigned long)e * exp_bytes + (unsigned long)row0 * row_bytes;
+    global const unsigned char *ru0 = w_up_exps   + (unsigned long)e * exp_bytes + (unsigned long)row0 * row_bytes;
+    global const unsigned char *rg1 = rg0 + (valid1 ? row_bytes : 0ul);
+    global const unsigned char *ru1 = ru0 + (valid1 ? row_bytes : 0ul);
 
-    float ag = 0.0f, au = 0.0f;
+    float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
     for (unsigned int sb = 0; sb < n_sb; sb++) {
         global const float4 *xp = x + (unsigned long)sb * 256ul + (unsigned long)lane * 8ul;
         float4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
         float4 x4 = xp[4], x5 = xp[5], x6 = xp[6], x7 = xp[7];
 
-        global const unsigned char *sbg = rg + (unsigned long)sb * 640ul;
-        float sg = ((global const float *)sbg)[lane];
-        uint4 qg = ((global const uint4 *)(sbg + 128u))[lane];
-        float dg = dot_u32_s4(qg.x, x0, x1) + dot_u32_s4(qg.y, x2, x3)
-                 + dot_u32_s4(qg.z, x4, x5) + dot_u32_s4(qg.w, x6, x7);
-        ag = fma(dg, sg, ag);
+        global const unsigned char *sbg0 = rg0 + (unsigned long)sb * 640ul;
+        global const unsigned char *sbu0 = ru0 + (unsigned long)sb * 640ul;
+        float sg0 = ((global const float *)sbg0)[lane];
+        uint4 qg0 = ((global const uint4 *)(sbg0 + 128u))[lane];
+        float su0 = ((global const float *)sbu0)[lane];
+        uint4 qu0 = ((global const uint4 *)(sbu0 + 128u))[lane];
+        ag0 = fma(dot_u32_s4(qg0.x, x0, x1) + dot_u32_s4(qg0.y, x2, x3)
+                + dot_u32_s4(qg0.z, x4, x5) + dot_u32_s4(qg0.w, x6, x7), sg0, ag0);
+        au0 = fma(dot_u32_s4(qu0.x, x0, x1) + dot_u32_s4(qu0.y, x2, x3)
+                + dot_u32_s4(qu0.z, x4, x5) + dot_u32_s4(qu0.w, x6, x7), su0, au0);
 
-        global const unsigned char *sbu = ru + (unsigned long)sb * 640ul;
-        float su = ((global const float *)sbu)[lane];
-        uint4 qu = ((global const uint4 *)(sbu + 128u))[lane];
-        float du = dot_u32_s4(qu.x, x0, x1) + dot_u32_s4(qu.y, x2, x3)
-                 + dot_u32_s4(qu.z, x4, x5) + dot_u32_s4(qu.w, x6, x7);
-        au = fma(du, su, au);
+        if (valid1) {
+            global const unsigned char *sbg1 = rg1 + (unsigned long)sb * 640ul;
+            global const unsigned char *sbu1 = ru1 + (unsigned long)sb * 640ul;
+            float sg1 = ((global const float *)sbg1)[lane];
+            uint4 qg1 = ((global const uint4 *)(sbg1 + 128u))[lane];
+            float su1 = ((global const float *)sbu1)[lane];
+            uint4 qu1 = ((global const uint4 *)(sbu1 + 128u))[lane];
+            ag1 = fma(dot_u32_s4(qg1.x, x0, x1) + dot_u32_s4(qg1.y, x2, x3)
+                    + dot_u32_s4(qg1.z, x4, x5) + dot_u32_s4(qg1.w, x6, x7), sg1, ag1);
+            au1 = fma(dot_u32_s4(qu1.x, x0, x1) + dot_u32_s4(qu1.y, x2, x3)
+                    + dot_u32_s4(qu1.z, x4, x5) + dot_u32_s4(qu1.w, x6, x7), su1, au1);
+        }
     }
-    float tg = wave32_sum(ag);
-    float tu = wave32_sum(au);
-    if (lane == 0u) {
-        act_out[(unsigned long)k_idx * F + row] = fast_silu(tg) * tu;
+    float tg0 = wave32_sum(ag0);
+    float tu0 = wave32_sum(au0);
+    if (lane == 0u) act_out[(unsigned long)k_idx * F + row0] = fast_silu(tg0) * tu0;
+    if (valid1) {
+        float tg1 = wave32_sum(ag1);
+        float tu1 = wave32_sum(au1);
+        if (lane == 0u) act_out[(unsigned long)k_idx * F + row0 + 1u] = fast_silu(tg1) * tu1;
     }
 }
 
-/* 9. FUSED 8-Expert MoE Down (Q4A_G32, K=512) + Weighted Reduce + Shared Expert Add
- * Grid: grid_x = ((D+7)/8)*128, wg_x = 128 (2 rows/wave32, 8 rows/WG) */
+/* 9. High-Occupancy FUSED 8-Expert MoE Down (Q4A_G32, K=512, 0 LDS -> 100% L1/L2 hit, 8 rows/WG, wg_x=128) */
 kernel void moe_down_reduce_q4a(global const unsigned char *restrict w_down_exps,
                                 global const float4 *restrict act_exps,
                                 global const unsigned int *restrict exp_ids,
@@ -454,7 +824,6 @@ kernel void moe_down_reduce_q4a(global const unsigned char *restrict w_down_exps
     unsigned int row    = __builtin_amdgcn_workgroup_id_x() * 8u + sub;
     if (row >= D) return;
 
-    /* F=512 -> 384 bytes/row */
     unsigned long exp_bytes = (unsigned long)D * 384ul;
     float total = 0.0f;
     for (unsigned int k = 0; k < top_k; k++) {
@@ -479,8 +848,7 @@ kernel void moe_down_reduce_q4a(global const unsigned char *restrict w_down_exps
     }
 }
 
-/* 9b. FUSED 8-Expert MoE Down (Q4_G32, K=512) + Weighted Reduce + Shared Expert Add
- * Grid: grid_x = ((D+7)/8)*128, wg_x = 128 (2 rows/wave32, 8 rows/WG) */
+/* 9b. High-Occupancy FUSED 8-Expert MoE Down (Q4_G32, K=512, 0 LDS -> 100% L1/L2 hit, 8 rows/WG, wg_x=128) */
 kernel void moe_down_reduce_q4(global const unsigned char *restrict w_down_exps,
                                global const float4 *restrict act_exps,
                                global const unsigned int *restrict exp_ids,
@@ -497,48 +865,60 @@ kernel void moe_down_reduce_q4(global const unsigned char *restrict w_down_exps,
     unsigned int row    = __builtin_amdgcn_workgroup_id_x() * 8u + sub;
     if (row >= D) return;
 
-    /* F=512 -> 320 bytes/row */
     unsigned long exp_bytes = (unsigned long)D * 320ul;
     float total = 0.0f;
-    for (unsigned int k = 0; k < top_k; k++) {
-        unsigned int e = exp_ids[k];
-        float ew = exp_weights[k];
-        global const unsigned char *rp = w_down_exps + (unsigned long)e * exp_bytes + (unsigned long)row * 320ul;
-        float s = ((global const float *)rp)[lane16];
-        uint4 q = ((global const uint4 *)(rp + 64u))[lane16];
-        global const float4 *xp = act_exps + (unsigned long)k * (F >> 2) + (unsigned long)lane16 * 8ul;
-        float d = dot_u32_s4(q.x, xp[0], xp[1])
-                + dot_u32_s4(q.y, xp[2], xp[3])
-                + dot_u32_s4(q.z, xp[4], xp[5])
-                + dot_u32_s4(q.w, xp[6], xp[7]);
-        float dot = wave16_sum(d * s);
-        total = fma(ew, dot, total);
+    /* 2x unrolled MLP: overlap 2 experts' global_load_b128s to hide DRAM latency */
+    for (unsigned int k = 0; k < top_k; k += 2u) {
+        unsigned int e0 = exp_ids[k], e1 = exp_ids[k + 1u];
+        float ew0 = exp_weights[k], ew1 = exp_weights[k + 1u];
+        global const unsigned char *rp0 = w_down_exps + (unsigned long)e0 * exp_bytes + (unsigned long)row * 320ul;
+        global const unsigned char *rp1 = w_down_exps + (unsigned long)e1 * exp_bytes + (unsigned long)row * 320ul;
+        float s0 = ((global const float *)rp0)[lane16];
+        uint4 q0 = ((global const uint4 *)(rp0 + 64u))[lane16];
+        float s1 = ((global const float *)rp1)[lane16];
+        uint4 q1 = ((global const uint4 *)(rp1 + 64u))[lane16];
+        global const float4 *xp0 = act_exps + (unsigned long)k * (F >> 2) + (unsigned long)lane16 * 8ul;
+        global const float4 *xp1 = act_exps + (unsigned long)(k + 1u) * (F >> 2) + (unsigned long)lane16 * 8ul;
+        float d0 = dot_u32_s4(q0.x, xp0[0], xp0[1]) + dot_u32_s4(q0.y, xp0[2], xp0[3])
+                 + dot_u32_s4(q0.z, xp0[4], xp0[5]) + dot_u32_s4(q0.w, xp0[6], xp0[7]);
+        float d1 = dot_u32_s4(q1.x, xp1[0], xp1[1]) + dot_u32_s4(q1.y, xp1[2], xp1[3])
+                 + dot_u32_s4(q1.z, xp1[4], xp1[5]) + dot_u32_s4(q1.w, xp1[6], xp1[7]);
+        total = fma(ew0, wave16_sum(d0 * s0), total);
+        total = fma(ew1, wave16_sum(d1 * s1), total);
     }
     if (lane16 == 0u) {
         out[row] = fma(sh_gate[0], sh_down[row], total);
     }
 }
 
-/* 10. Hyper-Connection 4-stream grouped RMSNorm (grid_x = 4*32, wg_x = 32) */
+/* 10. Hyper-Connection 4-stream grouped RMSNorm (grid_x = 4*256, wg_x = 256 -> 8 waves/stream) */
 kernel void hc_rmsnorm_4(global const float *restrict x,
                          global const float *restrict weight,
                          global float *restrict out,
                          unsigned int D,
                          float eps) {
-    unsigned int c    = __builtin_amdgcn_workgroup_id_x();
-    unsigned int lane = __builtin_amdgcn_workitem_id_x();
+    local float s_red[8];
+    unsigned int c       = __builtin_amdgcn_workgroup_id_x();
+    unsigned int tid     = __builtin_amdgcn_workitem_id_x();
+    unsigned int wave_id = tid >> 5;
+    unsigned int lane    = tid & 31u;
     global const float *xc = x      + (unsigned long)c * D;
     global const float *wc = weight + (unsigned long)c * D;
     global float       *yc = out    + (unsigned long)c * D;
 
     float ss = 0.0f;
-    for (unsigned int i = lane; i < D; i += 32u) {
+    for (unsigned int i = tid; i < D; i += 256u) {
         float v = xc[i];
         ss = fma(v, v, ss);
     }
     ss = wave32_sum(ss);
-    float inv_rms = __builtin_amdgcn_rsqf(ss / (float)D + eps);
-    for (unsigned int i = lane; i < D; i += 32u) {
+    if (lane == 0u) s_red[wave_id] = ss;
+    __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+    __builtin_amdgcn_s_barrier();
+    float tot = (s_red[0] + s_red[1]) + (s_red[2] + s_red[3])
+              + (s_red[4] + s_red[5]) + (s_red[6] + s_red[7]);
+    float inv_rms = __builtin_amdgcn_rsqf(tot / (float)D + eps);
+    for (unsigned int i = tid; i < D; i += 256u) {
         yc[i] = xc[i] * inv_rms * wc[i];
     }
 }
@@ -564,6 +944,48 @@ kernel void hc_pre_gate_mean(global const float *restrict xn,
     mixed[i] = acc * 0.25f;
 }
 
+/* 12b. FUSED HC SiLU(lo[0..255]) + Up GEMV (Q4_G32 K=256, 4 streams) + Sigmoid Gate + Mean
+ * Eliminates silu_inplace, b_hc_gate R/W, and hc_pre_gate_mean (162 dispatches/token).
+ * Grid: grid_x = ((D + 31) / 32) * 256, wg_x = 256 (32 sub-waves of 8 lanes -> 32 cols/WG) */
+kernel void hc_up_gate_mean_q4_k256(global const unsigned char *restrict w_up,
+                                    global const float *restrict lo_in,
+                                    global const float *restrict xn,
+                                    global float *restrict mixed,
+                                    unsigned int D) {
+    local float lo_lds[256];
+    unsigned int tid   = __builtin_amdgcn_workitem_id_x();
+    lo_lds[tid] = fast_silu(lo_in[tid]);
+    __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+    __builtin_amdgcn_s_barrier();
+
+    unsigned int sub   = tid >> 3;  /* 0..31 */
+    unsigned int lane8 = tid & 7u;  /* 0..7 */
+    unsigned int col   = __builtin_amdgcn_workgroup_id_x() * 32u + sub;
+    if (col >= D) return;
+
+    /* Preload 32 floats (8 float4s) from LDS into registers ONCE, reused across all 4 streams */
+    local const float4 *xp4 = (local const float4 *)(lo_lds + lane8 * 32u);
+    float4 x0 = xp4[0], x1 = xp4[1], x2 = xp4[2], x3 = xp4[3];
+    float4 x4 = xp4[4], x5 = xp4[5], x6 = xp4[6], x7 = xp4[7];
+    float acc = 0.0f;
+    #pragma unroll
+    for (unsigned int c = 0; c < 4u; c++) {
+        unsigned int row = c * D + col;
+        global const unsigned char *rp = w_up + (unsigned long)row * 160ul;
+        float s = ((global const float *)rp)[lane8];
+        uint4 q = ((global const uint4 *)(rp + 32u))[lane8];
+        float d = dot_u32_s4(q.x, x0, x1) + dot_u32_s4(q.y, x2, x3)
+                + dot_u32_s4(q.z, x4, x5) + dot_u32_s4(q.w, x6, x7);
+        float gate = wave8_sum(d * s);
+        if (lane8 == 0u) {
+            acc = fma(xn[row], fast_sigmoid(gate), acc);
+        }
+    }
+    if (lane8 == 0u) {
+        mixed[col] = acc * 0.25f;
+    }
+}
+
 /* 13. HC post-combine: res_hc[c][i] += block_out[i] * (2 * sigmoid(inject[c])) (grid_x = 4*D, wg_x = 256) */
 kernel void hc_post_combine(global float *restrict res_hc,
                             global const float *restrict block_out,
@@ -575,6 +997,49 @@ kernel void hc_post_combine(global float *restrict res_hc,
     unsigned int i = idx - c * D;
     float w = 2.0f * fast_sigmoid(inject[c]);
     res_hc[idx] = fma(block_out[i], w, res_hc[idx]);
+}
+
+/* 13b. FUSED HC post-combine + next grouped RMSNorm (grid_x = 4*256, wg_x = 256)
+ * Updates res_hc[c][i] in-place AND writes xn_out[c][i] in one pass (eliminates 79 dispatches/token) */
+kernel void hc_post_combine_rmsnorm_4(global float *restrict res_hc,
+                                      global const float *restrict block_out,
+                                      global const float *restrict inject,
+                                      global const float *restrict norm_w,
+                                      global float *restrict xn_out,
+                                      unsigned int D,
+                                      float eps) {
+    local float s_red[8];
+    unsigned int c       = __builtin_amdgcn_workgroup_id_x();
+    unsigned int tid     = __builtin_amdgcn_workitem_id_x();
+    unsigned int wave_id = tid >> 5;
+    unsigned int lane    = tid & 31u;
+    global float       *rc = res_hc + (unsigned long)c * D;
+    global const float *wc = norm_w + (unsigned long)c * D;
+    global float       *yc = xn_out + (unsigned long)c * D;
+
+    float w = 2.0f * fast_sigmoid(inject[c]);
+    float vals[8]; /* D=2048 / 256 threads = 8 floats/thread in registers */
+    float ss = 0.0f;
+    #pragma unroll
+    for (unsigned int k = 0; k < 8u; k++) {
+        unsigned int i = tid + k * 256u;
+        float v = fma(block_out[i], w, rc[i]);
+        rc[i] = v;
+        vals[k] = v;
+        ss = fma(v, v, ss);
+    }
+    ss = wave32_sum(ss);
+    if (lane == 0u) s_red[wave_id] = ss;
+    __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+    __builtin_amdgcn_s_barrier();
+    float tot = (s_red[0] + s_red[1]) + (s_red[2] + s_red[3])
+              + (s_red[4] + s_red[5]) + (s_red[6] + s_red[7]);
+    float inv_rms = __builtin_amdgcn_rsqf(tot / (float)D + eps);
+    #pragma unroll
+    for (unsigned int k = 0; k < 8u; k++) {
+        unsigned int i = tid + k * 256u;
+        yc[i] = vals[k] * inv_rms * wc[i];
+    }
 }
 
 /* 14a. GDN causal depthwise conv1d (kern=4) + state update + SiLU (grid_x = 8192, wg_x = 256) */
@@ -610,6 +1075,45 @@ kernel void gdn_l2_norm(global float *restrict qk,
     float inv_l2 = __builtin_amdgcn_rsqf(ss + eps);
     for (unsigned int i = lane; i < head_dim; i += 32u) {
         xh[i] *= inv_l2;
+    }
+}
+
+/* 14b2. FUSED GDN causal conv1d + SiLU + Q/K L2-norm (grid_x = 64*32, wg_x = 32, 1 head=128ch/WG) */
+kernel void gdn_conv_silu_l2(global const float *restrict qkv_in,
+                             global float *restrict conv_state,
+                             global const float *restrict conv_w,
+                             global float *restrict conv_out,
+                             unsigned int n_qk_heads,
+                             float eps) {
+    unsigned int h    = __builtin_amdgcn_workgroup_id_x(); /* 0..63 (0..31=Q/K, 32..63=V) */
+    unsigned int lane = __builtin_amdgcn_workitem_id_x();  /* 0..31 */
+    unsigned int base = h * 128u;
+    float vals[4];
+    float ss = 0.0f;
+    #pragma unroll
+    for (unsigned int k = 0; k < 4u; k++) {
+        unsigned int ch = base + lane + k * 32u;
+        global float *st = conv_state + (unsigned long)ch * 3ul;
+        global const float *w = conv_w + (unsigned long)ch * 4ul;
+        float h0 = st[0], h1 = st[1], h2 = st[2];
+        float x  = qkv_in[ch];
+        float y  = fma(w[0], h0, fma(w[1], h1, fma(w[2], h2, w[3] * x)));
+        st[0] = h1; st[1] = h2; st[2] = x;
+        float v = fast_silu(y);
+        vals[k] = v;
+        ss = fma(v, v, ss);
+    }
+    if (h < n_qk_heads) {
+        float inv_l2 = __builtin_amdgcn_rsqf(wave32_sum(ss) + eps);
+        #pragma unroll
+        for (unsigned int k = 0; k < 4u; k++) {
+            conv_out[base + lane + k * 32u] = vals[k] * inv_l2;
+        }
+    } else {
+        #pragma unroll
+        for (unsigned int k = 0; k < 4u; k++) {
+            conv_out[base + lane + k * 32u] = vals[k];
+        }
     }
 }
 
@@ -664,6 +1168,50 @@ kernel void gdn_recurrence(global const float4 *restrict q,
 
     float pq = fma(sv.x, qv.x, fma(sv.y, qv.y, fma(sv.z, qv.z, sv.w * qv.w)));
     float o  = wave32_sum(pq) * 0.08838834764831844f; /* 1 / sqrt(128) */
+    if (lane == 0u) {
+        out[(unsigned long)h * 128ul + j] = o;
+    }
+}
+
+/* 15b. FUSED GDN beta/decay + recurrence (eliminates 30 gdn_beta_gate dispatches) */
+kernel void gdn_recurrence_fused(global const float4 *restrict q,
+                                 global const float4 *restrict k,
+                                 global const float *restrict v,
+                                 global const float *restrict ba,
+                                 global const float *restrict ssm_dt,
+                                 global const float *restrict ssm_a,
+                                 global float4 *restrict state,
+                                 global float *restrict out,
+                                 unsigned int n_k_heads,
+                                 unsigned int n_v_heads) {
+    unsigned int tid     = __builtin_amdgcn_workitem_id_x();
+    unsigned int wave_id = tid >> 5;
+    unsigned int lane    = tid & 31u;
+    unsigned int grow    = __builtin_amdgcn_workgroup_id_x() * 4u + wave_id;
+    unsigned int h       = grow >> 7;
+    unsigned int j       = grow & 127u;
+    if (h >= n_v_heads) return;
+
+    unsigned int kh = h % n_k_heads;
+    float bval  = fast_sigmoid(ba[h]);
+    float gval  = fast_softplus(ba[n_v_heads + h] + ssm_dt[h]) * ssm_a[h];
+    float decay = fast_exp(gval);
+    float vj    = v[(unsigned long)h * 128ul + j];
+
+    global float4 *s_ptr = state + ((unsigned long)h * 128ul + j) * 32ul;
+    float4 sv = s_ptr[lane] * decay;
+    float4 kv = k[(unsigned long)kh * 32ul + lane];
+    float4 qv = q[(unsigned long)kh * 32ul + lane];
+
+    float pk = fma(sv.x, kv.x, fma(sv.y, kv.y, fma(sv.z, kv.z, sv.w * kv.w)));
+    float pred = wave32_sum(pk);
+    float delta = (vj - pred) * bval;
+
+    sv = fma((float4)(delta), kv, sv);
+    s_ptr[lane] = sv;
+
+    float pq = fma(sv.x, qv.x, fma(sv.y, qv.y, fma(sv.z, qv.z, sv.w * qv.w)));
+    float o  = wave32_sum(pq) * 0.08838834764831844f;
     if (lane == 0u) {
         out[(unsigned long)h * 128ul + j] = o;
     }

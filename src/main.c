@@ -9,6 +9,7 @@
 #include "rdma.h"
 #include "engine.h"
 #include "qwen4.h"
+#include "server.h"
 
 static double now_sec(void) {
     struct timespec ts;
@@ -24,6 +25,7 @@ static void usage(const char *prog) {
     printf("  verify   Run GPU full transformer layer + WMMA prefill vs CPU oracle\n");
     printf("  rdma     Inspect SFP28 RoCEv2 (libibverbs) HCAs\n");
     printf("  run      <model.gguf> <prompt|@tok1,tok2,...> [n_predict=32] [kernel_dir=build/kernels]\n");
+    printf("  serve    <model.gguf> [port=8080] [host=0.0.0.0] [kernel_dir=build/kernels]\n");
 }
 
 static int argmax_top5(const float *logits, uint32_t n, const gzla_gguf_t *g, bool print_top5) {
@@ -109,9 +111,8 @@ static int cmd_run(int argc, char **argv) {
     int gen = 1;
     for (int step = 1; step < n_predict; step++) {
         if (next_tok == model.hp.eos_token_id) break;
-        logits = gzla_qwen4_forward(&model, next_tok, true);
-        if (!logits) break;
-        next_tok = argmax_top5(logits, model.hp.vocab_size, &model.gguf, false);
+        next_tok = gzla_qwen4_forward_argmax(&model, next_tok);
+        if (next_tok < 0) break;
         gzla_gguf_decode_token(&model.gguf, next_tok, piece, sizeof(piece));
         fputs(piece, stdout); fflush(stdout);
         gen++;
@@ -130,6 +131,27 @@ int main(int argc, char **argv) {
 
     if (strcmp(cmd, "run") == 0) {
         return cmd_run(argc, argv);
+    }
+    if (strcmp(cmd, "serve") == 0) {
+        if (argc < 3) {
+            fprintf(stderr, "Usage: %s serve <model.gguf> [port=8080] [host=0.0.0.0] [kernel_dir=build/kernels]\n", argv[0]);
+            return 1;
+        }
+        const char *gguf_path = argv[2];
+        int port              = (argc >= 4) ? atoi(argv[3]) : 8080;
+        const char *host      = (argc >= 5) ? argv[4] : "0.0.0.0";
+        const char *skdir     = (argc >= 6) ? argv[5] : "build/kernels";
+        const char *base      = strrchr(gguf_path, '/');
+        const char *model_id  = base ? (base + 1) : gguf_path;
+
+        gzla_qwen4_t model;
+        if (gzla_qwen4_load(&model, gguf_path, skdir, 2048) != 0) {
+            fprintf(stderr, "[serve] failed to load %s\n", gguf_path);
+            return 1;
+        }
+        int rc = gzla_server_run(&model, model_id, host, port);
+        gzla_qwen4_free(&model);
+        return rc == 0 ? 0 : 1;
     }
 
     if (strcmp(cmd, "info") == 0) {

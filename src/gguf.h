@@ -121,5 +121,7 @@ size_t gzla_gguf_decode_token(const gzla_gguf_t *g, int32_t tok, char *out, size
 
 /* Greedy longest-match / byte-fallback encoder for testing prompts */
 int    gzla_gguf_encode_simple(const gzla_gguf_t *g, const char *text, int32_t *out, int max_toks);
+/* Exact token string lookup (for special tokens like <|im_end|>) */
+int32_t gzla_gguf_find_token(const gzla_gguf_t *g, const char *piece);
 
 #endif /* GORGONZOLA_GGUF_H */
