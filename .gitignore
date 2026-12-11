@@ -1,0 +1,8 @@
+build/
+*.o
+*.hsaco
+*.gzla
+gorgonzola
+test_unit
+__pycache__/
+*.pyc

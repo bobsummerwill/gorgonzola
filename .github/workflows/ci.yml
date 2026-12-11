@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build host binary & run C + Python unit tests (395 profile)
+        run: |
+          make all test TARGET=395
+          ./build/gorgonzola info
+      - name: Build host binary & run unit tests (495 profile)
+        run: |
+          make clean all test TARGET=495
+          ./build/gorgonzola info

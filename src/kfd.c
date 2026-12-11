@@ -1,0 +1,554 @@
+#define _GNU_SOURCE
+#include "kfd.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/kfd_ioctl.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+
+static uint64_t now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000ULL);
+}
+
+static size_t align_up(size_t v, size_t a) {
+    return (v + a - 1) & ~(a - 1);
+}
+
+static int read_u64_file(const char *path, uint64_t *out) {
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    unsigned long long val = 0;
+    int ok = (fscanf(f, "%llu", &val) == 1) ? 0 : -1;
+    fclose(f);
+    if (ok == 0) *out = (uint64_t)val;
+    return ok;
+}
+
+int gzla_kfd_discover(gzla_kfd_topo_t *topo_out) {
+    memset(topo_out, 0, sizeof(*topo_out));
+    DIR *d = opendir("/sys/class/kfd/kfd/topology/nodes");
+    if (!d) return -1;
+
+    struct dirent *ent;
+    int found = 0;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        char path[512];
+        uint64_t gpu_id = 0;
+        snprintf(path, sizeof(path), "/sys/class/kfd/kfd/topology/nodes/%s/gpu_id", ent->d_name);
+        if (read_u64_file(path, &gpu_id) != 0 || gpu_id == 0) continue;
+
+        snprintf(path, sizeof(path), "/sys/class/kfd/kfd/topology/nodes/%s/properties", ent->d_name);
+        FILE *pf = fopen(path, "r");
+        if (!pf) continue;
+
+        gzla_kfd_topo_t t;
+        memset(&t, 0, sizeof(t));
+        t.node_id = (uint32_t)atoi(ent->d_name);
+        t.gpu_id  = (uint32_t)gpu_id;
+
+        char key[128];
+        unsigned long long val = 0;
+        while (fscanf(pf, "%127s %llu", key, &val) == 2) {
+            if      (strcmp(key, "gfx_target_version") == 0) t.gfx_target_version = (uint32_t)val;
+            else if (strcmp(key, "simd_count") == 0)         t.simd_count         = (uint32_t)val;
+            else if (strcmp(key, "max_waves_per_simd") == 0) t.max_waves_per_simd = (uint32_t)val;
+            else if (strcmp(key, "wave_front_size") == 0)    t.wave_front_size    = (uint32_t)val;
+            else if (strcmp(key, "lds_size_in_kb") == 0)     t.lds_size_in_kb     = (uint32_t)val;
+            else if (strcmp(key, "drm_render_minor") == 0)   t.drm_render_minor   = (uint32_t)val;
+            else if (strcmp(key, "vendor_id") == 0)          t.vendor_id          = (uint32_t)val;
+            else if (strcmp(key, "device_id") == 0)          t.device_id          = (uint32_t)val;
+            else if (strcmp(key, "cwsr_size") == 0)          t.cwsr_size          = (uint32_t)val;
+            else if (strcmp(key, "ctl_stack_size") == 0)     t.ctl_stack_size     = (uint32_t)val;
+        }
+        fclose(pf);
+
+        if (t.simd_count == 0) continue;
+
+        /* Read first memory bank size */
+        snprintf(path, sizeof(path),
+                 "/sys/class/kfd/kfd/topology/nodes/%s/mem_banks/0/properties", ent->d_name);
+        FILE *mf = fopen(path, "r");
+        if (mf) {
+            while (fscanf(mf, "%127s %llu", key, &val) == 2) {
+                if (strcmp(key, "size_in_bytes") == 0) t.vram_bytes = (uint64_t)val;
+            }
+            fclose(mf);
+        }
+
+        *topo_out = t;
+        found = 1;
+        break;
+    }
+    closedir(d);
+    return found ? 0 : -1;
+}
+
+static int kfd_alloc_raw(gzla_kfd_t *ctx, size_t size, size_t align, uint32_t flags, gzla_kfd_buf_t *out) {
+    memset(out, 0, sizeof(*out));
+    size = align_up(size, 4096);
+    if (align < 4096) align = 4096;
+
+    /* Reserve an aligned unused VA range in userspace for unified SVM */
+    void *va = NULL;
+    if (align > 4096) {
+        size_t req = size + align;
+        void *raw = mmap(NULL, req, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (raw == MAP_FAILED) { perror("mmap reserve VA"); return -1; }
+        uintptr_t base = (uintptr_t)raw;
+        uintptr_t aligned = (base + align - 1) & ~(align - 1);
+        if (aligned > base) munmap((void *)base, aligned - base);
+        size_t tail = (base + req) - (aligned + size);
+        if (tail > 0) munmap((void *)(aligned + size), tail);
+        va = (void *)aligned;
+    } else {
+        va = mmap(NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (va == MAP_FAILED) { perror("mmap reserve VA"); return -1; }
+    }
+
+    struct kfd_ioctl_alloc_memory_of_gpu_args alloc;
+    memset(&alloc, 0, sizeof(alloc));
+    alloc.va_addr = (uint64_t)(uintptr_t)va;
+    alloc.size    = size;
+    alloc.gpu_id  = ctx->topo.gpu_id;
+    alloc.flags   = flags;
+
+    if (ioctl(ctx->kfd_fd, AMDKFD_IOC_ALLOC_MEMORY_OF_GPU, &alloc) < 0) {
+        perror("AMDKFD_IOC_ALLOC_MEMORY_OF_GPU");
+        munmap(va, size);
+        return -1;
+    }
+
+    /* Map the exact same VA into CPU address space via DRM render node BEFORE GPU map
+     * so MAP_FIXED replacement never triggers an MMU-notifier invalidation of GPU PTEs. */
+    void *cpu_map = va;
+    if (flags & (KFD_IOC_ALLOC_MEM_FLAGS_GTT | KFD_IOC_ALLOC_MEM_FLAGS_DOORBELL)) {
+        cpu_map = MAP_FAILED;
+        if (flags & KFD_IOC_ALLOC_MEM_FLAGS_AQL_QUEUE_MEM) {
+            size_t half = size / 2;
+            void *m0 = mmap(va, half, PROT_READ | PROT_WRITE,
+                            MAP_SHARED | MAP_FIXED, ctx->drm_fd, (off_t)alloc.mmap_offset);
+            if (m0 != MAP_FAILED) {
+                void *m1 = mmap((uint8_t *)va + half, half, PROT_READ | PROT_WRITE,
+                                MAP_SHARED | MAP_FIXED, ctx->drm_fd, (off_t)alloc.mmap_offset);
+                if (m1 != MAP_FAILED) cpu_map = m0;
+            }
+        } else {
+            cpu_map = mmap(va, size, PROT_READ | PROT_WRITE,
+                           MAP_SHARED | MAP_FIXED, ctx->drm_fd, (off_t)alloc.mmap_offset);
+        }
+    }
+    if (cpu_map == MAP_FAILED) {
+        perror("mmap DRM BO");
+        struct kfd_ioctl_free_memory_of_gpu_args fr = { .handle = alloc.handle };
+        ioctl(ctx->kfd_fd, AMDKFD_IOC_FREE_MEMORY_OF_GPU, &fr);
+        munmap(va, size);
+        return -1;
+    }
+
+    /* Map the BO onto the GPU page tables */
+    uint32_t dev_id = ctx->topo.gpu_id;
+    struct kfd_ioctl_map_memory_to_gpu_args map_args;
+    memset(&map_args, 0, sizeof(map_args));
+    map_args.handle               = alloc.handle;
+    map_args.device_ids_array_ptr = (uint64_t)(uintptr_t)&dev_id;
+    map_args.n_devices            = 1;
+    map_args.n_success            = 0;
+    if (ioctl(ctx->kfd_fd, AMDKFD_IOC_MAP_MEMORY_TO_GPU, &map_args) < 0) {
+        perror("AMDKFD_IOC_MAP_MEMORY_TO_GPU");
+        munmap(cpu_map, size);
+        struct kfd_ioctl_free_memory_of_gpu_args fr = { .handle = alloc.handle };
+        ioctl(ctx->kfd_fd, AMDKFD_IOC_FREE_MEMORY_OF_GPU, &fr);
+        return -1;
+    }
+
+    out->ptr         = cpu_map;
+    out->gpu_va      = (uint64_t)(uintptr_t)cpu_map;
+    out->handle      = alloc.handle;
+    out->mmap_offset = alloc.mmap_offset;
+    out->size        = size;
+    out->flags       = flags;
+    return 0;
+}
+
+int gzla_kfd_alloc(gzla_kfd_t *ctx, size_t size, bool executable, bool uncached,
+                   gzla_kfd_buf_t *out) {
+    uint32_t flags = KFD_IOC_ALLOC_MEM_FLAGS_GTT
+                   | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
+                   | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT
+                   | KFD_IOC_ALLOC_MEM_FLAGS_PUBLIC;
+    if (executable) flags |= KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE;
+    if (uncached)   flags |= KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED;
+    return kfd_alloc_raw(ctx, size, 4096, flags, out);
+}
+
+void gzla_kfd_free(gzla_kfd_t *ctx, gzla_kfd_buf_t *buf) {
+    if (!buf || !buf->ptr) return;
+    uint32_t dev_id = ctx->topo.gpu_id;
+    struct kfd_ioctl_unmap_memory_from_gpu_args umap;
+    memset(&umap, 0, sizeof(umap));
+    umap.handle               = buf->handle;
+    umap.device_ids_array_ptr = (uint64_t)(uintptr_t)&dev_id;
+    umap.n_devices            = 1;
+    ioctl(ctx->kfd_fd, AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU, &umap);
+
+    munmap(buf->ptr, buf->size);
+    struct kfd_ioctl_free_memory_of_gpu_args fr = { .handle = buf->handle };
+    ioctl(ctx->kfd_fd, AMDKFD_IOC_FREE_MEMORY_OF_GPU, &fr);
+    memset(buf, 0, sizeof(*buf));
+}
+
+int gzla_kfd_open(gzla_kfd_t *ctx) {
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->kfd_fd = -1;
+    ctx->drm_fd = -1;
+
+    if (gzla_kfd_discover(&ctx->topo) != 0) {
+        fprintf(stderr, "[kfd] No AMD GPU found in /sys/class/kfd/kfd/topology/nodes\n");
+        return -1;
+    }
+    ctx->arch = gzla_arch_from_gfx_version(ctx->topo.gfx_target_version);
+
+    ctx->kfd_fd = open("/dev/kfd", O_RDWR | O_CLOEXEC);
+    if (ctx->kfd_fd < 0) {
+        perror("open /dev/kfd");
+        return -1;
+    }
+
+    struct kfd_ioctl_get_version_args ver;
+    memset(&ver, 0, sizeof(ver));
+    if (ioctl(ctx->kfd_fd, AMDKFD_IOC_GET_VERSION, &ver) < 0) {
+        perror("AMDKFD_IOC_GET_VERSION");
+        gzla_kfd_close(ctx);
+        return -1;
+    }
+    ctx->kfd_major = ver.major_version;
+    ctx->kfd_minor = ver.minor_version;
+
+    char drm_path[64];
+    uint32_t minor = ctx->topo.drm_render_minor ? ctx->topo.drm_render_minor : 128;
+    snprintf(drm_path, sizeof(drm_path), "/dev/dri/renderD%u", minor);
+    ctx->drm_fd = open(drm_path, O_RDWR | O_CLOEXEC);
+    if (ctx->drm_fd < 0) {
+        perror("open /dev/dri/renderD*");
+        gzla_kfd_close(ctx);
+        return -1;
+    }
+
+    struct kfd_process_device_apertures aps[1];
+    memset(aps, 0, sizeof(aps));
+    struct kfd_ioctl_get_process_apertures_new_args ap_args;
+    memset(&ap_args, 0, sizeof(ap_args));
+    ap_args.kfd_process_device_apertures_ptr = (uint64_t)(uintptr_t)aps;
+    ap_args.num_of_nodes = 1;
+    if (ioctl(ctx->kfd_fd, AMDKFD_IOC_GET_PROCESS_APERTURES_NEW, &ap_args) == 0 && ap_args.num_of_nodes >= 1) {
+        ctx->gpuvm_base  = aps[0].gpuvm_base;
+        ctx->gpuvm_limit = aps[0].gpuvm_limit;
+    }
+
+    struct kfd_ioctl_acquire_vm_args acq;
+    memset(&acq, 0, sizeof(acq));
+    acq.drm_fd = (uint32_t)ctx->drm_fd;
+    acq.gpu_id = ctx->topo.gpu_id;
+    if (ioctl(ctx->kfd_fd, AMDKFD_IOC_ACQUIRE_VM, &acq) < 0) {
+        perror("AMDKFD_IOC_ACQUIRE_VM");
+        gzla_kfd_close(ctx);
+        return -1;
+    }
+
+    struct kfd_ioctl_set_memory_policy_args mp;
+    memset(&mp, 0, sizeof(mp));
+    mp.gpu_id                  = ctx->topo.gpu_id;
+    mp.default_policy          = KFD_IOC_CACHE_POLICY_NONCOHERENT;
+    mp.alternate_policy        = KFD_IOC_CACHE_POLICY_COHERENT;
+    mp.alternate_aperture_base = 0x200000ULL;
+    mp.alternate_aperture_size = 0x7fffffe00000ULL;
+    ioctl(ctx->kfd_fd, AMDKFD_IOC_SET_MEMORY_POLICY, &mp);
+
+    struct kfd_ioctl_runtime_enable_args re;
+    memset(&re, 0, sizeof(re));
+    re.mode_mask = KFD_RUNTIME_ENABLE_MODE_ENABLE_MASK;
+    ioctl(ctx->kfd_fd, AMDKFD_IOC_RUNTIME_ENABLE, &re);
+
+    struct kfd_ioctl_set_xnack_mode_args xn;
+    memset(&xn, 0, sizeof(xn));
+    xn.xnack_enabled = 0;
+    ioctl(ctx->kfd_fd, AMDKFD_IOC_SET_XNACK_MODE, &xn);
+
+    /* Allocate AQL ring buffer (64 KB = 1024 packets; plain coherent GTT on gfx11/MES) */
+    ctx->ring_size  = 64 * 1024;
+    ctx->ring_slots = ctx->ring_size / sizeof(gzla_aql_dispatch_pkt_t);
+    uint32_t ring_flags = KFD_IOC_ALLOC_MEM_FLAGS_GTT
+                        | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
+                        | KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE
+                        | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE
+                        | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT
+                        | KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED;
+    if (kfd_alloc_raw(ctx, ctx->ring_size, ctx->ring_size, ring_flags, &ctx->ring_buf) != 0) {
+        gzla_kfd_close(ctx);
+        return -1;
+    }
+    memset(ctx->ring_buf.ptr, 0, ctx->ring_size);
+
+    /* 4 KB control page: wptr (+0x38), rptr (+0x80), signal (+0xC0) */
+    uint32_t ctrl_flags = KFD_IOC_ALLOC_MEM_FLAGS_GTT
+                        | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
+                        | KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE
+                        | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE
+                        | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT
+                        | KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED;
+    if (kfd_alloc_raw(ctx, 4096, 4096, ctrl_flags, &ctx->ctrl_buf) != 0) {
+        gzla_kfd_close(ctx);
+        return -1;
+    }
+    memset(ctx->ctrl_buf.ptr, 0, ctx->ctrl_buf.size);
+    uint8_t *cb       = (uint8_t *)ctx->ctrl_buf.ptr;
+    ctx->wptr         = (volatile uint64_t *)(cb + 0x38);
+    ctx->rptr         = (volatile uint64_t *)(cb + 0x80);
+    ctx->signal       = (gzla_amd_signal_t *)(cb + 0xC0);
+    ctx->signal->kind  = 1; /* AMD_SIGNAL_KIND_USER */
+    ctx->signal->value = 0;
+
+    if (kfd_alloc_raw(ctx, 64 * 1024, 4096, ctrl_flags, &ctx->kernarg_buf) != 0) {
+        gzla_kfd_close(ctx);
+        return -1;
+    }
+    memset(ctx->kernarg_buf.ptr, 0, ctx->kernarg_buf.size);
+    ctx->kernarg_base = ctx->kernarg_buf.ptr;
+    ctx->kernarg_cap  = ctx->kernarg_buf.size;
+
+    /* CWSR trap handler (TBA/TMA) required by amdkfd on gfx11 when cwsr_enable=1 */
+    if (kfd_alloc_raw(ctx, 8192, 4096, ring_flags, &ctx->trap_buf) != 0) {
+        gzla_kfd_close(ctx);
+        return -1;
+    }
+    memset(ctx->trap_buf.ptr, 0, 8192);
+    struct kfd_ioctl_set_trap_handler_args th;
+    memset(&th, 0, sizeof(th));
+    th.tba_addr = ctx->trap_buf.gpu_va;
+    th.tma_addr = 0;
+    th.gpu_id   = ctx->topo.gpu_id;
+    if (ioctl(ctx->kfd_fd, AMDKFD_IOC_SET_TRAP_HANDLER, &th) < 0) {
+        perror("AMDKFD_IOC_SET_TRAP_HANDLER");
+        gzla_kfd_close(ctx);
+        return -1;
+    }
+
+    /* EOP buffer (4 KB VRAM) + CWSR save/restore buffer sized from sysfs topology */
+    uint32_t eop_flags = KFD_IOC_ALLOC_MEM_FLAGS_VRAM
+                       | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
+                       | KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE
+                       | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE;
+    if (kfd_alloc_raw(ctx, 4096, 4096, eop_flags, &ctx->eop_buf) != 0) {
+        gzla_kfd_close(ctx);
+        return -1;
+    }
+    uint32_t ctl_stack_size = ctx->topo.ctl_stack_size ? ctx->topo.ctl_stack_size : (16 * 1024);
+    uint32_t cwsr_size      = ctx->topo.cwsr_size ? ctx->topo.cwsr_size : (32 * 1024 * 1024);
+    /* Allocate 2 MB-aligned anonymous CWSR region (+ctl_stack +debug headroom) and register via SVM */
+    size_t cwsr_svm_sz = align_up((size_t)cwsr_size + (size_t)ctl_stack_size + 24576, 4096);
+    ctx->cwsr_raw_size = cwsr_svm_sz + 2 * 1024 * 1024;
+    ctx->cwsr_raw = mmap(NULL, ctx->cwsr_raw_size, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (ctx->cwsr_raw == MAP_FAILED) {
+        perror("mmap CWSR");
+        ctx->cwsr_raw = NULL;
+        gzla_kfd_close(ctx);
+        return -1;
+    }
+    ctx->cwsr_ptr = (void *)(((uintptr_t)ctx->cwsr_raw + 2 * 1024 * 1024 - 1) & ~(2 * 1024 * 1024ULL - 1));
+    struct {
+        struct kfd_ioctl_svm_args      a;
+        struct kfd_ioctl_svm_attribute attr[6];
+    } sv;
+    memset(&sv, 0, sizeof(sv));
+    sv.a.start_addr = (uint64_t)(uintptr_t)ctx->cwsr_ptr;
+    sv.a.size       = cwsr_svm_sz;
+    sv.a.op         = KFD_IOCTL_SVM_OP_SET_ATTR;
+    sv.a.nattr      = 6;
+    sv.attr[0] = (struct kfd_ioctl_svm_attribute){ KFD_IOCTL_SVM_ATTR_PREFETCH_LOC, ctx->topo.gpu_id };
+    sv.attr[1] = (struct kfd_ioctl_svm_attribute){ KFD_IOCTL_SVM_ATTR_PREFERRED_LOC, 0 };
+    sv.attr[2] = (struct kfd_ioctl_svm_attribute){ KFD_IOCTL_SVM_ATTR_CLR_FLAGS, 0xffffffaeu };
+    sv.attr[3] = (struct kfd_ioctl_svm_attribute){ KFD_IOCTL_SVM_ATTR_SET_FLAGS, 81u };
+    sv.attr[4] = (struct kfd_ioctl_svm_attribute){ KFD_IOCTL_SVM_ATTR_ACCESS, ctx->topo.gpu_id };
+    sv.attr[5] = (struct kfd_ioctl_svm_attribute){ KFD_IOCTL_SVM_ATTR_GRANULARITY, 255u };
+    unsigned long svm_ioc = _IOWR(AMDKFD_IOCTL_BASE, 0x20, char[sizeof(sv)]);
+    if (ioctl(ctx->kfd_fd, svm_ioc, &sv) < 0) {
+        perror("AMDKFD_IOC_SVM (CWSR)");
+        gzla_kfd_close(ctx);
+        return -1;
+    }
+
+    struct kfd_ioctl_create_queue_args cq;
+    memset(&cq, 0, sizeof(cq));
+    cq.ring_base_address        = ctx->ring_buf.gpu_va;
+    cq.write_pointer_address    = (uint64_t)(uintptr_t)ctx->wptr;
+    cq.read_pointer_address     = (uint64_t)(uintptr_t)ctx->rptr;
+    cq.ring_size                = ctx->ring_size;
+    cq.gpu_id                   = ctx->topo.gpu_id;
+    cq.queue_type               = KFD_IOC_QUEUE_TYPE_COMPUTE_AQL;
+    cq.queue_percentage         = KFD_MAX_QUEUE_PERCENTAGE;
+    cq.queue_priority           = 7;
+    cq.eop_buffer_address       = ctx->eop_buf.gpu_va;
+    cq.eop_buffer_size          = ctx->eop_buf.size;
+    cq.ctx_save_restore_address = (uint64_t)(uintptr_t)ctx->cwsr_ptr;
+    cq.ctx_save_restore_size    = cwsr_size;
+    cq.ctl_stack_size           = ctl_stack_size;
+
+    if (ioctl(ctx->kfd_fd, AMDKFD_IOC_CREATE_QUEUE, &cq) < 0) {
+        perror("AMDKFD_IOC_CREATE_QUEUE");
+        gzla_kfd_close(ctx);
+        return -1;
+    }
+    ctx->queue_id      = cq.queue_id;
+    ctx->queue_created = true;
+
+    /* Map the hardware MMIO doorbell page directly from /dev/kfd */
+    size_t page_sz = (size_t)sysconf(_SC_PAGESIZE);
+    uint64_t db_page_off = cq.doorbell_offset & ~((uint64_t)page_sz - 1);
+    uint64_t db_in_page  = cq.doorbell_offset &  ((uint64_t)page_sz - 1);
+    ctx->doorbell_map_size = page_sz * 2;
+    ctx->doorbell_map = mmap(NULL, ctx->doorbell_map_size, PROT_READ | PROT_WRITE,
+                             MAP_SHARED, ctx->kfd_fd, (off_t)db_page_off);
+    if (ctx->doorbell_map == MAP_FAILED) {
+        perror("mmap /dev/kfd doorbell");
+        ctx->doorbell_map = NULL;
+        gzla_kfd_close(ctx);
+        return -1;
+    }
+    ctx->doorbell = (volatile uint64_t *)((uint8_t *)ctx->doorbell_map + db_in_page);
+    ctx->write_idx = 0;
+    return 0;
+}
+
+void gzla_kfd_close(gzla_kfd_t *ctx) {
+    if (!ctx) return;
+    if (ctx->doorbell_map) {
+        munmap(ctx->doorbell_map, ctx->doorbell_map_size);
+        ctx->doorbell_map = NULL;
+    }
+    if (ctx->kfd_fd >= 0 && ctx->queue_created) {
+        struct kfd_ioctl_destroy_queue_args dq = { .queue_id = ctx->queue_id, .pad = 0 };
+        ioctl(ctx->kfd_fd, AMDKFD_IOC_DESTROY_QUEUE, &dq);
+        ctx->queue_created = false;
+        ctx->queue_id = 0;
+    }
+    if (ctx->cwsr_raw) {
+        munmap(ctx->cwsr_raw, ctx->cwsr_raw_size);
+        ctx->cwsr_raw = NULL;
+        ctx->cwsr_ptr = NULL;
+    }
+    if (ctx->kfd_fd >= 0) {
+        gzla_kfd_free(ctx, &ctx->trap_buf);
+        gzla_kfd_free(ctx, &ctx->eop_buf);
+        gzla_kfd_free(ctx, &ctx->kernarg_buf);
+        gzla_kfd_free(ctx, &ctx->ctrl_buf);
+        gzla_kfd_free(ctx, &ctx->ring_buf);
+        close(ctx->kfd_fd);
+        ctx->kfd_fd = -1;
+    }
+    if (ctx->drm_fd >= 0) {
+        close(ctx->drm_fd);
+        ctx->drm_fd = -1;
+    }
+}
+
+int gzla_kfd_dispatch_async(gzla_kfd_t *ctx,
+                            uint64_t kernel_object,
+                            uint32_t group_segment_size,
+                            uint32_t private_segment_size,
+                            uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
+                            uint16_t wg_x,   uint16_t wg_y,   uint16_t wg_z,
+                            const void *kernargs, size_t kernargs_size,
+                            gzla_amd_signal_t *sig) {
+    if (kernargs_size > ctx->kernarg_cap) return -1;
+
+    uint64_t idx  = ctx->write_idx++;
+    uint32_t slot = (uint32_t)(idx & (ctx->ring_slots - 1));
+    /* Rotate kernarg slice per slot (256 B stride) so pipelined packets don't alias */
+    size_t ka_off = (slot & 0xFFu) * 256u;
+    if (kernargs_size > 256u) ka_off = 0;
+    void *ka_dst = (uint8_t *)ctx->kernarg_base + ka_off;
+    if (kernargs && kernargs_size > 0) {
+        memcpy(ka_dst, kernargs, kernargs_size);
+    }
+
+    if (sig) {
+        sig->kind = 1; /* AMD_SIGNAL_KIND_USER */
+        atomic_store_explicit((_Atomic int64_t *)&sig->value, 1, memory_order_release);
+    }
+
+    gzla_aql_dispatch_pkt_t *ring = (gzla_aql_dispatch_pkt_t *)ctx->ring_buf.ptr;
+    gzla_aql_dispatch_pkt_t *pkt  = &ring[slot];
+
+    uint16_t dims = 1;
+    if (grid_z > 1 || wg_z > 1) dims = 3;
+    else if (grid_y > 1 || wg_y > 1) dims = 2;
+
+    pkt->setup                = dims;
+    pkt->workgroup_size_x     = wg_x;
+    pkt->workgroup_size_y     = wg_y;
+    pkt->workgroup_size_z     = wg_z;
+    pkt->reserved0            = 0;
+    pkt->grid_size_x          = grid_x;
+    pkt->grid_size_y          = grid_y;
+    pkt->grid_size_z          = grid_z;
+    pkt->private_segment_size = private_segment_size;
+    pkt->group_segment_size   = group_segment_size;
+    pkt->kernel_object        = kernel_object;
+    pkt->kernarg_address      = (uint64_t)(uintptr_t)ka_dst;
+    pkt->reserved2            = 0;
+    pkt->completion_signal    = sig ? (uint64_t)(uintptr_t)sig : 0;
+
+    /* Publish header LAST with release semantics so CP sees a complete packet */
+    uint16_t hdr = gzla_aql_header(GZLA_HSA_PKT_TYPE_KERNEL_DISPATCH, true,
+                                   GZLA_HSA_FENCE_SCOPE_SYSTEM,
+                                   GZLA_HSA_FENCE_SCOPE_SYSTEM);
+    atomic_store_explicit((_Atomic uint16_t *)&pkt->header, hdr, memory_order_release);
+
+    /* Advance write pointer and ring the MMIO doorbell (ZERO SYSCALLS) */
+    atomic_store_explicit((_Atomic uint64_t *)ctx->wptr, idx + 1, memory_order_release);
+    atomic_thread_fence(memory_order_seq_cst);
+    *ctx->doorbell = idx;
+    return 0;
+}
+
+int gzla_kfd_wait_signal(gzla_amd_signal_t *sig, uint64_t timeout_us) {
+    uint64_t t0 = now_us();
+    while (atomic_load_explicit((_Atomic int64_t *)&sig->value, memory_order_acquire) != 0) {
+        if (timeout_us > 0 && (now_us() - t0) > timeout_us) {
+            return -ETIMEDOUT;
+        }
+#if defined(__x86_64__)
+        __builtin_ia32_pause();
+#endif
+    }
+    return 0;
+}
+
+int gzla_kfd_dispatch_sync(gzla_kfd_t *ctx,
+                           uint64_t kernel_object,
+                           uint32_t group_segment_size,
+                           uint32_t private_segment_size,
+                           uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
+                           uint16_t wg_x,   uint16_t wg_y,   uint16_t wg_z,
+                           const void *kernargs, size_t kernargs_size,
+                           uint64_t timeout_us) {
+    if (gzla_kfd_dispatch_async(ctx, kernel_object, group_segment_size,
+                                private_segment_size,
+                                grid_x, grid_y, grid_z, wg_x, wg_y, wg_z,
+                                kernargs, kernargs_size, ctx->signal) != 0) {
+        return -1;
+    }
+    return gzla_kfd_wait_signal(ctx->signal, timeout_us);
+}
