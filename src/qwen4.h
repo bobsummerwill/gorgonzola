@@ -1,0 +1,168 @@
+#ifndef GORGONZOLA_QWEN4_H
+#define GORGONZOLA_QWEN4_H
+
+#include "gguf.h"
+#include "hsaco.h"
+#include "kfd.h"
+
+#define Q4_MAX_LAYERS 64
+
+typedef struct {
+    gzla_kfd_buf_t buf;
+    uint32_t       type; /* GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_F32, GGML_TYPE_Q6_K */
+} gzla_gpu_weight_t;
+
+typedef struct {
+    bool is_linear;
+    bool is_ple;
+
+    /* Hyper-connections (attn & ffn) */
+    gzla_gpu_weight_t hc_attn_norm;
+    gzla_gpu_weight_t hc_attn_down_inject;
+    gzla_gpu_weight_t hc_attn_up;
+    gzla_gpu_weight_t hc_ffn_norm;
+    gzla_gpu_weight_t hc_ffn_down_inject;
+    gzla_gpu_weight_t hc_ffn_up;
+
+    /* PLE (only on ple_layer) */
+    gzla_gpu_weight_t ple_key;
+    gzla_gpu_weight_t ple_value;
+    gzla_gpu_weight_t ple_norm_key;
+    gzla_gpu_weight_t ple_norm_query;
+    gzla_gpu_weight_t ple_norm_conv;
+    gzla_gpu_weight_t ple_conv1d;
+
+    /* Linear attention (Gated DeltaNet) */
+    gzla_gpu_weight_t attn_qkv_gate;
+    gzla_gpu_weight_t ssm_beta_alpha;
+    gzla_gpu_weight_t ssm_conv1d;
+    gzla_gpu_weight_t ssm_dt;
+    gzla_gpu_weight_t ssm_a;
+    gzla_gpu_weight_t ssm_norm;
+    gzla_gpu_weight_t ssm_out;
+
+    /* Full attention (QSA) */
+    gzla_gpu_weight_t attn_q;
+    gzla_gpu_weight_t attn_k;
+    gzla_gpu_weight_t attn_v;
+    gzla_gpu_weight_t attn_q_norm;
+    gzla_gpu_weight_t attn_k_norm;
+    gzla_gpu_weight_t attn_output;
+
+    /* MoE + Shared Expert FFN */
+    gzla_gpu_weight_t ffn_gate_inp;
+    gzla_gpu_weight_t ffn_gate_exps;
+    gzla_gpu_weight_t ffn_up_exps;
+    gzla_gpu_weight_t ffn_down_exps;
+    gzla_gpu_weight_t ffn_gate_inp_shexp;
+    gzla_gpu_weight_t ffn_gate_shexp;
+    gzla_gpu_weight_t ffn_up_shexp;
+    gzla_gpu_weight_t ffn_down_shexp;
+
+    /* Recurrent / KV state buffers */
+    gzla_kfd_buf_t gdn_conv_state;  /* [8192 * 3] F32 */
+    gzla_kfd_buf_t gdn_ssm_state;   /* [32 * 128 * 128] F32 */
+    gzla_kfd_buf_t ple_conv_state;  /* [8192 * 9] F32 (only if is_ple) */
+    gzla_kfd_buf_t k_cache;         /* [max_ctx * 2 * 256] F32 (only if !is_linear) */
+    gzla_kfd_buf_t v_cache;         /* [max_ctx * 2 * 256] F32 (only if !is_linear) */
+} gzla_qwen4_layer_t;
+
+typedef struct {
+    gzla_kfd_t           kfd;
+    gzla_gguf_t          gguf;
+    gzla_qwen4_hparams_t hp;
+    uint32_t             max_ctx;
+
+    /* Loaded HSACO modules & kernels */
+    gzla_hsaco_t  mod_qwen4;
+    gzla_hsaco_t  mod_swiglu;
+    gzla_kernel_t k_gemv_q4_scaled;
+    gzla_kernel_t k_gemv_q4_k256;
+    gzla_kernel_t k_gemv_q4_k512;
+    gzla_kernel_t k_gemv_q4a_scaled;
+    gzla_kernel_t k_gemv_q4a_k512;
+    gzla_kernel_t k_gemv_f32;
+    gzla_kernel_t k_gemv_q6k;
+    gzla_kernel_t k_moe_topk;
+    gzla_kernel_t k_moe_gate_up;
+    gzla_kernel_t k_moe_down_red;
+    gzla_kernel_t k_moe_down_red_q4;
+    gzla_kernel_t k_hc_norm;
+    gzla_kernel_t k_silu;
+    gzla_kernel_t k_hc_pre_mix;
+    gzla_kernel_t k_hc_post;
+    gzla_kernel_t k_gdn_conv;
+    gzla_kernel_t k_gdn_l2;
+    gzla_kernel_t k_gdn_bg;
+    gzla_kernel_t k_gdn_rec;
+    gzla_kernel_t k_gdn_norm;
+    gzla_kernel_t k_qsa_rope;
+    gzla_kernel_t k_qsa_attn;
+    gzla_kernel_t k_ple_gate;
+    gzla_kernel_t k_ple_conv;
+    gzla_kernel_t k_swiglu;
+
+    /* Host-mmap'd embedding tables (zero GPU copy) */
+    const gzla_gguf_tensor_t *t_tok_embd;
+    const gzla_gguf_tensor_t *t_ple_embd;
+
+    /* Output head weights on GPU */
+    gzla_gpu_weight_t output_hc_norm;
+    gzla_gpu_weight_t output_hc_down;
+    gzla_gpu_weight_t output_hc_up;
+    gzla_gpu_weight_t output_lm_head;
+
+    gzla_qwen4_layer_t layers[Q4_MAX_LAYERS];
+
+    /* Reusable activation scratch buffers on GPU */
+    gzla_kfd_buf_t b_res_hc;     /* [4 * 2048] */
+    gzla_kfd_buf_t b_xn;         /* [4 * 2048] */
+    gzla_kfd_buf_t b_lo_inj;     /* [260] */
+    gzla_kfd_buf_t b_hc_gate;    /* [4 * 2048] */
+    gzla_kfd_buf_t b_cur;        /* [2048] */
+    gzla_kfd_buf_t b_block_out;  /* [2048] */
+    gzla_kfd_buf_t b_ple_emb;    /* [2048] */
+    gzla_kfd_buf_t b_ple_key;    /* [8192] */
+    gzla_kfd_buf_t b_ple_val;    /* [2048] */
+    gzla_kfd_buf_t b_ple_gated;  /* [8192] */
+    gzla_kfd_buf_t b_ple_normed; /* [8192] */
+    gzla_kfd_buf_t b_qkvz;       /* [12288] */
+    gzla_kfd_buf_t b_conv_out;   /* [8192] */
+    gzla_kfd_buf_t b_ba;         /* [64] */
+    gzla_kfd_buf_t b_beta;       /* [32] */
+    gzla_kfd_buf_t b_g;          /* [32] */
+    gzla_kfd_buf_t b_gdn_out;    /* [4096] */
+    gzla_kfd_buf_t b_gdn_norm;   /* [4096] */
+    gzla_kfd_buf_t b_q_full;     /* [8192] */
+    gzla_kfd_buf_t b_k_cur;      /* [512] */
+    gzla_kfd_buf_t b_v_cur;      /* [512] */
+    gzla_kfd_buf_t b_q_rot;      /* [4096] */
+    gzla_kfd_buf_t b_q_gate;     /* [4096] */
+    gzla_kfd_buf_t b_attn_out;   /* [4096] */
+    gzla_kfd_buf_t b_cos;        /* [32] */
+    gzla_kfd_buf_t b_sin;        /* [32] */
+    gzla_kfd_buf_t b_router;     /* [256] */
+    gzla_kfd_buf_t b_sh_logit;   /* [1] */
+    gzla_kfd_buf_t b_sh_gate;    /* [1] */
+    gzla_kfd_buf_t b_exp_ids;    /* [8] u32 */
+    gzla_kfd_buf_t b_exp_w;      /* [8] f32 */
+    gzla_kfd_buf_t b_exp_act;    /* [8 * 512] */
+    gzla_kfd_buf_t b_sh_gate_v;  /* [512] */
+    gzla_kfd_buf_t b_sh_up_v;    /* [512] */
+    gzla_kfd_buf_t b_sh_act;     /* [512] */
+    gzla_kfd_buf_t b_sh_down;    /* [2048] */
+    gzla_kfd_buf_t b_logits;     /* [vocab_size] */
+
+    /* Token history for PLE n-gram hashing */
+    int32_t *tok_hist;
+    uint32_t tok_pos;
+} gzla_qwen4_t;
+
+int  gzla_qwen4_load(gzla_qwen4_t *m, const char *gguf_path, const char *kernel_dir, uint32_t max_ctx);
+void gzla_qwen4_free(gzla_qwen4_t *m);
+void gzla_qwen4_reset(gzla_qwen4_t *m);
+
+/* Run 1 token through all 40 layers + LM head; returns logits pointer (vocab_size floats) */
+const float *gzla_qwen4_forward(gzla_qwen4_t *m, int32_t token_id, bool compute_logits);
+
+#endif /* GORGONZOLA_QWEN4_H */

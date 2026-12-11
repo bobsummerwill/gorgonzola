@@ -1,0 +1,125 @@
+#ifndef GORGONZOLA_GGUF_H
+#define GORGONZOLA_GGUF_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/* GGML tensor types used in GGUF v3 */
+typedef enum {
+    GGML_TYPE_F32  = 0,
+    GGML_TYPE_F16  = 1,
+    GGML_TYPE_Q4_0 = 2,
+    GGML_TYPE_Q4_1 = 3,
+    GGML_TYPE_Q5_0 = 6,
+    GGML_TYPE_Q5_1 = 7,
+    GGML_TYPE_Q8_0 = 8,
+    GGML_TYPE_Q4_K = 12,
+    GGML_TYPE_Q5_K = 13,
+    GGML_TYPE_Q6_K = 14,
+    GGML_TYPE_BF16 = 30,
+} ggml_type_t;
+
+typedef struct {
+    char        name[128];
+    uint32_t    ndims;
+    uint64_t    ne[4];        /* ne[0] = inner (K), ne[1] = rows (M), ne[2] = experts */
+    uint32_t    type;
+    uint64_t    offset;       /* relative to data_start */
+    const void *data;         /* direct pointer into mmap'd file */
+    size_t      nbytes;
+} gzla_gguf_tensor_t;
+
+typedef struct {
+    char     arch[64];
+    uint32_t n_layer;
+    uint32_t n_embd;
+    uint32_t n_head;
+    uint32_t n_head_kv;
+    uint32_t head_dim;
+    uint32_t n_rot;
+    uint32_t n_expert;
+    uint32_t n_expert_used;
+    uint32_t n_ff_exp;
+    uint32_t n_ff_shexp;
+    uint32_t full_attn_interval;
+    uint32_t hc_count;
+    uint32_t hc_lowrank;
+    uint32_t ssm_conv_kernel;
+    uint32_t ssm_state_size;
+    uint32_t ssm_group_count;
+    uint32_t ssm_dt_rank;
+    uint32_t ssm_inner_size;
+    float    rms_norm_eps;
+    float    rope_freq_base;
+
+    /* PLE n-gram embedding params */
+    int32_t  ple_layer;              /* -1 if none */
+    uint32_t ple_ngram_size;
+    uint32_t ple_heads_per_ngram;
+    uint32_t ple_n_heads;
+    uint32_t ple_conv_kernel;
+    uint32_t ple_head_dim;
+    int32_t  ple_eos_token_id;
+    uint64_t ple_multipliers[8];
+    uint64_t ple_head_offsets[32];
+    uint64_t ple_head_vocab_sizes[32];
+
+    /* Tokenizer */
+    uint32_t vocab_size;
+    int32_t  bos_token_id;
+    int32_t  eos_token_id;
+} gzla_qwen4_hparams_t;
+
+typedef struct {
+    int                   fd;
+    void                 *map_base;
+    size_t                map_size;
+    uint64_t              data_start;
+    uint32_t              alignment;
+    uint32_t              n_tensors;
+    gzla_gguf_tensor_t   *tensors;
+    gzla_qwen4_hparams_t  hp;
+
+    /* Vocab strings (pointing into mmap or heap) */
+    uint32_t              n_vocab;
+    char                **vocab_tokens;
+    uint32_t             *vocab_lens;
+} gzla_gguf_t;
+
+int  gzla_gguf_open(const char *path, gzla_gguf_t *g);
+void gzla_gguf_close(gzla_gguf_t *g);
+const gzla_gguf_tensor_t *gzla_gguf_find(const gzla_gguf_t *g, const char *name);
+
+/* Scalar fp16/bf16 conversion */
+float gzla_fp16_to_f32(uint16_t h);
+float gzla_bf16_to_f32(uint16_t b);
+
+/* Dequantize a single Q4_0 row of K elements to F32 */
+void  gzla_dequant_q4_0_row(const void *src, float *dst, uint32_t K);
+/* Dequantize a single Q4_1 row of K elements to F32 */
+void  gzla_dequant_q4_1_row(const void *src, float *dst, uint32_t K);
+/* Dequantize F16/BF16 array to F32 */
+void  gzla_dequant_f16(const uint16_t *src, float *dst, size_t n);
+void  gzla_dequant_bf16(const uint16_t *src, float *dst, size_t n);
+
+/*
+ * Lossless wave32-swizzled repackers (Q4_0 -> Q4_G32, Q4_1 -> Q4A_G32).
+ * Layout per group-block of L lanes (L=32 if K%1024==0, L=16 if K==512, L=8 if K==256):
+ *   Q4_G32  : float scales[L] + uint8 quants[L * 16]   (20 * L bytes per 32*L weights)
+ *   Q4A_G32 : float scales[L] + float mins[L] + uint8 quants[L * 16] (24 * L bytes per 32*L weights)
+ * Note: Q4_G32 nibbles are signed 4-bit [-8..+7]; Q4A_G32 nibbles are unsigned 4-bit [0..15].
+ */
+size_t gzla_repack_q4_0_bytes(uint64_t n_rows, uint32_t K);
+void   gzla_repack_q4_0_to_g32(const void *src, uint8_t *dst, uint64_t n_rows, uint32_t K);
+
+size_t gzla_repack_q4_1_bytes(uint64_t n_rows, uint32_t K);
+void   gzla_repack_q4_1_to_g32a(const void *src, uint8_t *dst, uint64_t n_rows, uint32_t K);
+
+/* GPT-2 byte-level BPE detokenizer helper: decode token id into UTF-8 buffer */
+size_t gzla_gguf_decode_token(const gzla_gguf_t *g, int32_t tok, char *out, size_t cap);
+
+/* Greedy longest-match / byte-fallback encoder for testing prompts */
+int    gzla_gguf_encode_simple(const gzla_gguf_t *g, const char *text, int32_t *out, int max_toks);
+
+#endif /* GORGONZOLA_GGUF_H */

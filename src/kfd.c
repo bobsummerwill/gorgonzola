@@ -355,8 +355,8 @@ int gzla_kfd_open(gzla_kfd_t *ctx) {
     xn.xnack_enabled = 0;
     ioctl(ctx->kfd_fd, AMDKFD_IOC_SET_XNACK_MODE, &xn);
 
-    /* Allocate AQL ring buffer (64 KB = 1024 packets; plain coherent GTT on gfx11/MES) */
-    ctx->ring_size  = 64 * 1024;
+    /* Allocate AQL ring buffer (256 KB = 4096 packets; plain coherent GTT on gfx11/MES) */
+    ctx->ring_size  = 256 * 1024;
     ctx->ring_slots = ctx->ring_size / sizeof(gzla_aql_dispatch_pkt_t);
     uint32_t ring_flags = KFD_IOC_ALLOC_MEM_FLAGS_GTT
                         | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
@@ -389,7 +389,7 @@ int gzla_kfd_open(gzla_kfd_t *ctx) {
     ctx->signal->kind  = 1; /* AMD_SIGNAL_KIND_USER */
     ctx->signal->value = 0;
 
-    if (kfd_alloc_raw(ctx, 256 * 1024, 4096, ctrl_flags, &ctx->kernarg_buf) != 0) {
+    if (kfd_alloc_raw(ctx, 1024 * 1024, 4096, ctrl_flags, &ctx->kernarg_buf) != 0) {
         gzla_kfd_close(ctx);
         return -1;
     }
@@ -581,11 +581,11 @@ int gzla_kfd_dispatch_async(gzla_kfd_t *ctx,
     pkt->completion_signal    = sig ? (uint64_t)(uintptr_t)sig : 0;
 
     /* Publish header LAST with release semantics so CP sees a complete packet.
-     * Use AGENT scope for GPU-to-GPU pipelined ops (keeps 32 MB MALL hot) and
-     * SYSTEM scope when signaling completion back to the host CPU. */
-    uint16_t scope = sig ? GZLA_HSA_FENCE_SCOPE_SYSTEM : GZLA_HSA_FENCE_SCOPE_AGENT;
+     * GTT unified-memory buffers on gfx1151 require SYSTEM fence scope for
+     * producer->consumer cache coherency between pipelined dispatches. */
     uint16_t hdr = gzla_aql_header(GZLA_HSA_PKT_TYPE_KERNEL_DISPATCH, true,
-                                   scope, scope);
+                                   GZLA_HSA_FENCE_SCOPE_SYSTEM,
+                                   GZLA_HSA_FENCE_SCOPE_SYSTEM);
     atomic_store_explicit((_Atomic uint16_t *)&pkt->header, hdr, memory_order_release);
 
     /* Advance write pointer and ring the MMIO doorbell (ZERO SYSCALLS) */

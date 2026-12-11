@@ -1,0 +1,690 @@
+#define _GNU_SOURCE
+#include "qwen4.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static double now_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static int load_weight_tensor(gzla_kfd_t *kfd, const gzla_gguf_t *g,
+                              const char *name, gzla_gpu_weight_t *out) {
+    const gzla_gguf_tensor_t *t = gzla_gguf_find(g, name);
+    if (!t) {
+        fprintf(stderr, "[qwen4] missing tensor: %s\n", name);
+        return -1;
+    }
+    out->type = t->type;
+    uint32_t K = (uint32_t)t->ne[0];
+    uint64_t n_rows = 1;
+    for (uint32_t d = 1; d < t->ndims; d++) n_rows *= t->ne[d];
+
+    if (t->type == GGML_TYPE_Q4_0) {
+        size_t nb = gzla_repack_q4_0_bytes(n_rows, K);
+        if (gzla_kfd_alloc(kfd, nb, false, false, &out->buf) != 0) return -1;
+        gzla_repack_q4_0_to_g32(t->data, (uint8_t *)out->buf.ptr, n_rows, K);
+        gzla_kfd_flush_cpu_cache(out->buf.ptr, nb);
+    } else if (t->type == GGML_TYPE_Q4_1) {
+        size_t nb = gzla_repack_q4_1_bytes(n_rows, K);
+        if (gzla_kfd_alloc(kfd, nb, false, false, &out->buf) != 0) return -1;
+        gzla_repack_q4_1_to_g32a(t->data, (uint8_t *)out->buf.ptr, n_rows, K);
+        gzla_kfd_flush_cpu_cache(out->buf.ptr, nb);
+    } else if (t->type == GGML_TYPE_F32) {
+        size_t nb = t->nbytes;
+        if (gzla_kfd_alloc(kfd, nb, false, false, &out->buf) != 0) return -1;
+        memcpy(out->buf.ptr, t->data, nb);
+        gzla_kfd_flush_cpu_cache(out->buf.ptr, nb);
+    } else if (t->type == GGML_TYPE_F16) {
+        size_t n_elems = (size_t)K * (size_t)n_rows;
+        size_t nb = n_elems * sizeof(float);
+        if (gzla_kfd_alloc(kfd, nb, false, false, &out->buf) != 0) return -1;
+        gzla_dequant_f16((const uint16_t *)t->data, (float *)out->buf.ptr, n_elems);
+        gzla_kfd_flush_cpu_cache(out->buf.ptr, nb);
+        out->type = GGML_TYPE_F32;
+    } else if (t->type == GGML_TYPE_BF16) {
+        size_t n_elems = (size_t)K * (size_t)n_rows;
+        size_t nb = n_elems * sizeof(float);
+        if (gzla_kfd_alloc(kfd, nb, false, false, &out->buf) != 0) return -1;
+        gzla_dequant_bf16((const uint16_t *)t->data, (float *)out->buf.ptr, n_elems);
+        gzla_kfd_flush_cpu_cache(out->buf.ptr, nb);
+        out->type = GGML_TYPE_F32;
+    } else if (t->type == GGML_TYPE_Q6_K) {
+        size_t nb = t->nbytes;
+        if (gzla_kfd_alloc(kfd, nb, false, false, &out->buf) != 0) return -1;
+        memcpy(out->buf.ptr, t->data, nb);
+        gzla_kfd_flush_cpu_cache(out->buf.ptr, nb);
+    } else {
+        fprintf(stderr, "[qwen4] unsupported dtype %u for %s\n", t->type, name);
+        return -1;
+    }
+    return 0;
+}
+
+static int load_layer_tensor(gzla_kfd_t *kfd, const gzla_gguf_t *g,
+                             int il, const char *suffix, gzla_gpu_weight_t *out) {
+    char name[128];
+    snprintf(name, sizeof(name), "blk.%d.%s", il, suffix);
+    return load_weight_tensor(kfd, g, name, out);
+}
+
+static int get_kern(const gzla_hsaco_t *mod, const char *sym, gzla_kernel_t *out) {
+    if (gzla_hsaco_get_kernel(mod, sym, out) != 0) {
+        fprintf(stderr, "[qwen4] missing kernel %s\n", sym);
+        return -1;
+    }
+    return 0;
+}
+
+int gzla_qwen4_load(gzla_qwen4_t *m, const char *gguf_path, const char *kernel_dir, uint32_t max_ctx) {
+    memset(m, 0, sizeof(*m));
+    m->max_ctx = max_ctx ? max_ctx : 2048;
+    double t0 = now_sec();
+
+    if (gzla_gguf_open(gguf_path, &m->gguf) != 0) return -1;
+    m->hp = m->gguf.hp;
+    printf("[qwen4] GGUF opened: arch=%s L=%u D=%u H=%u KVH=%u HD=%u n_rot=%u E=%u topK=%u F=%u HC=%u PLE_L=%d vocab=%u\n",
+           m->hp.arch, m->hp.n_layer, m->hp.n_embd, m->hp.n_head, m->hp.n_head_kv,
+           m->hp.head_dim, m->hp.n_rot, m->hp.n_expert, m->hp.n_expert_used,
+           m->hp.n_ff_exp, m->hp.hc_count, m->hp.ple_layer, m->hp.vocab_size);
+
+    if (gzla_kfd_open(&m->kfd) != 0) { gzla_gguf_close(&m->gguf); return -1; }
+
+    char p1[512], p2[512];
+    snprintf(p1, sizeof(p1), "%s/qwen4_ops.hsaco", kernel_dir);
+    snprintf(p2, sizeof(p2), "%s/swiglu_f32.hsaco", kernel_dir);
+    if (gzla_hsaco_load(&m->kfd, p1, &m->mod_qwen4) != 0 ||
+        gzla_hsaco_load(&m->kfd, p2, &m->mod_swiglu) != 0) {
+        gzla_qwen4_free(m); return -1;
+    }
+
+    if (get_kern(&m->mod_qwen4, "gemv_q4_scaled",      &m->k_gemv_q4_scaled)  != 0 ||
+        get_kern(&m->mod_qwen4, "gemv_q4_k256",        &m->k_gemv_q4_k256)    != 0 ||
+        get_kern(&m->mod_qwen4, "gemv_q4_k512",        &m->k_gemv_q4_k512)    != 0 ||
+        get_kern(&m->mod_qwen4, "gemv_q4a_scaled",     &m->k_gemv_q4a_scaled) != 0 ||
+        get_kern(&m->mod_qwen4, "gemv_q4a_k512",       &m->k_gemv_q4a_k512)   != 0 ||
+        get_kern(&m->mod_qwen4, "gemv_f32",            &m->k_gemv_f32)        != 0 ||
+        get_kern(&m->mod_qwen4, "gemv_q6k",            &m->k_gemv_q6k)        != 0 ||
+        get_kern(&m->mod_qwen4, "moe_topk_softmax",    &m->k_moe_topk)        != 0 ||
+        get_kern(&m->mod_qwen4, "moe_gate_up_swiglu_q4", &m->k_moe_gate_up)   != 0 ||
+        get_kern(&m->mod_qwen4, "moe_down_reduce_q4a", &m->k_moe_down_red)    != 0 ||
+        get_kern(&m->mod_qwen4, "moe_down_reduce_q4",  &m->k_moe_down_red_q4) != 0 ||
+        get_kern(&m->mod_qwen4, "hc_rmsnorm_4",        &m->k_hc_norm)         != 0 ||
+        get_kern(&m->mod_qwen4, "silu_inplace",        &m->k_silu)            != 0 ||
+        get_kern(&m->mod_qwen4, "hc_pre_gate_mean",    &m->k_hc_pre_mix)      != 0 ||
+        get_kern(&m->mod_qwen4, "hc_post_combine",     &m->k_hc_post)         != 0 ||
+        get_kern(&m->mod_qwen4, "gdn_conv_silu",       &m->k_gdn_conv)        != 0 ||
+        get_kern(&m->mod_qwen4, "gdn_l2_norm",         &m->k_gdn_l2)          != 0 ||
+        get_kern(&m->mod_qwen4, "gdn_beta_gate",       &m->k_gdn_bg)          != 0 ||
+        get_kern(&m->mod_qwen4, "gdn_recurrence",      &m->k_gdn_rec)         != 0 ||
+        get_kern(&m->mod_qwen4, "gdn_gated_rmsnorm",   &m->k_gdn_norm)        != 0 ||
+        get_kern(&m->mod_qwen4, "qsa_qk_norm_rope_kv", &m->k_qsa_rope)        != 0 ||
+        get_kern(&m->mod_qwen4, "qsa_gqa_attn_gated",  &m->k_qsa_attn)        != 0 ||
+        get_kern(&m->mod_qwen4, "ple_gate_norm",       &m->k_ple_gate)        != 0 ||
+        get_kern(&m->mod_qwen4, "ple_dilated_conv_add", &m->k_ple_conv)       != 0 ||
+        get_kern(&m->mod_swiglu, "swiglu_f32",         &m->k_swiglu)          != 0) {
+        gzla_qwen4_free(m); return -1;
+    }
+
+    m->t_tok_embd = gzla_gguf_find(&m->gguf, "token_embd.weight");
+    m->t_ple_embd = gzla_gguf_find(&m->gguf, "per_layer_token_embd.weight");
+    if (!m->t_tok_embd) { fprintf(stderr, "[qwen4] missing token_embd.weight\n"); gzla_qwen4_free(m); return -1; }
+
+    if (load_weight_tensor(&m->kfd, &m->gguf, "output_hc_norm.weight", &m->output_hc_norm) != 0 ||
+        load_weight_tensor(&m->kfd, &m->gguf, "output_hc_down.weight", &m->output_hc_down) != 0 ||
+        load_weight_tensor(&m->kfd, &m->gguf, "output_hc_up.weight",   &m->output_hc_up)   != 0 ||
+        load_weight_tensor(&m->kfd, &m->gguf, "output.weight",         &m->output_lm_head) != 0) {
+        gzla_qwen4_free(m); return -1;
+    }
+
+    for (uint32_t il = 0; il < m->hp.n_layer; il++) {
+        gzla_qwen4_layer_t *L = &m->layers[il];
+        L->is_linear = ((il + 1) % m->hp.full_attn_interval != 0);
+        L->is_ple    = ((int32_t)il == m->hp.ple_layer);
+
+        if (load_layer_tensor(&m->kfd, &m->gguf, il, "hc_attn_norm.weight",        &L->hc_attn_norm)        != 0 ||
+            load_layer_tensor(&m->kfd, &m->gguf, il, "hc_attn_down_inject.weight", &L->hc_attn_down_inject) != 0 ||
+            load_layer_tensor(&m->kfd, &m->gguf, il, "hc_attn_up.weight",          &L->hc_attn_up)          != 0 ||
+            load_layer_tensor(&m->kfd, &m->gguf, il, "hc_ffn_norm.weight",         &L->hc_ffn_norm)         != 0 ||
+            load_layer_tensor(&m->kfd, &m->gguf, il, "hc_ffn_down_inject.weight",  &L->hc_ffn_down_inject)  != 0 ||
+            load_layer_tensor(&m->kfd, &m->gguf, il, "hc_ffn_up.weight",           &L->hc_ffn_up)           != 0) {
+            gzla_qwen4_free(m); return -1;
+        }
+
+        if (L->is_ple) {
+            if (load_layer_tensor(&m->kfd, &m->gguf, il, "ple_key.weight",        &L->ple_key)        != 0 ||
+                load_layer_tensor(&m->kfd, &m->gguf, il, "ple_value.weight",      &L->ple_value)      != 0 ||
+                load_layer_tensor(&m->kfd, &m->gguf, il, "ple_norm_key.weight",   &L->ple_norm_key)   != 0 ||
+                load_layer_tensor(&m->kfd, &m->gguf, il, "ple_norm_query.weight", &L->ple_norm_query) != 0 ||
+                load_layer_tensor(&m->kfd, &m->gguf, il, "ple_norm_conv.weight",  &L->ple_norm_conv)  != 0 ||
+                load_layer_tensor(&m->kfd, &m->gguf, il, "ple_conv1d.weight",     &L->ple_conv1d)     != 0 ||
+                gzla_kfd_alloc(&m->kfd, 8192u * 9u * 4u, false, false, &L->ple_conv_state) != 0) {
+                gzla_qwen4_free(m); return -1;
+            }
+        }
+
+        if (L->is_linear) {
+            if (load_layer_tensor(&m->kfd, &m->gguf, il, "attn_qkv_gate.weight",  &L->attn_qkv_gate)  != 0 ||
+                load_layer_tensor(&m->kfd, &m->gguf, il, "ssm_beta_alpha.weight", &L->ssm_beta_alpha) != 0 ||
+                load_layer_tensor(&m->kfd, &m->gguf, il, "ssm_conv1d.weight",     &L->ssm_conv1d)     != 0 ||
+                load_layer_tensor(&m->kfd, &m->gguf, il, "ssm_dt.bias",           &L->ssm_dt)         != 0 ||
+                load_layer_tensor(&m->kfd, &m->gguf, il, "ssm_a",                 &L->ssm_a)          != 0 ||
+                load_layer_tensor(&m->kfd, &m->gguf, il, "ssm_norm.weight",       &L->ssm_norm)       != 0 ||
+                load_layer_tensor(&m->kfd, &m->gguf, il, "ssm_out.weight",        &L->ssm_out)        != 0 ||
+                gzla_kfd_alloc(&m->kfd, 8192u * 3u * 4u, false, false, &L->gdn_conv_state) != 0 ||
+                gzla_kfd_alloc(&m->kfd, 32u * 128u * 128u * 4u, false, false, &L->gdn_ssm_state) != 0) {
+                gzla_qwen4_free(m); return -1;
+            }
+        } else {
+            size_t kv_bytes = (size_t)m->max_ctx * m->hp.n_head_kv * m->hp.head_dim * 4u;
+            if (load_layer_tensor(&m->kfd, &m->gguf, il, "attn_q.weight",      &L->attn_q)      != 0 ||
+                load_layer_tensor(&m->kfd, &m->gguf, il, "attn_k.weight",      &L->attn_k)      != 0 ||
+                load_layer_tensor(&m->kfd, &m->gguf, il, "attn_v.weight",      &L->attn_v)      != 0 ||
+                load_layer_tensor(&m->kfd, &m->gguf, il, "attn_q_norm.weight", &L->attn_q_norm) != 0 ||
+                load_layer_tensor(&m->kfd, &m->gguf, il, "attn_k_norm.weight", &L->attn_k_norm) != 0 ||
+                load_layer_tensor(&m->kfd, &m->gguf, il, "attn_output.weight", &L->attn_output) != 0 ||
+                gzla_kfd_alloc(&m->kfd, kv_bytes, false, false, &L->k_cache) != 0 ||
+                gzla_kfd_alloc(&m->kfd, kv_bytes, false, false, &L->v_cache) != 0) {
+                gzla_qwen4_free(m); return -1;
+            }
+        }
+
+        if (load_layer_tensor(&m->kfd, &m->gguf, il, "ffn_gate_inp.weight",       &L->ffn_gate_inp)       != 0 ||
+            load_layer_tensor(&m->kfd, &m->gguf, il, "ffn_gate_exps.weight",      &L->ffn_gate_exps)      != 0 ||
+            load_layer_tensor(&m->kfd, &m->gguf, il, "ffn_up_exps.weight",        &L->ffn_up_exps)        != 0 ||
+            load_layer_tensor(&m->kfd, &m->gguf, il, "ffn_down_exps.weight",      &L->ffn_down_exps)      != 0 ||
+            load_layer_tensor(&m->kfd, &m->gguf, il, "ffn_gate_inp_shexp.weight", &L->ffn_gate_inp_shexp) != 0 ||
+            load_layer_tensor(&m->kfd, &m->gguf, il, "ffn_gate_shexp.weight",     &L->ffn_gate_shexp)     != 0 ||
+            load_layer_tensor(&m->kfd, &m->gguf, il, "ffn_up_shexp.weight",       &L->ffn_up_shexp)       != 0 ||
+            load_layer_tensor(&m->kfd, &m->gguf, il, "ffn_down_shexp.weight",     &L->ffn_down_shexp)     != 0) {
+            gzla_qwen4_free(m); return -1;
+        }
+        if ((il + 1) % 10 == 0 || il == m->hp.n_layer - 1) {
+            printf("[qwen4] loaded %u/%u layers (%.1fs)\n", il + 1, m->hp.n_layer, now_sec() - t0);
+            fflush(stdout);
+        }
+    }
+
+    /* Allocate reusable scratch buffers */
+    uint32_t D = m->hp.n_embd;
+    uint32_t HC_D = m->hp.hc_count * D;
+    if (gzla_kfd_alloc(&m->kfd, HC_D * 4u, false, false, &m->b_res_hc)     != 0 ||
+        gzla_kfd_alloc(&m->kfd, HC_D * 4u, false, false, &m->b_xn)         != 0 ||
+        gzla_kfd_alloc(&m->kfd, 4096u,     false, false, &m->b_lo_inj)     != 0 ||
+        gzla_kfd_alloc(&m->kfd, HC_D * 4u, false, false, &m->b_hc_gate)    != 0 ||
+        gzla_kfd_alloc(&m->kfd, D * 4u,    false, false, &m->b_cur)        != 0 ||
+        gzla_kfd_alloc(&m->kfd, D * 4u,    false, false, &m->b_block_out)  != 0 ||
+        gzla_kfd_alloc(&m->kfd, D * 4u,    false, false, &m->b_ple_emb)    != 0 ||
+        gzla_kfd_alloc(&m->kfd, HC_D * 4u, false, false, &m->b_ple_key)    != 0 ||
+        gzla_kfd_alloc(&m->kfd, D * 4u,    false, false, &m->b_ple_val)    != 0 ||
+        gzla_kfd_alloc(&m->kfd, HC_D * 4u, false, false, &m->b_ple_gated)  != 0 ||
+        gzla_kfd_alloc(&m->kfd, HC_D * 4u, false, false, &m->b_ple_normed) != 0 ||
+        gzla_kfd_alloc(&m->kfd, 12288u * 4u, false, false, &m->b_qkvz)     != 0 ||
+        gzla_kfd_alloc(&m->kfd, 8192u * 4u,  false, false, &m->b_conv_out) != 0 ||
+        gzla_kfd_alloc(&m->kfd, 4096u,     false, false, &m->b_ba)         != 0 ||
+        gzla_kfd_alloc(&m->kfd, 4096u,     false, false, &m->b_beta)       != 0 ||
+        gzla_kfd_alloc(&m->kfd, 4096u,     false, false, &m->b_g)          != 0 ||
+        gzla_kfd_alloc(&m->kfd, 4096u * 4u, false, false, &m->b_gdn_out)   != 0 ||
+        gzla_kfd_alloc(&m->kfd, 4096u * 4u, false, false, &m->b_gdn_norm)  != 0 ||
+        gzla_kfd_alloc(&m->kfd, 8192u * 4u, false, false, &m->b_q_full)    != 0 ||
+        gzla_kfd_alloc(&m->kfd, 4096u,     false, false, &m->b_k_cur)      != 0 ||
+        gzla_kfd_alloc(&m->kfd, 4096u,     false, false, &m->b_v_cur)      != 0 ||
+        gzla_kfd_alloc(&m->kfd, 4096u * 4u, false, false, &m->b_q_rot)     != 0 ||
+        gzla_kfd_alloc(&m->kfd, 4096u * 4u, false, false, &m->b_q_gate)    != 0 ||
+        gzla_kfd_alloc(&m->kfd, 4096u * 4u, false, false, &m->b_attn_out)  != 0 ||
+        gzla_kfd_alloc(&m->kfd, 4096u,     false, false, &m->b_cos)        != 0 ||
+        gzla_kfd_alloc(&m->kfd, 4096u,     false, false, &m->b_sin)        != 0 ||
+        gzla_kfd_alloc(&m->kfd, 4096u,     false, false, &m->b_router)     != 0 ||
+        gzla_kfd_alloc(&m->kfd, 4096u,     false, false, &m->b_sh_logit)   != 0 ||
+        gzla_kfd_alloc(&m->kfd, 4096u,     false, false, &m->b_sh_gate)    != 0 ||
+        gzla_kfd_alloc(&m->kfd, 4096u,     false, false, &m->b_exp_ids)    != 0 ||
+        gzla_kfd_alloc(&m->kfd, 4096u,     false, false, &m->b_exp_w)      != 0 ||
+        gzla_kfd_alloc(&m->kfd, 8u * 512u * 4u, false, false, &m->b_exp_act) != 0 ||
+        gzla_kfd_alloc(&m->kfd, 4096u,     false, false, &m->b_sh_gate_v)  != 0 ||
+        gzla_kfd_alloc(&m->kfd, 4096u,     false, false, &m->b_sh_up_v)    != 0 ||
+        gzla_kfd_alloc(&m->kfd, 4096u,     false, false, &m->b_sh_act)     != 0 ||
+        gzla_kfd_alloc(&m->kfd, D * 4u,    false, false, &m->b_sh_down)    != 0 ||
+        gzla_kfd_alloc(&m->kfd, (size_t)m->hp.vocab_size * 4u, false, false, &m->b_logits) != 0) {
+        gzla_qwen4_free(m); return -1;
+    }
+
+    m->tok_hist = (int32_t *)calloc(m->max_ctx, sizeof(int32_t));
+    gzla_qwen4_reset(m);
+    printf("[qwen4] READY on /dev/kfd in %.2fs (PLE 11.5GB zero-copy mmap)\n", now_sec() - t0);
+    return 0;
+}
+
+void gzla_qwen4_reset(gzla_qwen4_t *m) {
+    m->tok_pos = 0;
+    for (uint32_t il = 0; il < m->hp.n_layer; il++) {
+        gzla_qwen4_layer_t *L = &m->layers[il];
+        if (L->gdn_conv_state.ptr) memset(L->gdn_conv_state.ptr, 0, L->gdn_conv_state.size);
+        if (L->gdn_ssm_state.ptr)  memset(L->gdn_ssm_state.ptr,  0, L->gdn_ssm_state.size);
+        if (L->ple_conv_state.ptr) memset(L->ple_conv_state.ptr, 0, L->ple_conv_state.size);
+        if (L->k_cache.ptr)        memset(L->k_cache.ptr,        0, L->k_cache.size);
+        if (L->v_cache.ptr)        memset(L->v_cache.ptr,        0, L->v_cache.size);
+    }
+}
+
+static void free_w(gzla_kfd_t *kfd, gzla_gpu_weight_t *w) {
+    gzla_kfd_free(kfd, &w->buf);
+}
+
+void gzla_qwen4_free(gzla_qwen4_t *m) {
+    if (!m) return;
+    free(m->tok_hist);
+    for (uint32_t il = 0; il < Q4_MAX_LAYERS; il++) {
+        gzla_qwen4_layer_t *L = &m->layers[il];
+        free_w(&m->kfd, &L->hc_attn_norm); free_w(&m->kfd, &L->hc_attn_down_inject); free_w(&m->kfd, &L->hc_attn_up);
+        free_w(&m->kfd, &L->hc_ffn_norm);  free_w(&m->kfd, &L->hc_ffn_down_inject);  free_w(&m->kfd, &L->hc_ffn_up);
+        free_w(&m->kfd, &L->ple_key); free_w(&m->kfd, &L->ple_value); free_w(&m->kfd, &L->ple_norm_key);
+        free_w(&m->kfd, &L->ple_norm_query); free_w(&m->kfd, &L->ple_norm_conv); free_w(&m->kfd, &L->ple_conv1d);
+        free_w(&m->kfd, &L->attn_qkv_gate); free_w(&m->kfd, &L->ssm_beta_alpha); free_w(&m->kfd, &L->ssm_conv1d);
+        free_w(&m->kfd, &L->ssm_dt); free_w(&m->kfd, &L->ssm_a); free_w(&m->kfd, &L->ssm_norm); free_w(&m->kfd, &L->ssm_out);
+        free_w(&m->kfd, &L->attn_q); free_w(&m->kfd, &L->attn_k); free_w(&m->kfd, &L->attn_v);
+        free_w(&m->kfd, &L->attn_q_norm); free_w(&m->kfd, &L->attn_k_norm); free_w(&m->kfd, &L->attn_output);
+        free_w(&m->kfd, &L->ffn_gate_inp); free_w(&m->kfd, &L->ffn_gate_exps); free_w(&m->kfd, &L->ffn_up_exps);
+        free_w(&m->kfd, &L->ffn_down_exps); free_w(&m->kfd, &L->ffn_gate_inp_shexp); free_w(&m->kfd, &L->ffn_gate_shexp);
+        free_w(&m->kfd, &L->ffn_up_shexp); free_w(&m->kfd, &L->ffn_down_shexp);
+        gzla_kfd_free(&m->kfd, &L->gdn_conv_state); gzla_kfd_free(&m->kfd, &L->gdn_ssm_state);
+        gzla_kfd_free(&m->kfd, &L->ple_conv_state); gzla_kfd_free(&m->kfd, &L->k_cache); gzla_kfd_free(&m->kfd, &L->v_cache);
+    }
+    free_w(&m->kfd, &m->output_hc_norm); free_w(&m->kfd, &m->output_hc_down);
+    free_w(&m->kfd, &m->output_hc_up);   free_w(&m->kfd, &m->output_lm_head);
+    gzla_kfd_free(&m->kfd, &m->b_res_hc); gzla_kfd_free(&m->kfd, &m->b_xn); gzla_kfd_free(&m->kfd, &m->b_lo_inj);
+    gzla_kfd_free(&m->kfd, &m->b_hc_gate); gzla_kfd_free(&m->kfd, &m->b_cur); gzla_kfd_free(&m->kfd, &m->b_block_out);
+    gzla_kfd_free(&m->kfd, &m->b_ple_emb); gzla_kfd_free(&m->kfd, &m->b_ple_key); gzla_kfd_free(&m->kfd, &m->b_ple_val);
+    gzla_kfd_free(&m->kfd, &m->b_ple_gated); gzla_kfd_free(&m->kfd, &m->b_ple_normed);
+    gzla_kfd_free(&m->kfd, &m->b_qkvz); gzla_kfd_free(&m->kfd, &m->b_conv_out); gzla_kfd_free(&m->kfd, &m->b_ba);
+    gzla_kfd_free(&m->kfd, &m->b_beta); gzla_kfd_free(&m->kfd, &m->b_g); gzla_kfd_free(&m->kfd, &m->b_gdn_out);
+    gzla_kfd_free(&m->kfd, &m->b_gdn_norm); gzla_kfd_free(&m->kfd, &m->b_q_full); gzla_kfd_free(&m->kfd, &m->b_k_cur);
+    gzla_kfd_free(&m->kfd, &m->b_v_cur); gzla_kfd_free(&m->kfd, &m->b_q_rot); gzla_kfd_free(&m->kfd, &m->b_q_gate);
+    gzla_kfd_free(&m->kfd, &m->b_attn_out); gzla_kfd_free(&m->kfd, &m->b_cos); gzla_kfd_free(&m->kfd, &m->b_sin);
+    gzla_kfd_free(&m->kfd, &m->b_router); gzla_kfd_free(&m->kfd, &m->b_sh_logit); gzla_kfd_free(&m->kfd, &m->b_sh_gate);
+    gzla_kfd_free(&m->kfd, &m->b_exp_ids); gzla_kfd_free(&m->kfd, &m->b_exp_w); gzla_kfd_free(&m->kfd, &m->b_exp_act);
+    gzla_kfd_free(&m->kfd, &m->b_sh_gate_v); gzla_kfd_free(&m->kfd, &m->b_sh_up_v); gzla_kfd_free(&m->kfd, &m->b_sh_act);
+    gzla_kfd_free(&m->kfd, &m->b_sh_down); gzla_kfd_free(&m->kfd, &m->b_logits);
+    gzla_hsaco_unload(&m->kfd, &m->mod_swiglu);
+    gzla_hsaco_unload(&m->kfd, &m->mod_qwen4);
+    gzla_kfd_close(&m->kfd);
+    gzla_gguf_close(&m->gguf);
+}
+
+static void dispatch_gemv(gzla_qwen4_t *m, const gzla_gpu_weight_t *w,
+                          uint64_t x_va, uint64_t y_va,
+                          uint32_t M, uint32_t K, float scale_out) {
+    if (w->type == GGML_TYPE_Q4_0) {
+        if (K == 256u) {
+            struct __attribute__((packed)) { uint64_t w, x, y; uint32_t M; uint32_t pad; } ka = { w->buf.gpu_va, x_va, y_va, M, 0 };
+            gzla_kfd_dispatch_async(&m->kfd, m->k_gemv_q4_k256.kernel_object,
+                                    m->k_gemv_q4_k256.group_segment_size, m->k_gemv_q4_k256.private_segment_size,
+                                    ((M + 15u) / 16u) * 128u, 1, 1, 128, 1, 1, &ka, sizeof(ka), NULL);
+        } else if (K == 512u) {
+            struct __attribute__((packed)) { uint64_t w, x, y; uint32_t M; uint32_t pad; } ka = { w->buf.gpu_va, x_va, y_va, M, 0 };
+            gzla_kfd_dispatch_async(&m->kfd, m->k_gemv_q4_k512.kernel_object,
+                                    m->k_gemv_q4_k512.group_segment_size, m->k_gemv_q4_k512.private_segment_size,
+                                    ((M + 7u) / 8u) * 128u, 1, 1, 128, 1, 1, &ka, sizeof(ka), NULL);
+        } else {
+            struct __attribute__((packed)) { uint64_t w, x, y; uint32_t M, K; float s; uint32_t pad; } ka = { w->buf.gpu_va, x_va, y_va, M, K, scale_out, 0 };
+            gzla_kfd_dispatch_async(&m->kfd, m->k_gemv_q4_scaled.kernel_object,
+                                    m->k_gemv_q4_scaled.group_segment_size, m->k_gemv_q4_scaled.private_segment_size,
+                                    ((M + 3u) / 4u) * 128u, 1, 1, 128, 1, 1, &ka, sizeof(ka), NULL);
+        }
+    } else if (w->type == GGML_TYPE_Q4_1) {
+        if (K == 512u) {
+            struct __attribute__((packed)) { uint64_t w, x, y; uint32_t M; uint32_t pad; } ka = { w->buf.gpu_va, x_va, y_va, M, 0 };
+            gzla_kfd_dispatch_async(&m->kfd, m->k_gemv_q4a_k512.kernel_object,
+                                    m->k_gemv_q4a_k512.group_segment_size, m->k_gemv_q4a_k512.private_segment_size,
+                                    ((M + 7u) / 8u) * 128u, 1, 1, 128, 1, 1, &ka, sizeof(ka), NULL);
+        } else {
+            struct __attribute__((packed)) { uint64_t w, x, y; uint32_t M, K; float s; uint32_t pad; } ka = { w->buf.gpu_va, x_va, y_va, M, K, scale_out, 0 };
+            gzla_kfd_dispatch_async(&m->kfd, m->k_gemv_q4a_scaled.kernel_object,
+                                    m->k_gemv_q4a_scaled.group_segment_size, m->k_gemv_q4a_scaled.private_segment_size,
+                                    ((M + 3u) / 4u) * 128u, 1, 1, 128, 1, 1, &ka, sizeof(ka), NULL);
+        }
+    } else if (w->type == GGML_TYPE_F32) {
+        struct __attribute__((packed)) { uint64_t w, x, y; uint32_t M, K; } ka = { w->buf.gpu_va, x_va, y_va, M, K };
+        gzla_kfd_dispatch_async(&m->kfd, m->k_gemv_f32.kernel_object,
+                                m->k_gemv_f32.group_segment_size, m->k_gemv_f32.private_segment_size,
+                                ((M + 3u) / 4u) * 128u, 1, 1, 128, 1, 1, &ka, sizeof(ka), NULL);
+    }
+}
+
+static void dispatch_hc_mix(gzla_qwen4_t *m,
+                            const gzla_gpu_weight_t *w_norm,
+                            const gzla_gpu_weight_t *w_down,
+                            const gzla_gpu_weight_t *w_up,
+                            uint32_t down_rows) {
+    uint32_t D = m->hp.n_embd;
+    uint32_t HC_D = m->hp.hc_count * D;
+    uint32_t LR = m->hp.hc_lowrank;
+    float inv_hc = 1.0f / (float)m->hp.hc_count;
+
+    struct __attribute__((packed)) { uint64_t x, w, out; uint32_t D; float eps; } ka_n = {
+        m->b_res_hc.gpu_va, w_norm->buf.gpu_va, m->b_xn.gpu_va, D, m->hp.rms_norm_eps
+    };
+    gzla_kfd_dispatch_async(&m->kfd, m->k_hc_norm.kernel_object,
+                            m->k_hc_norm.group_segment_size, m->k_hc_norm.private_segment_size,
+                            m->hp.hc_count * 32u, 1, 1, 32, 1, 1, &ka_n, sizeof(ka_n), NULL);
+
+    dispatch_gemv(m, w_down, m->b_xn.gpu_va, m->b_lo_inj.gpu_va, down_rows, HC_D, inv_hc);
+
+    struct __attribute__((packed)) { uint64_t x; uint32_t N; uint32_t pad; } ka_s = { m->b_lo_inj.gpu_va, LR, 0 };
+    gzla_kfd_dispatch_async(&m->kfd, m->k_silu.kernel_object,
+                            m->k_silu.group_segment_size, m->k_silu.private_segment_size,
+                            ((LR + 255u) / 256u) * 256u, 1, 1, 256, 1, 1, &ka_s, sizeof(ka_s), NULL);
+
+    dispatch_gemv(m, w_up, m->b_lo_inj.gpu_va, m->b_hc_gate.gpu_va, HC_D, LR, 1.0f);
+
+    struct __attribute__((packed)) { uint64_t xn, g, out; uint32_t D; uint32_t pad; } ka_m = {
+        m->b_xn.gpu_va, m->b_hc_gate.gpu_va, m->b_cur.gpu_va, D, 0
+    };
+    gzla_kfd_dispatch_async(&m->kfd, m->k_hc_pre_mix.kernel_object,
+                            m->k_hc_pre_mix.group_segment_size, m->k_hc_pre_mix.private_segment_size,
+                            ((D + 255u) / 256u) * 256u, 1, 1, 256, 1, 1, &ka_m, sizeof(ka_m), NULL);
+}
+
+static void dispatch_hc_combine(gzla_qwen4_t *m) {
+    uint32_t D = m->hp.n_embd;
+    uint32_t HC_D = m->hp.hc_count * D;
+    uint64_t inj_va = m->b_lo_inj.gpu_va + (uint64_t)m->hp.hc_lowrank * 4u;
+    struct __attribute__((packed)) { uint64_t res, blk, inj; uint32_t D; uint32_t pad; } ka = {
+        m->b_res_hc.gpu_va, m->b_block_out.gpu_va, inj_va, D, 0
+    };
+    gzla_kfd_dispatch_async(&m->kfd, m->k_hc_post.kernel_object,
+                            m->k_hc_post.group_segment_size, m->k_hc_post.private_segment_size,
+                            ((HC_D + 255u) / 256u) * 256u, 1, 1, 256, 1, 1, &ka, sizeof(ka), NULL);
+}
+
+const float *gzla_qwen4_forward(gzla_qwen4_t *m, int32_t token_id, bool compute_logits) {
+    uint32_t pos = m->tok_pos;
+    if (pos >= m->max_ctx) {
+        fprintf(stderr, "[qwen4] context limit %u exceeded\n", m->max_ctx);
+        return NULL;
+    }
+    m->tok_hist[pos] = token_id;
+    m->tok_pos = pos + 1;
+
+    uint32_t D = m->hp.n_embd;
+    uint32_t F = m->hp.n_ff_exp;
+
+    /* 1. Gather token embedding row from mmap'd GGUF -> broadcast to 4 HC streams */
+    float *res_hc = (float *)m->b_res_hc.ptr;
+    size_t tok_row_bytes = (size_t)(D / 32u) * 18u;
+    gzla_dequant_q4_0_row((const uint8_t *)m->t_tok_embd->data + (size_t)token_id * tok_row_bytes, res_hc, D);
+    for (uint32_t c = 1; c < m->hp.hc_count; c++) {
+        memcpy(res_hc + (size_t)c * D, res_hc, D * sizeof(float));
+    }
+    gzla_kfd_flush_cpu_cache(res_hc, (size_t)m->hp.hc_count * D * sizeof(float));
+
+    /* 2. Gather 16 PLE n-gram rows from mmap'd 11.5GB table (1152 bytes read, zero GPU copy) */
+    if (m->hp.ple_layer >= 0 && m->t_ple_embd) {
+        int64_t ctx[8];
+        int64_t eos = m->hp.ple_eos_token_id;
+        ctx[0] = token_id;
+        bool cut = false;
+        for (uint32_t s = 1; s < m->hp.ple_ngram_size; s++) {
+            int32_t t = (cut || pos < s) ? -1 : m->tok_hist[pos - s];
+            cut = cut || (t < 0) || (t == eos);
+            ctx[s] = cut ? eos : t;
+        }
+        float *ple_out = (float *)m->b_ple_emb.ptr;
+        size_t ple_row_bytes = (size_t)(m->hp.ple_head_dim / 32u) * 18u;
+        for (uint32_t n = 2; n <= m->hp.ple_ngram_size; n++) {
+            uint64_t mixed = (uint64_t)ctx[0] * m->hp.ple_multipliers[0];
+            for (uint32_t j = 1; j < n; j++) {
+                mixed ^= (uint64_t)ctx[j] * m->hp.ple_multipliers[j];
+            }
+            uint32_t base = (n - 2u) * m->hp.ple_heads_per_ngram;
+            for (uint32_t g = 0; g < m->hp.ple_heads_per_ngram; g++) {
+                uint32_t hi = base + g;
+                uint64_t row = (mixed % m->hp.ple_head_vocab_sizes[hi]) + m->hp.ple_head_offsets[hi];
+                gzla_dequant_q4_0_row((const uint8_t *)m->t_ple_embd->data + row * ple_row_bytes,
+                                      ple_out + (size_t)hi * m->hp.ple_head_dim, m->hp.ple_head_dim);
+            }
+        }
+        gzla_kfd_flush_cpu_cache(ple_out, D * sizeof(float));
+    }
+
+    /* 3. Compute RoPE cos/sin for this position (n_rot = 64 -> 32 pairs) */
+    {
+        uint32_t half_rot = m->hp.n_rot / 2u;
+        float *cp = (float *)m->b_cos.ptr;
+        float *sp = (float *)m->b_sin.ptr;
+        for (uint32_t i = 0; i < half_rot; i++) {
+            double freq = pow((double)m->hp.rope_freq_base, -2.0 * (double)i / (double)m->hp.n_rot);
+            double ang  = (double)pos * freq;
+            cp[i] = (float)cos(ang);
+            sp[i] = (float)sin(ang);
+        }
+        gzla_kfd_flush_cpu_cache(cp, half_rot * sizeof(float));
+        gzla_kfd_flush_cpu_cache(sp, half_rot * sizeof(float));
+    }
+
+    /* 4. Queue all 40 transformer layers asynchronously on /dev/kfd AQL ring */
+    uint32_t HC_D = m->hp.hc_count * D;
+    uint32_t down_inj_rows = m->hp.hc_lowrank + m->hp.hc_count; /* 260 */
+    bool dbg = (getenv("GZLA_DEBUG") != NULL && pos == 0);
+
+    for (uint32_t il = 0; il < m->hp.n_layer; il++) {
+        gzla_qwen4_layer_t *L = &m->layers[il];
+
+        /* 4a. PLE n-gram injection (layer 1) */
+        if (L->is_ple) {
+            dispatch_gemv(m, &L->ple_key,   m->b_ple_emb.gpu_va, m->b_ple_key.gpu_va, HC_D, D, 1.0f);
+            dispatch_gemv(m, &L->ple_value, m->b_ple_emb.gpu_va, m->b_ple_val.gpu_va, D, D, 1.0f);
+            struct __attribute__((packed)) {
+                uint64_t k, v, r, nk, nq, nc, go, no; uint32_t D; float eps;
+            } ka_pg = {
+                m->b_ple_key.gpu_va, m->b_ple_val.gpu_va, m->b_res_hc.gpu_va,
+                L->ple_norm_key.buf.gpu_va, L->ple_norm_query.buf.gpu_va, L->ple_norm_conv.buf.gpu_va,
+                m->b_ple_gated.gpu_va, m->b_ple_normed.gpu_va, D, m->hp.rms_norm_eps
+            };
+            gzla_kfd_dispatch_async(&m->kfd, m->k_ple_gate.kernel_object,
+                                    m->k_ple_gate.group_segment_size, m->k_ple_gate.private_segment_size,
+                                    m->hp.hc_count * 32u, 1, 1, 32, 1, 1, &ka_pg, sizeof(ka_pg), NULL);
+            struct __attribute__((packed)) {
+                uint64_t n, g, st, w, r; uint32_t C; uint32_t pad;
+            } ka_pc = {
+                m->b_ple_normed.gpu_va, m->b_ple_gated.gpu_va, L->ple_conv_state.gpu_va,
+                L->ple_conv1d.buf.gpu_va, m->b_res_hc.gpu_va, HC_D, 0
+            };
+            gzla_kfd_dispatch_async(&m->kfd, m->k_ple_conv.kernel_object,
+                                    m->k_ple_conv.group_segment_size, m->k_ple_conv.private_segment_size,
+                                    ((HC_D + 255u) / 256u) * 256u, 1, 1, 256, 1, 1, &ka_pc, sizeof(ka_pc), NULL);
+        }
+
+        /* 4b. HC pre-mix before token mixer */
+        dispatch_hc_mix(m, &L->hc_attn_norm, &L->hc_attn_down_inject, &L->hc_attn_up, down_inj_rows);
+
+
+        /* 4c. Token mixer: Linear Attention (Gated DeltaNet) or Full Attention (QSA) */
+        if (L->is_linear) {
+            uint32_t conv_c = 8192u;
+            uint32_t n_kh = m->hp.ssm_group_count; /* 16 */
+            uint32_t n_vh = m->hp.ssm_dt_rank;     /* 32 */
+            uint32_t hd   = m->hp.ssm_state_size;  /* 128 */
+
+            dispatch_gemv(m, &L->attn_qkv_gate,  m->b_cur.gpu_va, m->b_qkvz.gpu_va, 12288u, D, 1.0f);
+            dispatch_gemv(m, &L->ssm_beta_alpha, m->b_cur.gpu_va, m->b_ba.gpu_va,   64u,    D, 1.0f);
+
+            struct __attribute__((packed)) { uint64_t in, st, w, out; uint32_t C; uint32_t pad; } ka_c = {
+                m->b_qkvz.gpu_va, L->gdn_conv_state.gpu_va, L->ssm_conv1d.buf.gpu_va, m->b_conv_out.gpu_va, conv_c, 0
+            };
+            gzla_kfd_dispatch_async(&m->kfd, m->k_gdn_conv.kernel_object,
+                                    m->k_gdn_conv.group_segment_size, m->k_gdn_conv.private_segment_size,
+                                    ((conv_c + 255u) / 256u) * 256u, 1, 1, 256, 1, 1, &ka_c, sizeof(ka_c), NULL);
+
+            /* L2-norm Q (16 heads) and K (16 heads) = 32 heads contiguous at b_conv_out[0..4095] */
+            struct __attribute__((packed)) { uint64_t qk; uint32_t hd; float eps; } ka_l2 = {
+                m->b_conv_out.gpu_va, hd, m->hp.rms_norm_eps
+            };
+            gzla_kfd_dispatch_async(&m->kfd, m->k_gdn_l2.kernel_object,
+                                    m->k_gdn_l2.group_segment_size, m->k_gdn_l2.private_segment_size,
+                                    (n_kh * 2u) * 32u, 1, 1, 32, 1, 1, &ka_l2, sizeof(ka_l2), NULL);
+
+            struct __attribute__((packed)) { uint64_t ba, dt, a, bo, go; uint32_t nvh; uint32_t pad; } ka_bg = {
+                m->b_ba.gpu_va, L->ssm_dt.buf.gpu_va, L->ssm_a.buf.gpu_va, m->b_beta.gpu_va, m->b_g.gpu_va, n_vh, 0
+            };
+            gzla_kfd_dispatch_async(&m->kfd, m->k_gdn_bg.kernel_object,
+                                    m->k_gdn_bg.group_segment_size, m->k_gdn_bg.private_segment_size,
+                                    32u, 1, 1, 32, 1, 1, &ka_bg, sizeof(ka_bg), NULL);
+
+            uint64_t q_va = m->b_conv_out.gpu_va;
+            uint64_t k_va = m->b_conv_out.gpu_va + (uint64_t)(n_kh * hd) * 4u;
+            uint64_t v_va = m->b_conv_out.gpu_va + (uint64_t)(2u * n_kh * hd) * 4u;
+            struct __attribute__((packed)) { uint64_t q, k, v, b, g, st, out; uint32_t nkh, nvh; } ka_r = {
+                q_va, k_va, v_va, m->b_beta.gpu_va, m->b_g.gpu_va, L->gdn_ssm_state.gpu_va, m->b_gdn_out.gpu_va, n_kh, n_vh
+            };
+            gzla_kfd_dispatch_async(&m->kfd, m->k_gdn_rec.kernel_object,
+                                    m->k_gdn_rec.group_segment_size, m->k_gdn_rec.private_segment_size,
+                                    ((n_vh * hd + 3u) / 4u) * 128u, 1, 1, 128, 1, 1, &ka_r, sizeof(ka_r), NULL);
+
+            uint64_t z_va = m->b_qkvz.gpu_va + (uint64_t)conv_c * 4u;
+            struct __attribute__((packed)) { uint64_t ao, z, sn, fo; uint32_t hd; float eps; } ka_gn = {
+                m->b_gdn_out.gpu_va, z_va, L->ssm_norm.buf.gpu_va, m->b_gdn_norm.gpu_va, hd, m->hp.rms_norm_eps
+            };
+            gzla_kfd_dispatch_async(&m->kfd, m->k_gdn_norm.kernel_object,
+                                    m->k_gdn_norm.group_segment_size, m->k_gdn_norm.private_segment_size,
+                                    n_vh * 32u, 1, 1, 32, 1, 1, &ka_gn, sizeof(ka_gn), NULL);
+
+            dispatch_gemv(m, &L->ssm_out, m->b_gdn_norm.gpu_va, m->b_block_out.gpu_va, D, n_vh * hd, 1.0f);
+        } else {
+            uint32_t H = m->hp.n_head, KVH = m->hp.n_head_kv, HD = m->hp.head_dim;
+            dispatch_gemv(m, &L->attn_q, m->b_cur.gpu_va, m->b_q_full.gpu_va, H * HD * 2u, D, 1.0f);
+            dispatch_gemv(m, &L->attn_k, m->b_cur.gpu_va, m->b_k_cur.gpu_va,  KVH * HD,    D, 1.0f);
+            dispatch_gemv(m, &L->attn_v, m->b_cur.gpu_va, m->b_v_cur.gpu_va,  KVH * HD,    D, 1.0f);
+
+            struct __attribute__((packed)) {
+                uint64_t qf, ki, vi, qn, kn, ct, st, qo, go, kc, vc;
+                uint32_t nh, nkvh, hd, nrot, pos;
+            } ka_rp = {
+                m->b_q_full.gpu_va, m->b_k_cur.gpu_va, m->b_v_cur.gpu_va,
+                L->attn_q_norm.buf.gpu_va, L->attn_k_norm.buf.gpu_va,
+                m->b_cos.gpu_va, m->b_sin.gpu_va,
+                m->b_q_rot.gpu_va, m->b_q_gate.gpu_va,
+                L->k_cache.gpu_va, L->v_cache.gpu_va,
+                H, KVH, HD, m->hp.n_rot, pos
+            };
+            gzla_kfd_dispatch_async(&m->kfd, m->k_qsa_rope.kernel_object,
+                                    m->k_qsa_rope.group_segment_size, m->k_qsa_rope.private_segment_size,
+                                    (H + KVH) * 32u, 1, 1, 32, 1, 1, &ka_rp, sizeof(ka_rp), NULL);
+
+            struct __attribute__((packed)) {
+                uint64_t q, g, kc, vc, out; uint32_t nh, nkvh, hd, sl; float inv_sd; uint32_t pad;
+            } ka_at = {
+                m->b_q_rot.gpu_va, m->b_q_gate.gpu_va, L->k_cache.gpu_va, L->v_cache.gpu_va,
+                m->b_attn_out.gpu_va, H, KVH, HD, pos + 1u, 1.0f / sqrtf((float)HD), 0
+            };
+            gzla_kfd_dispatch_async(&m->kfd, m->k_qsa_attn.kernel_object,
+                                    m->k_qsa_attn.group_segment_size, m->k_qsa_attn.private_segment_size,
+                                    H * 32u, 1, 1, 32, 1, 1, &ka_at, sizeof(ka_at), NULL);
+
+            dispatch_gemv(m, &L->attn_output, m->b_attn_out.gpu_va, m->b_block_out.gpu_va, D, H * HD, 1.0f);
+        }
+
+        /* 4d. HC combine after token mixer */
+        dispatch_hc_combine(m);
+
+        /* 4e. HC pre-mix before MoE FFN */
+        dispatch_hc_mix(m, &L->hc_ffn_norm, &L->hc_ffn_down_inject, &L->hc_ffn_up, down_inj_rows);
+
+        /* 4f. MoE Router + Shared Expert Gate + Top-8 Softmax */
+        dispatch_gemv(m, &L->ffn_gate_inp,       m->b_cur.gpu_va, m->b_router.gpu_va,   m->hp.n_expert, D, 1.0f);
+        dispatch_gemv(m, &L->ffn_gate_inp_shexp, m->b_cur.gpu_va, m->b_sh_logit.gpu_va, 1u,             D, 1.0f);
+        struct __attribute__((packed)) {
+            uint64_t rl, sl, eids, ew, shg; uint32_t ne, tk;
+        } ka_tk = {
+            m->b_router.gpu_va, m->b_sh_logit.gpu_va, m->b_exp_ids.gpu_va,
+            m->b_exp_w.gpu_va, m->b_sh_gate.gpu_va, m->hp.n_expert, m->hp.n_expert_used
+        };
+        gzla_kfd_dispatch_async(&m->kfd, m->k_moe_topk.kernel_object,
+                                m->k_moe_topk.group_segment_size, m->k_moe_topk.private_segment_size,
+                                32u, 1, 1, 32, 1, 1, &ka_tk, sizeof(ka_tk), NULL);
+
+        /* 4g. Fused 8-expert Gate + Up + SwiGLU */
+        struct __attribute__((packed)) {
+            uint64_t wg, wu, x, eids, act; uint32_t F, K;
+        } ka_mgu = {
+            L->ffn_gate_exps.buf.gpu_va, L->ffn_up_exps.buf.gpu_va, m->b_cur.gpu_va,
+            m->b_exp_ids.gpu_va, m->b_exp_act.gpu_va, F, D
+        };
+        gzla_kfd_dispatch_async(&m->kfd, m->k_moe_gate_up.kernel_object,
+                                m->k_moe_gate_up.group_segment_size, m->k_moe_gate_up.private_segment_size,
+                                ((F + 3u) / 4u) * 128u, m->hp.n_expert_used, 1, 128, 1, 1,
+                                &ka_mgu, sizeof(ka_mgu), NULL);
+
+        /* 4h. Shared Expert Gate + Up + SwiGLU + Down */
+        dispatch_gemv(m, &L->ffn_gate_shexp, m->b_cur.gpu_va, m->b_sh_gate_v.gpu_va, F, D, 1.0f);
+        dispatch_gemv(m, &L->ffn_up_shexp,   m->b_cur.gpu_va, m->b_sh_up_v.gpu_va,   F, D, 1.0f);
+        struct __attribute__((packed)) { uint64_t g, u, o; uint32_t N; uint32_t pad; } ka_sw = {
+            m->b_sh_gate_v.gpu_va, m->b_sh_up_v.gpu_va, m->b_sh_act.gpu_va, F, 0
+        };
+        gzla_kfd_dispatch_async(&m->kfd, m->k_swiglu.kernel_object,
+                                m->k_swiglu.group_segment_size, m->k_swiglu.private_segment_size,
+                                ((F + 255u) / 256u) * 256u, 1, 1, 256, 1, 1, &ka_sw, sizeof(ka_sw), NULL);
+        dispatch_gemv(m, &L->ffn_down_shexp, m->b_sh_act.gpu_va, m->b_sh_down.gpu_va, D, F, 1.0f);
+
+        /* 4i. Fused 8-expert Down + Weighted Sum + Shared Expert Add (Q4_0 or Q4_1) */
+        struct __attribute__((packed)) {
+            uint64_t wd, act, eids, ew, shd, shg, out; uint32_t D, F, tk, pad;
+        } ka_md = {
+            L->ffn_down_exps.buf.gpu_va, m->b_exp_act.gpu_va, m->b_exp_ids.gpu_va,
+            m->b_exp_w.gpu_va, m->b_sh_down.gpu_va, m->b_sh_gate.gpu_va,
+            m->b_block_out.gpu_va, D, F, m->hp.n_expert_used, 0
+        };
+        const gzla_kernel_t *k_md = (L->ffn_down_exps.type == GGML_TYPE_Q4_0)
+                                  ? &m->k_moe_down_red_q4 : &m->k_moe_down_red;
+        gzla_kfd_dispatch_async(&m->kfd, k_md->kernel_object,
+                                k_md->group_segment_size, k_md->private_segment_size,
+                                ((D + 7u) / 8u) * 128u, 1, 1, 128, 1, 1, &ka_md, sizeof(ka_md), NULL);
+
+        /* 4j. HC combine after MoE FFN */
+        dispatch_hc_combine(m);
+
+        if (dbg && (il <= 6 || il == 39)) {
+            struct __attribute__((packed)) { uint64_t x; uint32_t N; uint32_t pad; } ka_s = { m->b_cur.gpu_va, 0, 0 };
+            gzla_kfd_dispatch_async(&m->kfd, m->k_silu.kernel_object, m->k_silu.group_segment_size, m->k_silu.private_segment_size, 32u, 1, 1, 32, 1, 1, &ka_s, sizeof(ka_s), m->kfd.signal);
+            gzla_kfd_wait_signal(m->kfd.signal, 5000000);
+            const float *rh = (const float *)m->b_res_hc.ptr;
+            int nans = 0; double ss = 0.0; float mx = 0.0f;
+            for (uint32_t i = 0; i < HC_D; i++) {
+                if (isnan(rh[i]) || isinf(rh[i])) nans++;
+                else { ss += (double)rh[i] * rh[i]; float a = fabsf(rh[i]); if (a > mx) mx = a; }
+            }
+            printf("[dbg] L%u (%s%s): res_hc rms=%.4g max=%.4g nans=%d\n",
+                   il, L->is_linear ? "GDN" : "QSA", L->is_ple ? "+PLE" : "",
+                   sqrt(ss / HC_D), mx, nans);
+
+        }
+    }
+
+    /* 5. Final Head HC mix + Q6_K LM head (or quick sync if prefill non-last token) */
+    if (compute_logits) {
+        dispatch_hc_mix(m, &m->output_hc_norm, &m->output_hc_down, &m->output_hc_up, m->hp.hc_lowrank);
+        struct __attribute__((packed)) { uint64_t w, x, y; uint32_t M, K; } ka_lm = {
+            m->output_lm_head.buf.gpu_va, m->b_cur.gpu_va, m->b_logits.gpu_va, m->hp.vocab_size, D
+        };
+        gzla_kfd_dispatch_async(&m->kfd, m->k_gemv_q6k.kernel_object,
+                                m->k_gemv_q6k.group_segment_size, m->k_gemv_q6k.private_segment_size,
+                                ((m->hp.vocab_size + 3u) / 4u) * 128u, 1, 1, 128, 1, 1,
+                                &ka_lm, sizeof(ka_lm), m->kfd.signal);
+    } else {
+        /* Signal completion on last op with a lightweight silu(N=0) barrier */
+        struct __attribute__((packed)) { uint64_t x; uint32_t N; uint32_t pad; } ka_sync = { m->b_cur.gpu_va, 0, 0 };
+        gzla_kfd_dispatch_async(&m->kfd, m->k_silu.kernel_object,
+                                m->k_silu.group_segment_size, m->k_silu.private_segment_size,
+                                32u, 1, 1, 32, 1, 1, &ka_sync, sizeof(ka_sync), m->kfd.signal);
+    }
+
+    if (gzla_kfd_wait_signal(m->kfd.signal, 30000000) != 0) {
+        fprintf(stderr, "[qwen4] GPU forward pass timed out at pos=%u!\n", pos);
+        return NULL;
+    }
+    return compute_logits ? (const float *)m->b_logits.ptr : NULL;
+}
