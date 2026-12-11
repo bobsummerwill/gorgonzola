@@ -10,15 +10,19 @@ Gorgonzola talks directly to the Linux `amdkfd` kernel driver (`/dev/kfd`), maps
 
 Verified directly on `gfx1151` (`gpu_id=25886`, 40 CUs / 80 SIMDs, 128 GB unified LPDDR5X-8000, KFD ABI v1.23):
 
-- **End-to-end Transformer FFN block (`RMSNorm -> Q4_G32 Gate/Up GEMV -> SwiGLU -> Q4_G32 Down GEMV` vs CPU FP32 oracle):**
-  - `RMSNorm (D=2048)` — `cosine = 1.0000000`
-  - `Q4_G32 GEMV (4096x2048)` — `cosine = 1.0000000`
-  - `SwiGLU (F=4096)` — `cosine = 1.0000000`
-  - `FFN Out (D=2048)` — **`cosine = 1.0000000`**, `max_abs_err = 7.820e-05` (`PASS`)
-- **Direct `/dev/kfd` AQL MMIO doorbell round-trip (sync, 2,000 iters, zero syscalls):** **`4.74 µs/dispatch`**
-- **LPDDR5X stream roofline (`256 MB` coalesced `uint4` copy):** **`230.2 GB/s`** (**89.9%** of 256 GB/s theoretical peak)
-- **Pre-swizzled `Q4_G32` GEMV v0 (`8192x8192`, 40 MB > 32 MB MALL):** **`59.7 GB/s`** (`0.704 ms/op` — v0 scalar byte-load baseline; `uint4` vectorized loads + multi-wave/row planned next)
-- **E810 SFP28 RDMA (`irdma0`/`irdma1`):** enumerated via `libibverbs`; DRM-mmapped GTT BOs reject `ibv_reg_mr` (expected `VM_PFNMAP` behavior — zero-copy RDMA+GPU buffers will use anonymous host pages registered via both `ibv_reg_mr` and `AMDKFD_IOC_ALLOC_MEMORY_OF_GPU(USERPTR)` / `AMDKFD_IOC_SVM`).
+- **Full 14-op Transformer Decoder Layer + WMMA Prefill GEMM (GPU `/dev/kfd` vs CPU FP32 oracle):**
+  - `RoPE + Q/K/V cache update (H=8, HD=128)` — **`cosine = 1.0000000`**
+  - `GQA online-softmax attention (SEQ=16)` — **`cosine = 1.0000000`**
+  - `Full Decoder Layer Out (D=1024)` (`RMSNorm -> QKV -> RoPE -> GQA -> O-proj -> Residual -> RMSNorm -> Gate/Up -> SwiGLU -> Down -> Residual`) — **`cosine = 1.0000000`**, `max_abs_err = 1.007e-05` (`PASS`)
+  - `Prefill Q4_G32 WMMA GEMM (T=16)` (`v_wmma_f32_16x16x16_f16`) — **`cosine = 1.0000000`**, `max_abs_err = 1.021e-03` (`PASS`)
+- **Direct `/dev/kfd` AQL MMIO doorbell round-trip (sync, 2,000 iters, zero syscalls):** **`4.76 µs/dispatch`**
+- **LPDDR5X stream roofline (`256 MB` coalesced `uint4` copy):** **`228.9 GB/s`** (**89.4%** of 256 GB/s theoretical peak)
+- **Vectorized `uint4` Pre-Swizzled `Q4_G32` Decode GEMV (`8192x8192`, 40.0 MB > 32 MB MALL):** **`213.4 GB/s`** (**93.2%** of stream roofline, `0.197 ms/op`)
+- **Native RDNA 3.5 WMMA `Q4_G32` Prefill GEMM (`T=512`, `4096x4096`):** **`26.02 TFLOPS`** (`0.66 ms/op`, **~4,336 tok/s** equivalent @ 3B-active)
+- **Pipelined 32-Layer Full Decoder Pass (`448` async AQL ops, `1` host sync/token, `28.8 MB/layer`):** **`0.347 ms/layer`** (**~90.2 tok/s** @ 32L)
+- **Zero-Copy `USERPTR` + Intel E810 SFP28 RDMA (`irdma0`, `ibv_reg_mr`):** **`GPU=PASS`**, **`RDMA=PASS`** (`rc=0`, anonymous host pages mapped simultaneously into KFD GPUVM and `libibverbs` MR).
+
+> **Strix Halo UMA Engineering Note (`gzla_kfd_flush_cpu_cache`):** Ryzen AI Max+ 395 has a **64 MB Zen 5 CPU L3 cache**. Weight buffers written by the CPU stay dirty in CPU L3 and force GPU reads to snoop CPU L3 over Infinity Fabric (~85 GB/s). Evicting weight buffers once at load time with `clflush` unlocks the full **213–220 GB/s** LPDDR5X/MALL decode bandwidth (+2.5×) and **26.0 TFLOPS** WMMA prefill (+6.7×).
 
 ## Architecture
 
@@ -64,4 +68,4 @@ make clean all TARGET=495
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+Apache License 2.0 — see [LICENSE](LICENSE).

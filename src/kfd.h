@@ -32,9 +32,10 @@ typedef struct {
     void    *ptr;          /* Unified CPU + GPU virtual address */
     uint64_t gpu_va;       /* Equal to (uint64_t)ptr under SVM */
     uint64_t handle;       /* KFD buffer handle */
-    uint64_t mmap_offset;  /* DRM render node mmap offset */
+    uint64_t mmap_offset;  /* DRM render node mmap offset (or userptr VA) */
     size_t   size;
     uint32_t flags;
+    bool     is_userptr;   /* Backed by anonymous host pages (RDMA ibv_reg_mr safe) */
 } gzla_kfd_buf_t;
 
 /* 64-byte HSA AQL Kernel Dispatch Packet (HSA Runtime Spec 1.2) */
@@ -132,7 +133,13 @@ void gzla_kfd_close(gzla_kfd_t *ctx);
 /* Unified memory allocation (CPU + GPU zero-copy SVM) */
 int  gzla_kfd_alloc(gzla_kfd_t *ctx, size_t size, bool executable, bool uncached,
                     gzla_kfd_buf_t *out);
+/* Anonymous host memory registered via KFD USERPTR — safe for both GPU & RDMA ibv_reg_mr */
+int  gzla_kfd_alloc_userptr(gzla_kfd_t *ctx, size_t size, gzla_kfd_buf_t *out);
 void gzla_kfd_free(gzla_kfd_t *ctx, gzla_kfd_buf_t *buf);
+
+/* Evict CPU-written weight buffers from Zen 5 L3 cache to LPDDR5X DRAM so GPU
+ * reads hit full 220+ GB/s LPDDR5X/MALL bandwidth instead of ~90 GB/s CPU L3 snoops. */
+void gzla_kfd_flush_cpu_cache(const void *ptr, size_t size);
 
 /* Dispatch a kernel via AQL ring + MMIO doorbell (zero syscalls) and wait */
 int  gzla_kfd_dispatch_sync(gzla_kfd_t *ctx,

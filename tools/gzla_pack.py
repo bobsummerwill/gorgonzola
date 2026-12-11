@@ -34,7 +34,7 @@ def pack_q4_row(row: list[float]) -> bytes:
             for p in range(16):
                 q0 = clamp_i4(int(round(g[2 * p] * inv_s)))
                 q1 = clamp_i4(int(round(g[2 * p + 1] * inv_s)))
-                quants[p * 32 + lane] = (q0 & 0x0F) | ((q1 & 0x0F) << 4)
+                quants[lane * 16 + p] = (q0 & 0x0F) | ((q1 & 0x0F) << 4)
         out.extend(struct.pack("<32f", *scales))
         out.extend(quants)
     return bytes(out)
@@ -53,7 +53,7 @@ def unpack_q4_row(buf: bytes, K: int) -> list[float]:
         for lane in range(32):
             s = scales[lane]
             for p in range(16):
-                packed = quants[p * 32 + lane]
+                packed = quants[lane * 16 + p]
                 q0 = packed & 0x0F
                 if q0 >= 8:
                     q0 -= 16

@@ -183,13 +183,83 @@ static int kfd_alloc_raw(gzla_kfd_t *ctx, size_t size, size_t align, uint32_t fl
 
 int gzla_kfd_alloc(gzla_kfd_t *ctx, size_t size, bool executable, bool uncached,
                    gzla_kfd_buf_t *out) {
+    /* Non-coherent GTT enables full L1/L2/32MB-MALL caching on gfx1151;
+     * AQL SYSTEM acquire/release fences keep CPU-GPU coherent at kernel boundaries. */
     uint32_t flags = KFD_IOC_ALLOC_MEM_FLAGS_GTT
                    | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
-                   | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT
                    | KFD_IOC_ALLOC_MEM_FLAGS_PUBLIC;
     if (executable) flags |= KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE;
-    if (uncached)   flags |= KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED;
+    if (uncached)   flags |= KFD_IOC_ALLOC_MEM_FLAGS_COHERENT | KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED;
     return kfd_alloc_raw(ctx, size, 4096, flags, out);
+}
+
+int gzla_kfd_alloc_userptr(gzla_kfd_t *ctx, size_t size, gzla_kfd_buf_t *out) {
+    memset(out, 0, sizeof(*out));
+    size = align_up(size, 4096);
+
+    void *ptr = mmap(NULL, size, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (ptr == MAP_FAILED) {
+        perror("mmap userptr");
+        return -1;
+    }
+    /* Fault pages in before KFD USERPTR / RDMA MR registration */
+    memset(ptr, 0, size);
+
+    uint32_t flags = KFD_IOC_ALLOC_MEM_FLAGS_USERPTR
+                   | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
+                   | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE
+                   | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT;
+
+    struct kfd_ioctl_alloc_memory_of_gpu_args alloc;
+    memset(&alloc, 0, sizeof(alloc));
+    alloc.va_addr     = (uint64_t)(uintptr_t)ptr;
+    alloc.size        = size;
+    alloc.gpu_id      = ctx->topo.gpu_id;
+    alloc.flags       = flags;
+    alloc.mmap_offset = (uint64_t)(uintptr_t)ptr;
+
+    if (ioctl(ctx->kfd_fd, AMDKFD_IOC_ALLOC_MEMORY_OF_GPU, &alloc) < 0) {
+        perror("AMDKFD_IOC_ALLOC_MEMORY_OF_GPU (USERPTR)");
+        munmap(ptr, size);
+        return -1;
+    }
+
+    uint32_t dev_id = ctx->topo.gpu_id;
+    struct kfd_ioctl_map_memory_to_gpu_args map_args;
+    memset(&map_args, 0, sizeof(map_args));
+    map_args.handle               = alloc.handle;
+    map_args.device_ids_array_ptr = (uint64_t)(uintptr_t)&dev_id;
+    map_args.n_devices            = 1;
+    map_args.n_success            = 0;
+    if (ioctl(ctx->kfd_fd, AMDKFD_IOC_MAP_MEMORY_TO_GPU, &map_args) < 0) {
+        perror("AMDKFD_IOC_MAP_MEMORY_TO_GPU (USERPTR)");
+        struct kfd_ioctl_free_memory_of_gpu_args fr = { .handle = alloc.handle };
+        ioctl(ctx->kfd_fd, AMDKFD_IOC_FREE_MEMORY_OF_GPU, &fr);
+        munmap(ptr, size);
+        return -1;
+    }
+
+    out->ptr         = ptr;
+    out->gpu_va      = (uint64_t)(uintptr_t)ptr;
+    out->handle      = alloc.handle;
+    out->mmap_offset = alloc.mmap_offset;
+    out->size        = size;
+    out->flags       = flags;
+    out->is_userptr  = true;
+    return 0;
+}
+
+void gzla_kfd_flush_cpu_cache(const void *ptr, size_t size) {
+#if defined(__x86_64__)
+    const uint8_t *p = (const uint8_t *)ptr;
+    for (size_t off = 0; off < size; off += 64) {
+        __builtin_ia32_clflush(p + off);
+    }
+    __builtin_ia32_sfence();
+#else
+    (void)ptr; (void)size;
+#endif
 }
 
 void gzla_kfd_free(gzla_kfd_t *ctx, gzla_kfd_buf_t *buf) {
@@ -319,7 +389,7 @@ int gzla_kfd_open(gzla_kfd_t *ctx) {
     ctx->signal->kind  = 1; /* AMD_SIGNAL_KIND_USER */
     ctx->signal->value = 0;
 
-    if (kfd_alloc_raw(ctx, 64 * 1024, 4096, ctrl_flags, &ctx->kernarg_buf) != 0) {
+    if (kfd_alloc_raw(ctx, 256 * 1024, 4096, ctrl_flags, &ctx->kernarg_buf) != 0) {
         gzla_kfd_close(ctx);
         return -1;
     }
@@ -475,8 +545,8 @@ int gzla_kfd_dispatch_async(gzla_kfd_t *ctx,
 
     uint64_t idx  = ctx->write_idx++;
     uint32_t slot = (uint32_t)(idx & (ctx->ring_slots - 1));
-    /* Rotate kernarg slice per slot (256 B stride) so pipelined packets don't alias */
-    size_t ka_off = (slot & 0xFFu) * 256u;
+    /* Rotate kernarg slice per slot (256 B stride, 1024 slices = 1:1 with AQL ring) */
+    size_t ka_off = (slot & (ctx->ring_slots - 1)) * 256u;
     if (kernargs_size > 256u) ka_off = 0;
     void *ka_dst = (uint8_t *)ctx->kernarg_base + ka_off;
     if (kernargs && kernargs_size > 0) {
@@ -510,10 +580,12 @@ int gzla_kfd_dispatch_async(gzla_kfd_t *ctx,
     pkt->reserved2            = 0;
     pkt->completion_signal    = sig ? (uint64_t)(uintptr_t)sig : 0;
 
-    /* Publish header LAST with release semantics so CP sees a complete packet */
+    /* Publish header LAST with release semantics so CP sees a complete packet.
+     * Use AGENT scope for GPU-to-GPU pipelined ops (keeps 32 MB MALL hot) and
+     * SYSTEM scope when signaling completion back to the host CPU. */
+    uint16_t scope = sig ? GZLA_HSA_FENCE_SCOPE_SYSTEM : GZLA_HSA_FENCE_SCOPE_AGENT;
     uint16_t hdr = gzla_aql_header(GZLA_HSA_PKT_TYPE_KERNEL_DISPATCH, true,
-                                   GZLA_HSA_FENCE_SCOPE_SYSTEM,
-                                   GZLA_HSA_FENCE_SCOPE_SYSTEM);
+                                   scope, scope);
     atomic_store_explicit((_Atomic uint16_t *)&pkt->header, hdr, memory_order_release);
 
     /* Advance write pointer and ring the MMIO doorbell (ZERO SYSCALLS) */

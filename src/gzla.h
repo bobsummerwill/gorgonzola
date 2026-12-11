@@ -14,10 +14,10 @@
  * cache-line reads with zero LDS bank conflicts.
  *
  * Layout of one wave32 superblock (1024 weights = 32 lanes x 32 weights/lane):
- *   - scales[32]  : 32 x float32 (128 bytes — 1 float per lane, coalesced)
- *   - quants[512] : 16 x 32 uint8 bytes (512 bytes — 16 coalesced 32-byte
- *                   stripes; each lane reads 1 byte/stripe = 2 signed 4-bit
- *                   weights [-8..+7] packed low/high nibble).
+ *   - scales[32]  : 32 x float32 (128 bytes — 1 float per lane, 128B coalesced)
+ *   - quants[512] : 32 x 16 uint8 bytes (512 bytes — 1 uint4 per lane,
+ *                   issued as a single coalesced 512B global_load_b128 per wave;
+ *                   each byte holds 2 signed 4-bit weights [-8..+7]).
  *   Total: 640 bytes per 1024 weights = 5.0 bpw (4.0 bits weight + 1.0 bit scale).
  */
 

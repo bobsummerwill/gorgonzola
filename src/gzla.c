@@ -25,10 +25,9 @@ void gzla_pack_q4_row(const float *src, uint8_t *dst, uint32_t K) {
 
         /*
          * Lane l (0..31) owns 32 contiguous weights: in_sb[l*32 .. l*32+31].
-         * Its scale sits at scales[l].
-         * Its 16 packed nibble pairs sit at quants[p * 32 + l] for p = 0..15,
-         * so when all 32 lanes read stripe p simultaneously, they access 32
-         * contiguous bytes (100% coalesced wave32 transaction).
+         * Its scale sits at scales[l] (128B coalesced wave32 load).
+         * Its 16 packed nibble pairs sit contiguously at quants[l * 16 + p]
+         * so all 32 lanes issue ONE global_load_b128 (512B = 4 cache lines).
          */
         for (uint32_t l = 0; l < 32; l++) {
             const float *g = in_sb + l * 32;
@@ -45,7 +44,7 @@ void gzla_pack_q4_row(const float *src, uint8_t *dst, uint32_t K) {
                 int8_t q0 = clamp_i4((int)lrintf(g[2 * p + 0] * inv_s));
                 int8_t q1 = clamp_i4((int)lrintf(g[2 * p + 1] * inv_s));
                 uint8_t packed = (uint8_t)((q0 & 0x0F) | ((q1 & 0x0F) << 4));
-                quants[p * 32 + l] = packed;
+                quants[l * 16 + p] = packed;
             }
         }
     }
@@ -63,7 +62,7 @@ void gzla_unpack_q4_row(const uint8_t *src, float *dst, uint32_t K) {
             float s = scales[l];
             float *g = out_sb + l * 32;
             for (uint32_t p = 0; p < 16; p++) {
-                uint8_t packed = quants[p * 32 + l];
+                uint8_t packed = quants[l * 16 + p];
                 int8_t q0 = (int8_t)(packed << 4) >> 4;
                 int8_t q1 = (int8_t)packed >> 4;
                 g[2 * p + 0] = (float)q0 * s;
@@ -96,7 +95,7 @@ void gzla_cpu_gemv_q4(const uint8_t *w_q4, const float *x, float *y, uint32_t M,
                 const float *xl = x_sb + l * 32;
                 float lane_acc = 0.0f;
                 for (uint32_t p = 0; p < 16; p++) {
-                    uint8_t packed = quants[p * 32 + l];
+                    uint8_t packed = quants[l * 16 + p];
                     int8_t q0 = (int8_t)(packed << 4) >> 4;
                     int8_t q1 = (int8_t)packed >> 4;
                     lane_acc += (float)q0 * xl[2 * p + 0] + (float)q1 * xl[2 * p + 1];
