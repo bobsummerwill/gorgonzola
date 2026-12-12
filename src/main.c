@@ -24,8 +24,9 @@ static void usage(const char *prog) {
     printf("  bench    Run /dev/kfd AQL latency, LPDDR5X roofline, and Q4_G32 GEMV benchmarks\n");
     printf("  verify   Run GPU full transformer layer + WMMA prefill vs CPU oracle\n");
     printf("  rdma     Inspect SFP28 RoCEv2 (libibverbs) HCAs\n");
-    printf("  run      <model.gguf> <prompt|@tok1,tok2,...> [n_predict=32] [kernel_dir=build/kernels]\n");
-    printf("  serve    <model.gguf> [port=8080] [host=0.0.0.0] [kernel_dir=build/kernels]\n");
+    printf("  run         <model.gguf> <prompt|@file:path|@tok1,tok2,...> [n_predict=32] [kernel_dir=build/kernels] [max_ctx=8192] [--mtp-model <path>] [--mtp-steps <K>]\n");
+    printf("  serve       <model.gguf> [port=8080] [host=0.0.0.0] [kernel_dir=build/kernels] [max_ctx=262144] [--mtp-model <path>] [--mtp-steps <K>]\n");
+    printf("  mtp-inspect <mtp.gguf>  Inspect MTP speculative draft GGUF tensor inventory & schema\n");
 }
 
 static int argmax_top5(const float *logits, uint32_t n, const gzla_gguf_t *g, bool print_top5) {
@@ -56,35 +57,90 @@ static int argmax_top5(const float *logits, uint32_t n, const gzla_gguf_t *g, bo
     return top_id[0];
 }
 
+static int parse_mtp_flags(int argc, char **argv, int start_idx,
+                           const char **pos_out, int max_pos,
+                           const char **mtp_model_out, uint32_t *mtp_steps_out) {
+    const char *mtp_model = getenv("GZLA_MTP_MODEL");
+    uint32_t mtp_steps = getenv("GZLA_MTP_STEPS") ? (uint32_t)strtoul(getenv("GZLA_MTP_STEPS"), NULL, 10) : 3u;
+    int n_pos = 0;
+    for (int i = start_idx; i < argc; i++) {
+        if (strcmp(argv[i], "--mtp-model") == 0 && i + 1 < argc) {
+            mtp_model = argv[++i];
+        } else if (strncmp(argv[i], "--mtp-model=", 12) == 0) {
+            mtp_model = argv[i] + 12;
+        } else if (strcmp(argv[i], "--mtp-steps") == 0 && i + 1 < argc) {
+            mtp_steps = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strncmp(argv[i], "--mtp-steps=", 12) == 0) {
+            mtp_steps = (uint32_t)strtoul(argv[i] + 12, NULL, 10);
+        } else if (n_pos < max_pos) {
+            pos_out[n_pos++] = argv[i];
+        }
+    }
+    if (mtp_steps == 0u) mtp_steps = 3u;
+    if (mtp_steps > Q4_MTP_MAX_DRAFT) mtp_steps = Q4_MTP_MAX_DRAFT;
+    *mtp_model_out = mtp_model;
+    *mtp_steps_out = mtp_steps;
+    return n_pos;
+}
+
 static int cmd_run(int argc, char **argv) {
-    if (argc < 4) {
-        fprintf(stderr, "Usage: %s run <model.gguf> <prompt|@t1,t2,...> [n_predict] [kernel_dir]\n", argv[0]);
+    const char *pos[8] = {0};
+    const char *mtp_path = NULL;
+    uint32_t mtp_steps = 3u;
+    int n_pos = parse_mtp_flags(argc, argv, 2, pos, 8, &mtp_path, &mtp_steps);
+    if (n_pos < 2) {
+        fprintf(stderr, "Usage: %s run <model.gguf> <prompt|@t1,t2,...> [n_predict] [kernel_dir] [max_ctx] [--mtp-model <path>] [--mtp-steps <K>]\n", argv[0]);
         return 1;
     }
-    const char *gguf_path = argv[2];
-    const char *prompt    = argv[3];
-    int n_predict         = (argc >= 5) ? atoi(argv[4]) : 32;
-    const char *kdir      = (argc >= 6) ? argv[5] : "build/kernels";
+    const char *gguf_path = pos[0];
+    const char *prompt    = pos[1];
+    int n_predict         = (n_pos >= 3) ? atoi(pos[2]) : 32;
+    const char *kdir      = (n_pos >= 4) ? pos[3] : "build/kernels";
+    uint32_t max_ctx      = (n_pos >= 5) ? (uint32_t)strtoul(pos[4], NULL, 10) : 8192u;
+    if (getenv("GZLA_MAX_CTX")) max_ctx = (uint32_t)strtoul(getenv("GZLA_MAX_CTX"), NULL, 10);
+    if (max_ctx < 2048u) max_ctx = 2048u;
 
     gzla_qwen4_t model;
-    if (gzla_qwen4_load(&model, gguf_path, kdir, 4096) != 0) {
+    if (gzla_qwen4_load(&model, gguf_path, kdir, max_ctx) != 0) {
         fprintf(stderr, "[qwen4] failed to load %s\n", gguf_path);
         return 1;
     }
+    if (mtp_path && mtp_path[0]) {
+        if (gzla_qwen4_mtp_load(&model, mtp_path, mtp_steps) != 0) {
+            fprintf(stderr, "[qwen4] failed to load MTP draft %s\n", mtp_path);
+            gzla_qwen4_free(&model);
+            return 1;
+        }
+    }
 
-    int32_t tokens[4096];
+    int32_t *tokens = (int32_t *)malloc((size_t)max_ctx * sizeof(int32_t));
+    if (!tokens) { gzla_qwen4_free(&model); return 1; }
     int n_prompt = 0;
-    if (prompt[0] == '@') {
+    if (strncmp(prompt, "@file:", 6) == 0) {
+        FILE *fp = fopen(prompt + 6, "rb");
+        if (!fp) { perror("fopen prompt"); free(tokens); gzla_qwen4_free(&model); return 1; }
+        fseek(fp, 0, SEEK_END);
+        long flen = ftell(fp);
+        fseek(fp, 0, SEEK_SET);
+        char *fbuf = (char *)malloc((size_t)flen + 1);
+        if (!fbuf) { fclose(fp); free(tokens); gzla_qwen4_free(&model); return 1; }
+        size_t nr = fread(fbuf, 1, (size_t)flen, fp);
+        fclose(fp);
+        fbuf[nr] = '\0';
+        n_prompt = gzla_gguf_encode_simple(&model.gguf, fbuf, tokens, (int)max_ctx);
+        free(fbuf);
+    } else if (prompt[0] == '@') {
         const char *p = prompt + 1;
-        while (*p && n_prompt < 4096) {
+        while (*p && n_prompt < (int)max_ctx) {
             tokens[n_prompt++] = (int32_t)strtol(p, (char **)&p, 10);
             if (*p == ',') p++;
         }
     } else {
-        n_prompt = gzla_gguf_encode_simple(&model.gguf, prompt, tokens, 4096);
+        n_prompt = gzla_gguf_encode_simple(&model.gguf, prompt, tokens, (int)max_ctx);
     }
     if (n_prompt <= 0) {
         fprintf(stderr, "[qwen4] empty prompt tokens\n");
+        free(tokens);
         gzla_qwen4_free(&model);
         return 1;
     }
@@ -95,6 +151,7 @@ static int cmd_run(int argc, char **argv) {
 
     double t_pf0 = now_sec();
     const float *logits = gzla_qwen4_prefill(&model, tokens, (uint32_t)n_prompt, true);
+    free(tokens);
     if (!logits) { gzla_qwen4_free(&model); return 1; }
     double t_pf = now_sec() - t_pf0;
     printf("[qwen4] prefill %d tokens in %.3fs (%.1f tok/s)\n", n_prompt, t_pf, n_prompt / t_pf);
@@ -107,9 +164,21 @@ static int cmd_run(int argc, char **argv) {
 
     double t_dec0 = now_sec();
     int gen = 1;
+    int32_t spec_buf[Q4_MTP_MAX_DRAFT + 1];
+    int spec_pos = 0, spec_len = 0;
     for (int step = 1; step < n_predict; step++) {
         if (next_tok == model.hp.eos_token_id) break;
-        next_tok = gzla_qwen4_forward_argmax(&model, next_tok);
+        if (model.mtp.loaded) {
+            if (spec_pos < spec_len) {
+                next_tok = spec_buf[spec_pos++];
+            } else {
+                spec_len = gzla_qwen4_mtp_step(&model, next_tok, spec_buf, NULL);
+                spec_pos = 0;
+                next_tok = (spec_len > 0) ? spec_buf[spec_pos++] : -1;
+            }
+        } else {
+            next_tok = gzla_qwen4_forward_argmax(&model, next_tok);
+        }
         if (next_tok < 0) break;
         gzla_gguf_decode_token(&model.gguf, next_tok, piece, sizeof(piece));
         fputs(piece, stdout); fflush(stdout);
@@ -118,6 +187,15 @@ static int cmd_run(int argc, char **argv) {
     double t_dec = now_sec() - t_dec0;
     printf("\n=== END (%d decode tokens in %.3fs -> %.2f tok/s) ===\n",
            gen - 1, t_dec, (gen > 1 && t_dec > 0.0) ? ((gen - 1) / t_dec) : 0.0);
+    if (model.mtp.loaded && model.mtp.stats.total_steps > 0) {
+        const gzla_mtp_stats_t *st = &model.mtp.stats;
+        double acc_pct = st->total_drafted ? (100.0 * (double)st->total_accepted / (double)st->total_drafted) : 0.0;
+        double avg_tok = (double)st->total_emitted / (double)st->total_steps;
+        printf("[mtp] stats: steps=%llu drafted=%llu accepted=%llu (%.1f%%) avg_tok/step=%.2f rollbacks=%llu\n",
+               (unsigned long long)st->total_steps, (unsigned long long)st->total_drafted,
+               (unsigned long long)st->total_accepted, acc_pct, avg_tok,
+               (unsigned long long)st->total_rollbacks);
+    }
 
     gzla_qwen4_free(&model);
     return 0;
@@ -127,25 +205,47 @@ int main(int argc, char **argv) {
     const char *cmd = (argc >= 2) ? argv[1] : "info";
     const char *kdir = (argc >= 3) ? argv[2] : "build/kernels";
 
+    if (strcmp(cmd, "mtp-inspect") == 0) {
+        if (argc < 3) {
+            fprintf(stderr, "Usage: %s mtp-inspect <mtp.gguf>\n", argv[0]);
+            return 1;
+        }
+        gzla_mtp_info_t info;
+        return (gzla_mtp_inspect_gguf(argv[2], &info, true) == 0) ? 0 : 1;
+    }
     if (strcmp(cmd, "run") == 0) {
         return cmd_run(argc, argv);
     }
     if (strcmp(cmd, "serve") == 0) {
-        if (argc < 3) {
-            fprintf(stderr, "Usage: %s serve <model.gguf> [port=8080] [host=0.0.0.0] [kernel_dir=build/kernels]\n", argv[0]);
+        const char *pos[8] = {0};
+        const char *mtp_path = NULL;
+        uint32_t mtp_steps = 3u;
+        int n_pos = parse_mtp_flags(argc, argv, 2, pos, 8, &mtp_path, &mtp_steps);
+        if (n_pos < 1) {
+            fprintf(stderr, "Usage: %s serve <model.gguf> [port=8080] [host=0.0.0.0] [kernel_dir=build/kernels] [max_ctx=262144] [--mtp-model <path>] [--mtp-steps <K>]\n", argv[0]);
             return 1;
         }
-        const char *gguf_path = argv[2];
-        int port              = (argc >= 4) ? atoi(argv[3]) : 8080;
-        const char *host      = (argc >= 5) ? argv[4] : "0.0.0.0";
-        const char *skdir     = (argc >= 6) ? argv[5] : "build/kernels";
+        const char *gguf_path = pos[0];
+        int port              = (n_pos >= 2) ? atoi(pos[1]) : 8080;
+        const char *host      = (n_pos >= 3) ? pos[2] : "0.0.0.0";
+        const char *skdir     = (n_pos >= 4) ? pos[3] : "build/kernels";
+        uint32_t max_ctx      = (n_pos >= 5) ? (uint32_t)strtoul(pos[4], NULL, 10) : 262144u;
+        if (getenv("GZLA_MAX_CTX")) max_ctx = (uint32_t)strtoul(getenv("GZLA_MAX_CTX"), NULL, 10);
+        if (max_ctx < 2048u) max_ctx = 2048u;
         const char *base      = strrchr(gguf_path, '/');
         const char *model_id  = base ? (base + 1) : gguf_path;
 
         gzla_qwen4_t model;
-        if (gzla_qwen4_load(&model, gguf_path, skdir, 2048) != 0) {
+        if (gzla_qwen4_load(&model, gguf_path, skdir, max_ctx) != 0) {
             fprintf(stderr, "[serve] failed to load %s\n", gguf_path);
             return 1;
+        }
+        if (mtp_path && mtp_path[0]) {
+            if (gzla_qwen4_mtp_load(&model, mtp_path, mtp_steps) != 0) {
+                fprintf(stderr, "[serve] failed to load MTP draft %s\n", mtp_path);
+                gzla_qwen4_free(&model);
+                return 1;
+            }
         }
         int rc = gzla_server_run(&model, model_id, host, port);
         gzla_qwen4_free(&model);
