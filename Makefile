@@ -25,8 +25,8 @@ HDRS := $(wildcard src/*.h)
 build/gorgonzola: build $(SRCS) $(HDRS) src/main.c
 	$(CC) $(CFLAGS) $(SRCS) src/main.c -o $@ $(LDFLAGS)
 
-build/test_unit: build src/arch.c src/gzla.c src/hsaco.c src/kfd.c src/rdma.c $(HDRS) tests/test_unit.c
-	$(CC) $(CFLAGS) src/arch.c src/gzla.c src/hsaco.c src/kfd.c src/rdma.c tests/test_unit.c -o $@ $(LDFLAGS)
+build/test_unit: build src/arch.c src/gzla.c src/hsaco.c src/kfd.c src/rdma.c src/gguf.c src/qwen4.c src/server.c $(HDRS) tests/test_unit.c
+	$(CC) $(CFLAGS) src/arch.c src/gzla.c src/hsaco.c src/kfd.c src/rdma.c src/gguf.c src/qwen4.c src/server.c tests/test_unit.c -o $@ $(LDFLAGS)
 
 kernels:
 	GORGONZOLA_MCPU=$(MCPU) bash kernels/build_kernels.sh build/kernels

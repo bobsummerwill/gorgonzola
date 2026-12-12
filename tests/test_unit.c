@@ -1,13 +1,17 @@
 #include <assert.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "arch.h"
+#include "gguf.h"
 #include "gzla.h"
-#include "kfd.h"
 #include "hsaco.h"
+#include "kfd.h"
+#include "qwen4.h"
+#include "server.h"
 
 static void test_arch_profiles(void) {
     const gzla_arch_profile_t *p395 = gzla_arch_by_id(GZLA_ARCH_STRIX_395);
@@ -73,11 +77,791 @@ static void test_gzla_pack_unpack_gemv(void) {
     printf("  [PASS] test_gzla_pack_unpack_gemv\n");
 }
 
+static void test_server_reasoning_and_chatml(void) {
+    char out[4096];
+
+    /* Top-level reasoning_effort: "off" / "none" */
+    const char *req_off = "{\"model\":\"qwen4\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"reasoning_effort\":\"off\"}";
+    assert(gzla_server_thinking_disabled(req_off) == true);
+    assert(gzla_server_build_chatml_prompt(req_off, out, sizeof(out)) > 0);
+    assert(strcmp(out, "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n") == 0);
+
+    const char *req_none = "{\"messages\":[{\"role\":\"user\",\"content\":\"OK\"}],\"reasoning_effort\":\"none\"}";
+    assert(gzla_server_thinking_disabled(req_none) == true);
+
+    /* Inside chat_template_kwargs */
+    const char *req_ctk_re = "{\"messages\":[{\"role\":\"user\",\"content\":\"OK\"}],\"chat_template_kwargs\":{\"reasoning_effort\":\"off\"}}";
+    assert(gzla_server_thinking_disabled(req_ctk_re) == true);
+
+    const char *req_ctk_et = "{\"messages\":[{\"role\":\"user\",\"content\":\"OK\"}],\"chat_template_kwargs\":{\"enable_thinking\":false}}";
+    assert(gzla_server_thinking_disabled(req_ctk_et) == true);
+
+    /* Explicitly enabled */
+    const char *req_high = "{\"messages\":[{\"role\":\"user\",\"content\":\"Solve\"}],\"reasoning_effort\":\"high\"}";
+    assert(gzla_server_thinking_disabled(req_high) == false);
+    assert(gzla_server_build_chatml_prompt(req_high, out, sizeof(out)) > 0);
+    assert(strcmp(out, "<|im_start|>user\nSolve<|im_end|>\n<|im_start|>assistant\n") == 0);
+
+    /* False-match defense: prompt content contains JSON-like keys */
+    const char *req_tricky = "{\"messages\":[{\"role\":\"user\",\"content\":\"Check \\\"reasoning_effort\\\": \\\"off\\\" inside text!\"}],\"max_tokens\":32}";
+    assert(gzla_server_thinking_disabled(req_tricky) == false);
+    assert(gzla_server_build_chatml_prompt(req_tricky, out, sizeof(out)) > 0);
+    assert(strstr(out, "\"reasoning_effort\": \"off\"") != NULL);
+    assert(strstr(out, "</think>") == NULL);
+
+    /* Unicode escape decoding (\u2014 em-dash, \u00e9 e-acute, surrogate pair \uD83D\uDE00) */
+    const char *req_uni = "{\"messages\":[{\"role\":\"user\",\"content\":\"caf\\u00e9\\u2014\\uD83D\\uDE00\"}]}";
+    assert(gzla_server_build_chatml_prompt(req_uni, out, sizeof(out)) > 0);
+    assert(strstr(out, "caf\xC3\xA9\xE2\x80\x94\xF0\x9F\x98\x80") != NULL);
+
+    /* Multimodal text parts array */
+    const char *req_parts = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hello \"},{\"type\":\"text\",\"text\":\"world\"}]}],\"reasoning_effort\":\"none\"}";
+    assert(gzla_server_build_chatml_prompt(req_parts, out, sizeof(out)) > 0);
+    assert(strcmp(out, "<|im_start|>user\nhello world<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n") == 0);
+
+    printf("  [PASS] test_server_reasoning_and_chatml\n");
+}
+
+static void test_server_stops_and_tokenize(void) {
+    gzla_stop_list_t stops;
+
+    /* Single string stop */
+    gzla_server_parse_stops("{\"stop\":\"\\n\\n\"}", &stops);
+    assert(stops.count == 1 && stops.lens[0] == 2 && memcmp(stops.seqs[0], "\n\n", 2) == 0);
+
+    /* Array of stops + earliest match */
+    gzla_server_parse_stops("{\"stop\":[\"###\",\"\\nUser:\",\"END\"]}", &stops);
+    assert(stops.count == 3 && stops.max_len == 6);
+    size_t pos = 999;
+    assert(gzla_server_check_stop("hello END and ###", 17, &stops, &pos) == true);
+    assert(pos == 6); /* END comes before ### */
+
+    /* Streaming holdback across multi-token split stop sequence "###" */
+    const char *pieces[] = { "Hi ", "there", "##", "# ignored" };
+    char pending[128];
+    size_t pend_len = 0;
+    char emitted[128] = {0};
+    size_t emit_len = 0;
+    bool stopped = false;
+    for (int i = 0; i < 4; i++) {
+        size_t plen = strlen(pieces[i]);
+        memcpy(pending + pend_len, pieces[i], plen);
+        pend_len += plen;
+        size_t mpos = 0;
+        if (gzla_server_check_stop(pending, pend_len, &stops, &mpos)) {
+            memcpy(emitted + emit_len, pending, mpos);
+            emit_len += mpos;
+            emitted[emit_len] = '\0';
+            stopped = true;
+            break;
+        }
+        size_t hold = gzla_server_stop_holdback(pending, pend_len, &stops);
+        size_t safe = pend_len - hold;
+        if (safe > 0) {
+            memcpy(emitted + emit_len, pending, safe);
+            emit_len += safe;
+            emitted[emit_len] = '\0';
+            memmove(pending, pending + safe, hold);
+            pend_len = hold;
+        }
+    }
+    assert(stopped == true);
+    assert(strcmp(emitted, "Hi there") == 0);
+
+    /* Tokenize JSON formatting */
+    char *empty_json = gzla_server_format_tokens_json(NULL, 0);
+    assert(empty_json != NULL && strcmp(empty_json, "{\"tokens\":[]}") == 0);
+    free(empty_json);
+    int32_t sample_toks[3] = { 151644, 872, 198 };
+    char *tok_json = gzla_server_format_tokens_json(sample_toks, 3);
+    assert(tok_json != NULL && strcmp(tok_json, "{\"tokens\":[151644,872,198]}") == 0);
+    free(tok_json);
+
+    /* Mock GGUF vocab encode_simple + format_tokens_json */
+    gzla_gguf_t mock;
+    memset(&mock, 0, sizeof(mock));
+    char *vtoks[5] = { "Hello", "\xC4\xA0world", "!", "H", "e" };
+    uint32_t vlens[5] = { 5, 7, 1, 1, 1 };
+    mock.n_vocab = 5;
+    mock.vocab_tokens = vtoks;
+    mock.vocab_lens = vlens;
+    mock.max_tok_len = 7;
+    int32_t out_ids[16];
+    int n = gzla_gguf_encode_simple(&mock, "Hello world!", out_ids, 16);
+    assert(n == 3 && out_ids[0] == 0 && out_ids[1] == 1 && out_ids[2] == 2);
+
+    printf("  [PASS] test_server_stops_and_tokenize\n");
+}
+
+static uint16_t f32_to_f16_simple(float f) {
+    uint32_t x;
+    memcpy(&x, &f, 4);
+    uint32_t sign = (x >> 16) & 0x8000u;
+    int exp = (int)((x >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = (x >> 13) & 0x03FFu;
+    if (exp <= 0) return (uint16_t)sign;
+    if (exp >= 31) return (uint16_t)(sign | 0x7C00u);
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | mant);
+}
+
+static void test_q8_0_dequant(void) {
+    uint8_t blk[68];
+    float scales[2] = { 0.125f, 0.25f };
+    for (int b = 0; b < 2; b++) {
+        uint16_t dh = f32_to_f16_simple(scales[b]);
+        memcpy(blk + b * 34, &dh, 2);
+        for (int i = 0; i < 32; i++) {
+            blk[b * 34 + 2 + i] = (uint8_t)(int8_t)((i - 16) * (b + 1));
+        }
+    }
+    float out[64];
+    gzla_dequant_q8_0_row(blk, out, 64);
+    for (int b = 0; b < 2; b++) {
+        for (int i = 0; i < 32; i++) {
+            float ref = (float)((i - 16) * (b + 1)) * scales[b];
+            assert(fabsf(out[b * 32 + i] - ref) < 1e-5f);
+        }
+    }
+    printf("  [PASS] test_q8_0_dequant\n");
+}
+
+/* Bit-accurate CPU simulator of RDNA 3.5 Split-D WMMA FlashAttention-2 (qsa_gqa_attn_gated_batch) */
+static float round_f16(float x) {
+    return gzla_fp16_to_f32(f32_to_f16_simple(x));
+}
+
+static void run_wmma_flash_attn_case(uint32_t pos0, uint32_t T) {
+    const uint32_t H = 16, KVH = 2, GQA = 8, HD = 256;
+    const uint32_t total_kv = pos0 + T;
+    const float inv_sqrt_d = 1.0f / sqrtf((float)HD);
+
+    float *Q    = (float *)malloc((size_t)T * H * HD * sizeof(float));
+    float *G    = (float *)malloc((size_t)T * H * HD * sizeof(float));
+    float *K    = (float *)malloc((size_t)total_kv * KVH * HD * sizeof(float));
+    float *V    = (float *)malloc((size_t)total_kv * KVH * HD * sizeof(float));
+    float *Oref = (float *)calloc((size_t)T * H * HD, sizeof(float));
+    float *Osim = (float *)calloc((size_t)T * H * HD, sizeof(float));
+
+    for (size_t i = 0; i < (size_t)T * H * HD; i++) {
+        Q[i] = sinf((float)i * 0.017f + 0.3f) * 0.8f;
+        G[i] = cosf((float)i * 0.013f - 0.2f) * 1.2f;
+    }
+    for (size_t i = 0; i < (size_t)total_kv * KVH * HD; i++) {
+        K[i] = round_f16(cosf((float)i * 0.011f + 0.1f) * 0.8f);
+        V[i] = round_f16(sinf((float)i * 0.019f - 0.4f) * 0.7f);
+    }
+
+    /* FP32 causal GQA oracle */
+    for (uint32_t t = 0; t < T; t++) {
+        uint32_t q_pos = pos0 + t;
+        for (uint32_t h = 0; h < H; h++) {
+            uint32_t kvh = h / GQA;
+            const float *qh = Q + ((size_t)t * H + h) * HD;
+            const float *gh = G + ((size_t)t * H + h) * HD;
+            float *oh = Oref + ((size_t)t * H + h) * HD;
+            float m_max = -1e30f;
+            float *scores = (float *)malloc((q_pos + 1) * sizeof(float));
+            for (uint32_t kv = 0; kv <= q_pos; kv++) {
+                const float *kh = K + ((size_t)kv * KVH + kvh) * HD;
+                float d = 0.0f;
+                for (uint32_t i = 0; i < HD; i++) d += qh[i] * kh[i];
+                scores[kv] = d * inv_sqrt_d;
+                if (scores[kv] > m_max) m_max = scores[kv];
+            }
+            float lsum = 0.0f;
+            for (uint32_t kv = 0; kv <= q_pos; kv++) {
+                scores[kv] = expf(scores[kv] - m_max);
+                lsum += scores[kv];
+            }
+            for (uint32_t i = 0; i < HD; i++) {
+                float acc = 0.0f;
+                for (uint32_t kv = 0; kv <= q_pos; kv++) {
+                    acc += scores[kv] * V[((size_t)kv * KVH + kvh) * HD + i];
+                }
+                float sig = 1.0f / (1.0f + expf(-gh[i]));
+                oh[i] = (acc / lsum) * sig;
+            }
+            free(scores);
+        }
+    }
+
+    /* Exact lane-level Split-D WMMA simulation matching qsa_gqa_attn_gated_batch */
+    for (uint32_t kvh = 0; kvh < KVH; kvh++) {
+        for (uint32_t qt0 = 0; qt0 < T; qt0 += 16u) {
+            uint32_t q_cnt  = (qt0 + 16u <= T) ? 16u : (T - qt0);
+            uint32_t max_kv = pos0 + qt0 + q_cnt;
+            float s_K[16][264];
+            float s_VT[16][392];
+            float s_S0[8][16][17];
+            float s_S1[8][16][17];
+
+            /* Per-wave state: 16 waves (pair_id 0..7, d_half 0..1), 32 lanes */
+            float q_reg[16][32][8][16];
+            float acc[16][32][8][8];
+            float m_max[16][32];
+            float l_sum[16][32];
+            memset(q_reg, 0, sizeof(q_reg));
+            memset(acc, 0, sizeof(acc));
+
+            for (uint32_t w = 0; w < 16u; w++) {
+                uint32_t pair_id = w >> 1;
+                uint32_t d_half  = w & 1u;
+                uint32_t h       = kvh * GQA + pair_id;
+                uint32_t d_base  = d_half * 128u;
+                for (uint32_t lane = 0; lane < 32u; lane++) {
+                    uint32_t lane16 = lane & 15u;
+                    m_max[w][lane] = -1e30f;
+                    l_sum[w][lane] = 0.0f;
+                    if (lane16 < q_cnt) {
+                        const float *qh = Q + ((size_t)(qt0 + lane16) * H + h) * HD + d_base;
+                        for (uint32_t db = 0; db < 8u; db++) {
+                            for (uint32_t k = 0; k < 16u; k++) {
+                                q_reg[w][lane][db][k] = round_f16(qh[db * 16u + k]);
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (uint32_t t0 = 0; t0 < max_kv; t0 += 16u) {
+                memset(s_K, 0, sizeof(s_K));
+                memset(s_VT, 0, sizeof(s_VT));
+                /* Cooperative load with exact tid mapping */
+                for (uint32_t tid = 0; tid < 512u; tid++) {
+                    uint32_t tl = tid >> 5;
+                    uint32_t dl = (tid & 31u) << 3;
+                    uint32_t v_dblk = dl >> 4;
+                    uint32_t v_din  = dl & 15u;
+                    if (t0 + tl < max_kv) {
+                        size_t kv_off = ((size_t)(t0 + tl) * KVH + kvh) * HD + dl;
+                        for (uint32_t j = 0; j < 8u; j++) {
+                            s_K[tl][dl + j] = K[kv_off + j];
+                            s_VT[v_dblk][(v_din + j) * 24u + tl] = V[kv_off + j];
+                        }
+                    }
+                }
+                /* QK^T WMMA + write s_S0 / s_S1 */
+                for (uint32_t w = 0; w < 16u; w++) {
+                    uint32_t pair_id = w >> 1;
+                    uint32_t d_half  = w & 1u;
+                    uint32_t d_base  = d_half * 128u;
+                    for (uint32_t lane = 0; lane < 32u; lane++) {
+                        uint32_t lane16  = lane & 15u;
+                        uint32_t lane_hi = lane >> 4;
+                        for (uint32_t i = 0; i < 8u; i++) {
+                            uint32_t kt = lane_hi + 2u * i;
+                            float dot = 0.0f;
+                            for (uint32_t db = 0; db < 8u; db++) {
+                                for (uint32_t k = 0; k < 16u; k++) {
+                                    dot += s_K[kt][d_base + db * 16u + k] * q_reg[w][lane][db][k];
+                                }
+                            }
+                            if (d_half == 0u) s_S0[pair_id][lane16][kt] = dot;
+                            else              s_S1[pair_id][lane16][kt] = dot;
+                        }
+                    }
+                }
+                /* Combine + branchless online softmax + P shuffle + PV WMMA */
+                for (uint32_t w = 0; w < 16u; w++) {
+                    uint32_t pair_id = w >> 1;
+                    uint32_t d_half  = w & 1u;
+                    float p_lane[32][8];
+                    float m_loc_arr[32], l_loc_arr[32], s_arr[32][8];
+                    for (uint32_t lane = 0; lane < 32u; lane++) {
+                        uint32_t lane16  = lane & 15u;
+                        uint32_t lane_hi = lane >> 4;
+                        uint32_t q_pos   = pos0 + qt0 + lane16;
+                        float ml = -1e30f;
+                        for (uint32_t i = 0; i < 8u; i++) {
+                            uint32_t kt = lane_hi + 2u * i;
+                            float sv = s_S0[pair_id][lane16][kt] + s_S1[pair_id][lane16][kt];
+                            if (t0 + 15u <= pos0 + qt0 || (t0 + kt <= q_pos)) {
+                                sv *= inv_sqrt_d;
+                                s_arr[lane][i] = sv;
+                                if (sv > ml) ml = sv;
+                            } else {
+                                s_arr[lane][i] = -1e30f;
+                            }
+                        }
+                        m_loc_arr[lane] = ml;
+                    }
+                    float alpha_arr[32];
+                    for (uint32_t lane = 0; lane < 32u; lane++) {
+                        float m_other = m_loc_arr[lane ^ 16u];
+                        float m_tile = (m_other > m_loc_arr[lane]) ? m_other : m_loc_arr[lane];
+                        bool any_valid = (m_tile > -1e29f);
+                        float m_new = (any_valid && m_tile > m_max[w][lane]) ? m_tile : m_max[w][lane];
+                        float alpha = (l_sum[w][lane] > 0.0f) ? (any_valid ? expf(m_max[w][lane] - m_new) : 1.0f) : 0.0f;
+                        alpha_arr[lane] = alpha;
+                        float ll = 0.0f;
+                        for (uint32_t i = 0; i < 8u; i++) {
+                            float pv = (s_arr[lane][i] > -1e29f) ? expf(s_arr[lane][i] - m_new) : 0.0f;
+                            p_lane[lane][i] = round_f16(pv);
+                            ll += pv;
+                        }
+                        l_loc_arr[lane] = ll;
+                        m_max[w][lane] = m_new;
+                    }
+                    for (uint32_t lane = 0; lane < 32u; lane++) {
+                        uint32_t lane_hi = lane >> 4;
+                        l_sum[w][lane] = l_sum[w][lane] * alpha_arr[lane] + l_loc_arr[lane] + l_loc_arr[lane ^ 16u];
+                        for (uint32_t db = 0; db < 8u; db++) {
+                            for (uint32_t i = 0; i < 8u; i++) acc[w][lane][db][i] *= alpha_arr[lane];
+                        }
+                        float p_vec[16];
+                        uint32_t ev_lane = (lane_hi == 0u) ? lane : (lane ^ 16u);
+                        uint32_t od_lane = (lane_hi == 0u) ? (lane ^ 16u) : lane;
+                        for (uint32_t i = 0; i < 8u; i++) {
+                            p_vec[2u * i + 0u] = p_lane[ev_lane][i];
+                            p_vec[2u * i + 1u] = p_lane[od_lane][i];
+                        }
+                        for (uint32_t db = 0; db < 8u; db++) {
+                            uint32_t d_blk = d_half * 8u + db;
+                            for (uint32_t i = 0; i < 8u; i++) {
+                                uint32_t d_in = lane_hi + 2u * i;
+                                float sum = 0.0f;
+                                for (uint32_t kt = 0; kt < 16u; kt++) {
+                                    sum += s_VT[d_blk][d_in * 24u + kt] * p_vec[kt];
+                                }
+                                acc[w][lane][db][i] += sum;
+                            }
+                        }
+                    }
+                }
+            }
+            /* Epilogue */
+            for (uint32_t w = 0; w < 16u; w++) {
+                uint32_t pair_id = w >> 1;
+                uint32_t d_half  = w & 1u;
+                uint32_t h       = kvh * GQA + pair_id;
+                uint32_t d_base  = d_half * 128u;
+                for (uint32_t lane = 0; lane < 32u; lane++) {
+                    uint32_t lane16  = lane & 15u;
+                    uint32_t lane_hi = lane >> 4;
+                    if (lane16 < q_cnt) {
+                        size_t qoff = ((size_t)(qt0 + lane16) * H + h) * HD + d_base;
+                        float inv_l = 1.0f / l_sum[w][lane];
+                        for (uint32_t db = 0; db < 8u; db++) {
+                            for (uint32_t i = 0; i < 8u; i++) {
+                                uint32_t idx = db * 16u + lane_hi + 2u * i;
+                                float sig = 1.0f / (1.0f + expf(-G[qoff + idx]));
+                                Osim[qoff + idx] = (acc[w][lane][db][i] * inv_l) * sig;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    float max_err = 0.0f;
+    size_t total = (size_t)T * H * HD;
+    for (size_t i = 0; i < total; i++) {
+        float e = fabsf(Osim[i] - Oref[i]);
+        if (e > max_err) max_err = e;
+        dot += (double)Osim[i] * (double)Oref[i];
+        na  += (double)Osim[i] * (double)Osim[i];
+        nb  += (double)Oref[i] * (double)Oref[i];
+    }
+    double cos_sim = dot / (sqrt(na * nb) + 1e-12);
+    assert(cos_sim > 0.9999);
+    assert(max_err < 2e-3f);
+
+    free(Q); free(G); free(K); free(V); free(Oref); free(Osim);
+}
+
+static void test_wmma_flash_attn_reference(void) {
+    run_wmma_flash_attn_case(0, 7);
+    run_wmma_flash_attn_case(0, 16);
+    run_wmma_flash_attn_case(0, 33);
+    run_wmma_flash_attn_case(25, 19);
+    printf("  [PASS] test_wmma_flash_attn_reference (pos0/T edge cases: cos > 0.9999)\n");
+}
+
+/* Bit-accurate CPU check of WMMA grouped MoE Q4_0 Gate+Up+SwiGLU & Q4_0/Q4_1 Down */
+static void test_wmma_moe_grouped_reference(void) {
+    /* Test K=512 (L=16, n_sb=1) Q4_0 and Q4_1 repacking + WMMA tile indexing across 37 tokens */
+    const uint32_t D = 64, F = 512, N_TOK = 37;
+    const uint32_t nb = F / 32u;
+    uint8_t *raw_q4_0 = (uint8_t *)malloc((size_t)D * nb * 18u);
+    uint8_t *raw_q4_1 = (uint8_t *)malloc((size_t)D * nb * 20u);
+    for (uint32_t r = 0; r < D; r++) {
+        for (uint32_t b = 0; b < nb; b++) {
+            uint8_t *p0 = raw_q4_0 + ((size_t)r * nb + b) * 18u;
+            uint16_t dh = f32_to_f16_simple(0.05f + 0.01f * (float)((r + b) % 5));
+            memcpy(p0, &dh, 2);
+            for (int i = 0; i < 16; i++) {
+                uint8_t q0 = (uint8_t)((r + b + i * 3) & 15u);
+                uint8_t q1 = (uint8_t)((r * 2 + b + i * 5) & 15u);
+                p0[2 + i] = (uint8_t)(q0 | (q1 << 4));
+            }
+            uint8_t *p1 = raw_q4_1 + ((size_t)r * nb + b) * 20u;
+            uint16_t mh = f32_to_f16_simple(-0.2f + 0.05f * (float)(b % 4));
+            memcpy(p1, &dh, 2);
+            memcpy(p1 + 2, &mh, 2);
+            memcpy(p1 + 4, p0 + 2, 16);
+        }
+    }
+    uint8_t *g32  = (uint8_t *)malloc(gzla_repack_q4_0_bytes(D, F));
+    uint8_t *g32a = (uint8_t *)malloc(gzla_repack_q4_1_bytes(D, F));
+    gzla_repack_q4_0_to_g32(raw_q4_0, g32, D, F);
+    gzla_repack_q4_1_to_g32a(raw_q4_1, g32a, D, F);
+
+    float *w0_ref = (float *)malloc((size_t)D * F * sizeof(float));
+    float *w1_ref = (float *)malloc((size_t)D * F * sizeof(float));
+    for (uint32_t r = 0; r < D; r++) {
+        gzla_dequant_q4_0_row(raw_q4_0 + (size_t)r * nb * 18u, w0_ref + (size_t)r * F, F);
+        gzla_dequant_q4_1_row(raw_q4_1 + (size_t)r * nb * 20u, w1_ref + (size_t)r * F, F);
+    }
+    float *act = (float *)malloc((size_t)N_TOK * F * sizeof(float));
+    for (size_t i = 0; i < (size_t)N_TOK * F; i++) act[i] = sinf((float)i * 0.031f) * 0.6f;
+
+    /* Simulate moe_down_grouped_q4 (Q4_0) and moe_down_grouped_q4a (Q4_1) 32-tok WMMA passes */
+    float *y0_sim = (float *)calloc((size_t)N_TOK * D, sizeof(float));
+    float *y1_sim = (float *)calloc((size_t)N_TOK * D, sizeof(float));
+    for (int mode = 0; mode < 2; mode++) {
+        float *ysim = (mode == 0) ? y0_sim : y1_sim;
+        const uint8_t *wp = (mode == 0) ? g32 : g32a;
+        uint32_t sb_bytes = (mode == 0) ? 320u : 384u;
+        uint32_t m_off = 64u;
+        uint32_t q_off = (mode == 0) ? 64u : 128u;
+        for (uint32_t p = 0; p < N_TOK; p += 32u) {
+            uint32_t n_cur = (N_TOK - p < 32u) ? (N_TOK - p) : 32u;
+            float c0[4][32][8], c1[4][32][8];
+            memset(c0, 0, sizeof(c0)); memset(c1, 0, sizeof(c1));
+            for (uint32_t kt = 0; kt < F / 64u; kt++) {
+                float X_lds[32][64], W_lds[64][64];
+                memset(X_lds, 0, sizeof(X_lds)); memset(W_lds, 0, sizeof(W_lds));
+                for (uint32_t tr = 0; tr < n_cur; tr++) {
+                    for (uint32_t kc = 0; kc < 64u; kc++) {
+                        X_lds[tr][kc] = round_f16(act[(size_t)(p + tr) * F + kt * 64u + kc]);
+                    }
+                }
+                for (uint32_t m = 0; m < D; m++) {
+                    for (uint32_t wh = 0; wh < 2u; wh++) {
+                        uint32_t lg = kt * 2u + wh;
+                        const uint8_t *sbp = wp + (size_t)m * sb_bytes;
+                        float s; memcpy(&s, sbp + lg * 4u, 4);
+                        float mn = 0.0f;
+                        if (mode == 1) memcpy(&mn, sbp + m_off + lg * 4u, 4);
+                        uint32_t q4[4]; memcpy(q4, sbp + q_off + lg * 16u, 16);
+                        for (uint32_t w = 0; w < 4u; w++) {
+                            for (uint32_t ni = 0; ni < 8u; ni++) {
+                                uint32_t nib = (q4[w] >> (ni * 4u)) & 0xFu;
+                                float val = (mode == 0)
+                                    ? ((float)((int)(nib & 8u ? (nib | ~0xFu) : nib)) * s)
+                                    : ((float)nib * s + mn);
+                                W_lds[m][wh * 32u + w * 8u + ni] = round_f16(val);
+                            }
+                        }
+                    }
+                }
+                for (uint32_t wave = 0; wave < 4u; wave++) {
+                    for (uint32_t lane = 0; lane < 32u; lane++) {
+                        uint32_t l16 = lane & 15u, lhi = lane >> 4;
+                        for (uint32_t kk = 0; kk < 64u; kk += 16u) {
+                            for (uint32_t i = 0; i < 8u; i++) {
+                                uint32_t t0 = lhi + 2u * i;
+                                float s0 = 0.0f, s1 = 0.0f;
+                                for (uint32_t k = 0; k < 16u; k++) {
+                                    float wb = W_lds[wave * 16u + l16][kk + k];
+                                    s0 += X_lds[t0][kk + k] * wb;
+                                    if (n_cur > 16u) s1 += X_lds[16u + t0][kk + k] * wb;
+                                }
+                                c0[wave][lane][i] += s0;
+                                if (n_cur > 16u) c1[wave][lane][i] += s1;
+                            }
+                        }
+                    }
+                }
+            }
+            for (uint32_t wave = 0; wave < 4u; wave++) {
+                for (uint32_t lane = 0; lane < 32u; lane++) {
+                    uint32_t l16 = lane & 15u, lhi = lane >> 4;
+                    uint32_t d_out = wave * 16u + l16;
+                    for (uint32_t i = 0; i < 8u; i++) {
+                        uint32_t t0 = lhi + 2u * i;
+                        if (t0 < n_cur) ysim[(size_t)(p + t0) * D + d_out] = c0[wave][lane][i];
+                        if (n_cur > 16u && 16u + t0 < n_cur) ysim[(size_t)(p + 16u + t0) * D + d_out] = c1[wave][lane][i];
+                    }
+                }
+            }
+        }
+        const float *wref = (mode == 0) ? w0_ref : w1_ref;
+        double dot = 0.0, na = 0.0, nb2 = 0.0;
+        for (uint32_t t = 0; t < N_TOK; t++) {
+            for (uint32_t d = 0; d < D; d++) {
+                float r = 0.0f;
+                for (uint32_t k = 0; k < F; k++) r += act[(size_t)t * F + k] * wref[(size_t)d * F + k];
+                float s = ysim[(size_t)t * D + d];
+                dot += (double)r * s; na += (double)r * r; nb2 += (double)s * s;
+            }
+        }
+        assert(dot / (sqrt(na * nb2) + 1e-12) > 0.9999);
+    }
+    free(raw_q4_0); free(raw_q4_1); free(g32); free(g32a);
+    free(w0_ref); free(w1_ref); free(act); free(y0_sim); free(y1_sim);
+    printf("  [PASS] test_wmma_moe_grouped_reference (Q4_0 + Q4_1, 37 tokens: cos > 0.9999)\n");
+}
+
+static void test_mtp_verifiers_and_inspector(void) {
+    /* 1. Greedy verifier: all accept */
+    int32_t draft[3] = { 10, 20, 30 };
+    int32_t tgt_all[4] = { 10, 20, 30, 40 };
+    int32_t out[4];
+    int n_acc = -1;
+    int n_emit = gzla_mtp_verify_greedy(draft, tgt_all, 3, out, &n_acc);
+    assert(n_acc == 3 && n_emit == 4);
+    assert(out[0] == 10 && out[1] == 20 && out[2] == 30 && out[3] == 40);
+
+    /* 2. Greedy verifier: mismatch at step 1 */
+    int32_t tgt_mid[4] = { 10, 99, 30, 40 };
+    n_emit = gzla_mtp_verify_greedy(draft, tgt_mid, 3, out, &n_acc);
+    assert(n_acc == 1 && n_emit == 2 && out[0] == 10 && out[1] == 99);
+
+    /* 3. Greedy verifier: mismatch at step 0 */
+    int32_t tgt_zero[4] = { 77, 20, 30, 40 };
+    n_emit = gzla_mtp_verify_greedy(draft, tgt_zero, 3, out, &n_acc);
+    assert(n_acc == 0 && n_emit == 1 && out[0] == 77);
+
+    /* 4. Stochastic rejection sampling: identical probs -> always accept */
+    float p0[4] = { 0.1f, 0.2f, 0.3f, 0.4f };
+    const float *dp_same[2] = { p0, p0 };
+    const float *tp_same[3] = { p0, p0, p0 };
+    int32_t d2[2] = { 2, 3 };
+    float u2[2] = { 0.99f, 0.99f };
+    n_emit = gzla_mtp_verify_rejection(d2, dp_same, tp_same, 4, 2, u2, 0.55f, out, &n_acc);
+    assert(n_acc == 2 && n_emit == 3 && out[0] == 2 && out[1] == 3 && out[2] == 2);
+
+    /* 5. Stochastic rejection sampling: reject at step 0 -> sample from residual max(0, p_t - p_d) */
+    float pd[4] = { 0.0f, 0.0f, 0.8f, 0.2f };
+    float pt[4] = { 0.5f, 0.3f, 0.1f, 0.1f };
+    const float *dp_diff[1] = { pd };
+    const float *tp_diff[2] = { pt, pt };
+    int32_t d1[1] = { 2 }; /* ratio = 0.1 / 0.8 = 0.125 */
+    float u1[1] = { 0.5f }; /* > 0.125 -> reject! residual: [0.5, 0.3, 0, 0] */
+    n_emit = gzla_mtp_verify_rejection(d1, dp_diff, tp_diff, 4, 1, u1, 0.75f, out, &n_acc);
+    assert(n_acc == 0 && n_emit == 1 && out[0] == 1); /* 0.75 * 0.8 = 0.60 > 0.5 -> token 1 */
+
+    /* 6. Synthetic minimal MTP GGUF v3 file -> gzla_mtp_inspect_gguf */
+    const char *path = "/tmp/test_gorgonzola_mtp.gguf";
+    FILE *fp = fopen(path, "wb");
+    assert(fp != NULL);
+    uint32_t magic = 0x46554747u, ver = 3;
+    uint64_t n_tensors = 6, n_kv = 1;
+    fwrite(&magic, 4, 1, fp); fwrite(&ver, 4, 1, fp);
+    fwrite(&n_tensors, 8, 1, fp); fwrite(&n_kv, 8, 1, fp);
+    /* 1 KV: general.architecture = "qwen4exp" */
+    const char *kv_k = "general.architecture", *kv_v = "qwen4exp";
+    uint64_t kl = strlen(kv_k), vl = strlen(kv_v);
+    uint32_t vt = 8; /* STRING */
+    fwrite(&kl, 8, 1, fp); fwrite(kv_k, 1, kl, fp); fwrite(&vt, 4, 1, fp);
+    fwrite(&vl, 8, 1, fp); fwrite(kv_v, 1, vl, fp);
+    const char *tnames[6] = {
+        "mtp.pre_fc_norm_embedding.weight",
+        "mtp.pre_fc_norm_hidden.weight",
+        "mtp.fc.weight",
+        "mtp.blk.0.attn_q.weight",
+        "mtp.blk.0.ffn_gate_exps.weight",
+        "mtp.output_norm.weight"
+    };
+    uint32_t ttypes[6] = { GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_F32 };
+    uint64_t off = 0;
+    for (int i = 0; i < 6; i++) {
+        uint64_t nl = strlen(tnames[i]);
+        uint32_t nd = 1;
+        uint64_t ne0 = 32;
+        fwrite(&nl, 8, 1, fp); fwrite(tnames[i], 1, nl, fp);
+        fwrite(&nd, 4, 1, fp); fwrite(&ne0, 8, 1, fp);
+        fwrite(&ttypes[i], 4, 1, fp); fwrite(&off, 8, 1, fp);
+        off += 128;
+    }
+    uint8_t pad[1024]; memset(pad, 0, sizeof(pad));
+    fwrite(pad, 1, sizeof(pad), fp);
+    fclose(fp);
+
+    gzla_mtp_info_t info;
+    assert(gzla_mtp_inspect_gguf(path, &info, false) == 0);
+    assert(info.schema == GZLA_MTP_SCHEMA_PREFIXED);
+    assert(info.n_tensors == 6 && info.n_q8_0 == 3 && info.n_f32 == 3);
+    assert(info.has_eh_proj && info.has_enorm && info.has_hnorm && info.has_final_norm);
+    assert(info.has_attn && info.has_moe);
+    remove(path);
+
+    printf("  [PASS] test_mtp_verifiers_and_inspector\n");
+}
+
+static void test_mtp_qwen4exp_schema_compat_and_rollback(void) {
+    /* 1. Synthetic qwen4exp HC MTP GGUF (matching camel's blk.48.nextn.* schema) */
+    const char *path = "/tmp/test_gorgonzola_mtp_qwen4exp.gguf";
+    FILE *fp = fopen(path, "wb");
+    assert(fp != NULL);
+    uint32_t magic = 0x46554747u, ver = 3;
+    uint64_t n_tensors = 10, n_kv = 2;
+    fwrite(&magic, 4, 1, fp); fwrite(&ver, 4, 1, fp);
+    fwrite(&n_tensors, 8, 1, fp); fwrite(&n_kv, 8, 1, fp);
+    /* KV 1: general.architecture = "qwen4exp" */
+    {
+        const char *k = "general.architecture", *v = "qwen4exp";
+        uint64_t kl = strlen(k), vl = strlen(v); uint32_t vt = 8;
+        fwrite(&kl, 8, 1, fp); fwrite(k, 1, kl, fp); fwrite(&vt, 4, 1, fp);
+        fwrite(&vl, 8, 1, fp); fwrite(v, 1, vl, fp);
+    }
+    /* KV 2: qwen4exp.embedding_length = 2048 */
+    {
+        const char *k = "qwen4exp.embedding_length";
+        uint64_t kl = strlen(k); uint32_t vt = 4, val = 2048;
+        fwrite(&kl, 8, 1, fp); fwrite(k, 1, kl, fp); fwrite(&vt, 4, 1, fp);
+        fwrite(&val, 4, 1, fp);
+    }
+    const char *tnames[10] = {
+        "blk.48.nextn.enorm.weight",
+        "blk.48.nextn.hnorm.weight",
+        "blk.48.nextn.eh_proj.weight",
+        "blk.48.nextn.hc_head_norm.weight",
+        "blk.48.hc_attn_down.weight",
+        "blk.48.hc_attn_inject.weight",
+        "blk.48.attn_q.weight",
+        "blk.48.attn_output.weight",
+        "blk.48.ffn_gate_inp.weight",
+        "blk.48.ffn_gate_exps.weight"
+    };
+    uint32_t ttypes[10] = {
+        GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_Q8_0, GGML_TYPE_F32,
+        GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0,
+        GGML_TYPE_F32, GGML_TYPE_Q8_0
+    };
+    uint64_t ne0s[10] = { 2048, 8192, 4096, 8192, 8192, 8192, 2048, 4096, 2048, 2048 };
+    uint64_t off = 0;
+    for (int i = 0; i < 10; i++) {
+        uint64_t nl = strlen(tnames[i]);
+        uint32_t nd = 1;
+        fwrite(&nl, 8, 1, fp); fwrite(tnames[i], 1, nl, fp);
+        fwrite(&nd, 4, 1, fp); fwrite(&ne0s[i], 8, 1, fp);
+        fwrite(&ttypes[i], 4, 1, fp); fwrite(&off, 8, 1, fp);
+        off += 128;
+    }
+    uint8_t pad[2048]; memset(pad, 0, sizeof(pad));
+    fwrite(pad, 1, sizeof(pad), fp);
+    fclose(fp);
+
+    gzla_mtp_info_t info;
+    assert(gzla_mtp_inspect_gguf(path, &info, false) == 0);
+    assert(info.schema == GZLA_MTP_SCHEMA_BLK_NEXT);
+    assert(info.blk_idx == 48);
+    assert(strcmp(info.blk_prefix, "blk.48.") == 0);
+    assert(info.has_eh_proj && info.has_enorm && info.has_hnorm);
+    assert(info.hnorm_is_hc && info.has_hc && info.has_hc_head);
+    assert(info.has_attn && info.has_moe);
+    remove(path);
+
+    /* 2. Compatibility validator: matching base vs mismatched D=2560 vs incomplete */
+    gzla_qwen4_hparams_t base_hp, mtp_hp;
+    memset(&base_hp, 0, sizeof(base_hp));
+    memset(&mtp_hp,  0, sizeof(mtp_hp));
+    base_hp.n_embd = 2048; base_hp.n_head = 16; base_hp.n_head_kv = 2;
+    base_hp.head_dim = 256; base_hp.n_expert = 256; base_hp.n_expert_used = 8; base_hp.n_ff_exp = 512;
+    mtp_hp = base_hp;
+    char err[256] = {0};
+    assert(gzla_mtp_validate_compat(&base_hp, &mtp_hp, &info, err, sizeof(err)) == 0);
+
+    mtp_hp.n_embd = 2560; /* e.g. Qwen3.8-FN MTP paired with Qwen4-35B-A3B base */
+    assert(gzla_mtp_validate_compat(&base_hp, &mtp_hp, &info, err, sizeof(err)) != 0);
+    assert(strstr(err, "embedding_length mismatch") != NULL);
+
+    mtp_hp.n_embd = 2048;
+    gzla_mtp_info_t bad_info = info;
+    bad_info.has_moe = false;
+    assert(gzla_mtp_validate_compat(&base_hp, &mtp_hp, &bad_info, err, sizeof(err)) != 0);
+    assert(strstr(err, "incomplete MTP GGUF") != NULL);
+
+    /* 3. Multi-layer GDN + PLE state checkpoint capture & partial-accept rollback flow */
+    enum { NL = 4, K_DRAFT = 3, MAX_STEPS = K_DRAFT + 1, CONV_N = 16, SSM_N = 32, PLE_N = 18 };
+    float live_conv[NL][CONV_N], live_ssm[NL][SSM_N], live_ple[PLE_N];
+    float ckpt_conv[NL][MAX_STEPS][CONV_N], ckpt_ssm[NL][MAX_STEPS][SSM_N], ckpt_ple[MAX_STEPS][PLE_N];
+    float ref_conv_step1[NL][CONV_N], ref_ssm_step1[NL][SSM_N], ref_ple_step1[PLE_N];
+    float ref_conv_step0[NL][CONV_N], ref_ssm_step0[NL][SSM_N], ref_ple_step0[PLE_N];
+
+    memset(live_conv, 0, sizeof(live_conv));
+    memset(live_ssm,  0, sizeof(live_ssm));
+    memset(live_ple,  0, sizeof(live_ple));
+
+    gzla_mtp_state_view_t view;
+    memset(&view, 0, sizeof(view));
+    view.n_layer        = NL;
+    view.max_steps      = MAX_STEPS;
+    view.gdn_conv_bytes = sizeof(live_conv[0]);
+    view.gdn_ssm_bytes  = sizeof(live_ssm[0]);
+    view.ple_conv_bytes = sizeof(live_ple);
+    view.ple_conv       = live_ple;
+    view.ple_conv_ckpt  = ckpt_ple;
+    for (int il = 0; il < NL; il++) {
+        if (il != 3) { /* layers 0,1,2 are GDN; layer 3 is QSA */
+            view.gdn_conv[il]      = live_conv[il];
+            view.gdn_ssm[il]       = live_ssm[il];
+            view.gdn_conv_ckpt[il] = ckpt_conv[il];
+            view.gdn_ssm_ckpt[il]  = ckpt_ssm[il];
+        }
+    }
+
+    /* Simulate batched verify advancing live state across t = 0..3 and capturing checkpoints */
+    for (uint32_t t = 0; t < MAX_STEPS; t++) {
+        for (int il = 0; il < 3; il++) {
+            for (int i = 0; i < CONV_N; i++) live_conv[il][i] = (float)(t + 1) * 100.0f + (float)(il * 10 + i);
+            for (int i = 0; i < SSM_N;  i++) live_ssm[il][i]  = (float)(t + 1) * 1000.0f + (float)(il * 50 + i);
+        }
+        for (int i = 0; i < PLE_N; i++) live_ple[i] = (float)(t + 1) * 7.0f + (float)i;
+        gzla_mtp_ckpt_capture_host(&view, t);
+        if (t == 0) {
+            memcpy(ref_conv_step0, live_conv, sizeof(live_conv));
+            memcpy(ref_ssm_step0,  live_ssm,  sizeof(live_ssm));
+            memcpy(ref_ple_step0,  live_ple,  sizeof(live_ple));
+        } else if (t == 1) {
+            memcpy(ref_conv_step1, live_conv, sizeof(live_conv));
+            memcpy(ref_ssm_step1,  live_ssm,  sizeof(live_ssm));
+            memcpy(ref_ple_step1,  live_ple,  sizeof(live_ple));
+        }
+    }
+
+    /* Verify step: draft={101, 202, 303}, target={101, 999, 303, 404} -> n_acc=1, n_emit=2 */
+    int32_t draft[K_DRAFT] = { 101, 202, 303 };
+    int32_t target[MAX_STEPS] = { 101, 999, 303, 404 };
+    int32_t out_toks[MAX_STEPS] = { 0 };
+    int n_acc = -1;
+    int n_emit = gzla_mtp_verify_greedy(draft, target, K_DRAFT, out_toks, &n_acc);
+    assert(n_acc == 1 && n_emit == 2 && out_toks[0] == 101 && out_toks[1] == 999);
+
+    /* Rollback to n_acc=1 -> live state must match exact post-step-1 snapshot */
+    assert(gzla_mtp_ckpt_restore_host(&view, (uint32_t)n_acc) == 0);
+    assert(memcmp(live_conv, ref_conv_step1, sizeof(live_conv)) == 0);
+    assert(memcmp(live_ssm,  ref_ssm_step1,  sizeof(live_ssm))  == 0);
+    assert(memcmp(live_ple,  ref_ple_step1,  sizeof(live_ple))  == 0);
+
+    /* Rollback to n_acc=0 (0 drafts accepted) -> exact post-step-0 snapshot */
+    assert(gzla_mtp_ckpt_restore_host(&view, 0u) == 0);
+    assert(memcmp(live_conv, ref_conv_step0, sizeof(live_conv)) == 0);
+    assert(memcmp(live_ssm,  ref_ssm_step0,  sizeof(live_ssm))  == 0);
+    assert(memcmp(live_ple,  ref_ple_step0,  sizeof(live_ple))  == 0);
+
+    /* Out-of-bounds rollback must fail cleanly */
+    assert(gzla_mtp_ckpt_restore_host(&view, MAX_STEPS) != 0);
+
+    printf("  [PASS] test_mtp_qwen4exp_schema_compat_and_rollback\n");
+}
+
 int main(void) {
     printf("Running Gorgonzola C unit tests...\n");
     test_arch_profiles();
     test_aql_packet_layout();
     test_gzla_pack_unpack_gemv();
+    test_server_reasoning_and_chatml();
+    test_server_stops_and_tokenize();
+    test_q8_0_dequant();
+    test_wmma_flash_attn_reference();
+    test_wmma_moe_grouped_reference();
+    test_mtp_verifiers_and_inspector();
+    test_mtp_qwen4exp_schema_compat_and_rollback();
     printf("All C unit tests PASSED.\n");
     return 0;
 }
