@@ -5,7 +5,8 @@
 #include "hsaco.h"
 #include "kfd.h"
 
-#define Q4_MAX_LAYERS 64
+#define Q4_MAX_LAYERS  64
+#define Q4_BATCH_MAX   256
 
 typedef struct {
     gzla_kfd_buf_t buf;
@@ -75,7 +76,29 @@ typedef struct {
 
     /* Loaded HSACO modules & kernels */
     gzla_hsaco_t  mod_qwen4;
+    gzla_hsaco_t  mod_prefill;
     gzla_hsaco_t  mod_swiglu;
+    gzla_kernel_t k_pf_gemm_q4;
+    gzla_kernel_t k_pf_gemm_q4a;
+    gzla_kernel_t k_pf_gemm_f32;
+    gzla_kernel_t k_pf_hc_norm;
+    gzla_kernel_t k_pf_silu_ext;
+    gzla_kernel_t k_pf_hc_pre;
+    gzla_kernel_t k_pf_hc_post;
+    gzla_kernel_t k_pf_ple_gate;
+    gzla_kernel_t k_pf_ple_conv;
+    gzla_kernel_t k_pf_gdn_conv;
+    gzla_kernel_t k_pf_gdn_rec;
+    gzla_kernel_t k_pf_gdn_norm;
+    gzla_kernel_t k_pf_qsa_rope;
+    gzla_kernel_t k_pf_qsa_attn;
+    gzla_kernel_t k_pf_moe_topk;
+    gzla_kernel_t k_pf_moe_group;
+    gzla_kernel_t k_pf_moe_gu;
+    gzla_kernel_t k_pf_moe_dn_q4;
+    gzla_kernel_t k_pf_moe_dn_q4a;
+    gzla_kernel_t k_pf_swiglu;
+    gzla_kernel_t k_pf_moe_comb;
     gzla_kernel_t k_gemv_q4_scaled;
     gzla_kernel_t k_gemv_q4_smallm;
     gzla_kernel_t k_gemv_q4_k256;
@@ -166,6 +189,45 @@ typedef struct {
     gzla_kfd_buf_t b_arg_idx;    /* [128] */
     gzla_kfd_buf_t b_arg_out;    /* [1] int32 */
 
+    /* Batched WMMA prefill scratch buffers (Q4_BATCH_MAX = 64, ~25 MB total) */
+    gzla_kfd_buf_t pb_res_hc;    /* [B, 8192] */
+    gzla_kfd_buf_t pb_xn;        /* [B, 8192] */
+    gzla_kfd_buf_t pb_lo_inj;    /* [B, 260] */
+    gzla_kfd_buf_t pb_lo_silu;   /* [B, 256] */
+    gzla_kfd_buf_t pb_hc_gate;   /* [B, 8192] */
+    gzla_kfd_buf_t pb_cur;       /* [B, 2048] */
+    gzla_kfd_buf_t pb_block_out; /* [B, 2048] */
+    gzla_kfd_buf_t pb_ple_emb;   /* [B, 2048] */
+    gzla_kfd_buf_t pb_ple_key;   /* [B, 8192] */
+    gzla_kfd_buf_t pb_ple_val;   /* [B, 2048] */
+    gzla_kfd_buf_t pb_ple_gated; /* [B, 8192] */
+    gzla_kfd_buf_t pb_ple_norm;  /* [B, 8192] */
+    gzla_kfd_buf_t pb_qkvz;      /* [B, 12288] */
+    gzla_kfd_buf_t pb_conv_out;  /* [B, 8192] */
+    gzla_kfd_buf_t pb_ba;        /* [B, 64] */
+    gzla_kfd_buf_t pb_gdn_out;   /* [B, 4096] */
+    gzla_kfd_buf_t pb_gdn_norm;  /* [B, 4096] */
+    gzla_kfd_buf_t pb_q_full;    /* [B, 8192] */
+    gzla_kfd_buf_t pb_k_cur;     /* [B, 512] */
+    gzla_kfd_buf_t pb_v_cur;     /* [B, 512] */
+    gzla_kfd_buf_t pb_q_rot;     /* [B, 4096] */
+    gzla_kfd_buf_t pb_q_gate;    /* [B, 4096] */
+    gzla_kfd_buf_t pb_attn_out;  /* [B, 4096] */
+    gzla_kfd_buf_t pb_cos;       /* [B, 32] */
+    gzla_kfd_buf_t pb_sin;       /* [B, 32] */
+    gzla_kfd_buf_t pb_router;    /* [B, 256] */
+    gzla_kfd_buf_t pb_sh_gate;   /* [B] */
+    gzla_kfd_buf_t pb_exp_ids;   /* [B, 8] u32 */
+    gzla_kfd_buf_t pb_exp_w;     /* [B, 8] f32 */
+    gzla_kfd_buf_t pb_exp_off;   /* [257] u32 */
+    gzla_kfd_buf_t pb_sorted;    /* [B * 8] u32 */
+    gzla_kfd_buf_t pb_exp_act;   /* [B * 8, 512] */
+    gzla_kfd_buf_t pb_exp_down;  /* [B * 8, 2048] */
+    gzla_kfd_buf_t pb_sh_gv;     /* [B, 512] */
+    gzla_kfd_buf_t pb_sh_uv;     /* [B, 512] */
+    gzla_kfd_buf_t pb_sh_act;    /* [B, 512] */
+    gzla_kfd_buf_t pb_sh_down;   /* [B, 2048] */
+
     /* Token history for PLE n-gram hashing */
     int32_t *tok_hist;
     uint32_t tok_pos;
@@ -179,5 +241,7 @@ void gzla_qwen4_reset(gzla_qwen4_t *m);
 const float *gzla_qwen4_forward(gzla_qwen4_t *m, int32_t token_id, bool compute_logits);
 /* Run 1 token through all 40 layers + LM head + GPU argmax; returns next token_id (-1 on err) */
 int32_t gzla_qwen4_forward_argmax(gzla_qwen4_t *m, int32_t token_id);
+/* Batched WMMA prefill for N tokens; if compute_logits, returns logits for the last token */
+const float *gzla_qwen4_prefill(gzla_qwen4_t *m, const int32_t *tokens, uint32_t n_tokens, bool compute_logits);
 
 #endif /* GORGONZOLA_QWEN4_H */

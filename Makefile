@@ -20,10 +20,12 @@ all: build/gorgonzola
 build:
 	@mkdir -p build
 
-build/gorgonzola: build $(SRCS) src/main.c
+HDRS := $(wildcard src/*.h)
+
+build/gorgonzola: build $(SRCS) $(HDRS) src/main.c
 	$(CC) $(CFLAGS) $(SRCS) src/main.c -o $@ $(LDFLAGS)
 
-build/test_unit: build src/arch.c src/gzla.c src/hsaco.c src/kfd.c src/rdma.c tests/test_unit.c
+build/test_unit: build src/arch.c src/gzla.c src/hsaco.c src/kfd.c src/rdma.c $(HDRS) tests/test_unit.c
 	$(CC) $(CFLAGS) src/arch.c src/gzla.c src/hsaco.c src/kfd.c src/rdma.c tests/test_unit.c -o $@ $(LDFLAGS)
 
 kernels:

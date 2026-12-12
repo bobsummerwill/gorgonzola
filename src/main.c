@@ -67,21 +67,21 @@ static int cmd_run(int argc, char **argv) {
     const char *kdir      = (argc >= 6) ? argv[5] : "build/kernels";
 
     gzla_qwen4_t model;
-    if (gzla_qwen4_load(&model, gguf_path, kdir, 2048) != 0) {
+    if (gzla_qwen4_load(&model, gguf_path, kdir, 4096) != 0) {
         fprintf(stderr, "[qwen4] failed to load %s\n", gguf_path);
         return 1;
     }
 
-    int32_t tokens[512];
+    int32_t tokens[4096];
     int n_prompt = 0;
     if (prompt[0] == '@') {
         const char *p = prompt + 1;
-        while (*p && n_prompt < 512) {
+        while (*p && n_prompt < 4096) {
             tokens[n_prompt++] = (int32_t)strtol(p, (char **)&p, 10);
             if (*p == ',') p++;
         }
     } else {
-        n_prompt = gzla_gguf_encode_simple(&model.gguf, prompt, tokens, 512);
+        n_prompt = gzla_gguf_encode_simple(&model.gguf, prompt, tokens, 4096);
     }
     if (n_prompt <= 0) {
         fprintf(stderr, "[qwen4] empty prompt tokens\n");
@@ -89,15 +89,13 @@ static int cmd_run(int argc, char **argv) {
         return 1;
     }
     printf("[qwen4] prompt (%d tokens):", n_prompt);
-    for (int i = 0; i < n_prompt; i++) printf(" %d", tokens[i]);
+    for (int i = 0; i < n_prompt && i < 24; i++) printf(" %d", tokens[i]);
+    if (n_prompt > 24) printf(" ...");
     printf("\n");
 
     double t_pf0 = now_sec();
-    const float *logits = NULL;
-    for (int i = 0; i < n_prompt; i++) {
-        logits = gzla_qwen4_forward(&model, tokens[i], i == n_prompt - 1);
-        if (!logits && i == n_prompt - 1) { gzla_qwen4_free(&model); return 1; }
-    }
+    const float *logits = gzla_qwen4_prefill(&model, tokens, (uint32_t)n_prompt, true);
+    if (!logits) { gzla_qwen4_free(&model); return 1; }
     double t_pf = now_sec() - t_pf0;
     printf("[qwen4] prefill %d tokens in %.3fs (%.1f tok/s)\n", n_prompt, t_pf, n_prompt / t_pf);
 

@@ -11,7 +11,8 @@ Gorgonzola talks directly to the Linux `amdkfd` kernel driver (`/dev/kfd`), maps
 Verified directly on `gfx1151` (`gpu_id=25886`, 40 CUs / 80 SIMDs, 128 GB unified LPDDR5X-8000, KFD ABI v1.23):
 
 - **End-to-End `Qwen4-35B-A3B` (`Q4_0`, 30 GiB, 40L hybrid Gated DeltaNet + QSA + 256-expert MoE + 11.5 GB zero-copy host-mmap PLE):**
-  - **Decode throughput:** **`72.9 tok/s`** (32 tok) / **`72.6 tok/s`** (64 tok) / **`71.6 tok/s`** (128 tok) — **+18–20% faster** than `llama.cpp` HIP (`60.7–61.2 tok/s`) on the same box and GGUF.
+  - **Decode throughput:** **`73.1 tok/s`** (short) / **`71.6 tok/s`** (@ 621 tok) / **`67.8 tok/s`** (@ 2K depth, 8-wave Flash-Decoding GQA) — **+16–20% faster** than `llama.cpp` HIP (`61.2` / `58.3 tok/s`) on the same box and GGUF.
+  - **Batched WMMA prefill:** **`1,033.6 tok/s`** (@ 621 tok) / **`1,006.1 tok/s`** (@ 2K tok) — **13.1×** faster than token-by-token prefill, using hardware `v_wmma_f32_16x16x16_f16`, VGPR-resident GDN state, and GPU expert-grouped MoE.
   - **Cold load time:** **`1.42 s`** (16-thread parallel GGUF → wave32 repacker + `clflush`, vs `2.40 s` for `llama.cpp` HIP).
   - **Correctness:** **`96/96` greedy tokens bit-for-bit identical** to `llama.cpp` HIP across prose and code prompts.
   - **OpenAI HTTP/1.1 + SSE server (`gorgonzola serve`):** Zero-dependency C11 server (`/health`, `/v1/models`, `/v1/completions`, `/v1/chat/completions` JSON + SSE streaming) delivering **`72.7 tok/s`** completions.

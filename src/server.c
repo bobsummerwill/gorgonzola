@@ -276,15 +276,8 @@ static void handle_generate(int fd, gzla_qwen4_t *model, const char *model_id,
     gzla_qwen4_reset(model);
     double t_pf0 = now_sec();
     int32_t next_tok = -1;
-    for (int i = 0; i < n_prompt; i++) {
-        bool last = (i == n_prompt - 1);
-        if (last && temp <= 1e-5f) {
-            next_tok = gzla_qwen4_forward_argmax(model, toks[i]);
-        } else {
-            const float *logits = gzla_qwen4_forward(model, toks[i], last);
-            if (last && logits) next_tok = sample_logits(logits, model->hp.vocab_size, temp, top_p);
-        }
-    }
+    const float *logits = gzla_qwen4_prefill(model, toks, (uint32_t)n_prompt, true);
+    if (logits) next_tok = sample_logits(logits, model->hp.vocab_size, temp, top_p);
     double t_pf = now_sec() - t_pf0;
     free(toks);
 

@@ -1325,8 +1325,9 @@ kernel void qsa_qk_norm_rope_kv(global const float *restrict q_full,
     }
 }
 
-/* 18. Full-Attention GQA online-softmax (H=16, KVH=2, HD=256) + sigmoid output gate
- * Grid: grid_x = n_head * 32, wg_x = 32 */
+/* 18. Flash-Decoding 8-wave GQA online-softmax (H=16, KVH=2, HD=256) + sigmoid output gate
+ * 8 waves/WG split seq_len across 128 waves (saturates all 80 SIMDs at long context!).
+ * Grid: grid_x = n_head * 256, wg_x = 256 */
 kernel void qsa_gqa_attn_gated(global const float *restrict q,
                                global const float *restrict gate,
                                global const float *restrict k_cache,
@@ -1337,15 +1338,19 @@ kernel void qsa_gqa_attn_gated(global const float *restrict q,
                                unsigned int head_dim,
                                unsigned int seq_len,
                                float inv_sqrt_d) {
-    unsigned int h    = __builtin_amdgcn_workgroup_id_x();
-    unsigned int lane = __builtin_amdgcn_workitem_id_x();
+    local float s_m[8];
+    local float s_l[8];
+    local float s_acc[8][256];
+    unsigned int h       = __builtin_amdgcn_workgroup_id_x();
+    unsigned int tid     = __builtin_amdgcn_workitem_id_x();
+    unsigned int wave_id = tid >> 5;
+    unsigned int lane    = tid & 31u;
     if (h >= n_head) return;
     unsigned int kvh = h / (n_head / n_kv_head);
     global const float *qh = q    + (unsigned long)h * head_dim;
     global const float *gh = gate + (unsigned long)h * head_dim;
     global float       *oh = out  + (unsigned long)h * head_dim;
 
-    /* HD=256, wave32 -> 8 floats/lane in registers */
     float qv[8], acc[8];
     #pragma unroll
     for (unsigned int k = 0; k < 8u; k++) {
@@ -1355,11 +1360,10 @@ kernel void qsa_gqa_attn_gated(global const float *restrict q,
 
     float m_max = -1e30f;
     float l_sum = 0.0f;
-    for (unsigned int t = 0; t < seq_len; t++) {
+    for (unsigned int t = wave_id; t < seq_len; t += 8u) {
         unsigned long kv_off = ((unsigned long)t * n_kv_head + kvh) * head_dim;
         global const float *kt = k_cache + kv_off;
         global const float *vt = v_cache + kv_off;
-
         float dot = 0.0f;
         #pragma unroll
         for (unsigned int k = 0; k < 8u; k++) {
@@ -1367,7 +1371,7 @@ kernel void qsa_gqa_attn_gated(global const float *restrict q,
         }
         float score = wave32_sum(dot) * inv_sqrt_d;
         float m_new = (score > m_max) ? score : m_max;
-        float alpha = fast_exp(m_max - m_new);
+        float alpha = (l_sum > 0.0f) ? fast_exp(m_max - m_new) : 0.0f;
         float p     = fast_exp(score - m_new);
         l_sum = l_sum * alpha + p;
         #pragma unroll
@@ -1376,12 +1380,28 @@ kernel void qsa_gqa_attn_gated(global const float *restrict q,
         }
         m_max = m_new;
     }
-    float inv_l = 1.0f / l_sum;
+    if (lane == 0u) { s_m[wave_id] = m_max; s_l[wave_id] = l_sum; }
     #pragma unroll
     for (unsigned int k = 0; k < 8u; k++) {
-        unsigned int idx = lane + k * 32u;
-        oh[idx] = (acc[k] * inv_l) * fast_sigmoid(gh[idx]);
+        s_acc[wave_id][lane + k * 32u] = acc[k];
     }
+    __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+    __builtin_amdgcn_s_barrier();
+
+    /* All 256 threads reduce 1 output dim each across the 8 waves */
+    float mg = s_m[0];
+    #pragma unroll
+    for (unsigned int w = 1u; w < 8u; w++) if (s_m[w] > mg) mg = s_m[w];
+    float lg = 0.0f, og = 0.0f;
+    #pragma unroll
+    for (unsigned int w = 0u; w < 8u; w++) {
+        if (s_l[w] > 0.0f) {
+            float sc = fast_exp(s_m[w] - mg);
+            lg = fma(s_l[w], sc, lg);
+            og = fma(s_acc[w][tid], sc, og);
+        }
+    }
+    oh[tid] = (og / lg) * fast_sigmoid(gh[tid]);
 }
 
 /* 19a. PLE grouped RMSNorm + signed-sqrt sigmoid gate + norm_conv (grid_x=4*32, wg_x=32) */
