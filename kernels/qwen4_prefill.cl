@@ -354,14 +354,15 @@ kernel void gemm_q4a_batch(global const unsigned char *restrict w_q4a,
 }
 
 /* ======================================================================
- * 3. WMMA F32 Prefill GEMM (Router: M=256, K=2048)
+ * 3. WMMA F32 Prefill GEMM (Router / HC down_inject: arbitrary M, K%64==0)
  * ====================================================================== */
 kernel void gemm_f32_batch(global const float *restrict W,
                            global const float *restrict X,
                            global float *restrict Y,
                            unsigned int M,
                            unsigned int K,
-                           unsigned int T) {
+                           unsigned int T,
+                           float scale_out) {
     local half X_lds[64][72];
     local half W_lds[64][72];
 
@@ -435,12 +436,130 @@ kernel void gemm_f32_batch(global const float *restrict W,
         unsigned int t0 = wg_t + wave_t + lane_hi + 2u * i;
         unsigned int t1 = t0 + 16u;
         if (t0 < T) {
-            if (m0 < M) Y[(unsigned long)t0 * M + m0] = c00[i];
-            if (m1 < M) Y[(unsigned long)t0 * M + m1] = c01[i];
+            if (m0 < M) Y[(unsigned long)t0 * M + m0] = c00[i] * scale_out;
+            if (m1 < M) Y[(unsigned long)t0 * M + m1] = c01[i] * scale_out;
         }
         if (t1 < T) {
-            if (m0 < M) Y[(unsigned long)t1 * M + m0] = c10[i];
-            if (m1 < M) Y[(unsigned long)t1 * M + m1] = c11[i];
+            if (m0 < M) Y[(unsigned long)t1 * M + m0] = c10[i] * scale_out;
+            if (m1 < M) Y[(unsigned long)t1 * M + m1] = c11[i] * scale_out;
+        }
+    }
+}
+
+static __attribute__((always_inline)) void unpack_q8_0_to_lds(global const unsigned char *blk, local half *dst) {
+    float d = (float)(*(global const half *)blk);
+    global const signed char *qs = (global const signed char *)(blk + 2);
+    local half8 *dst8 = (local half8 *)dst;
+    #pragma unroll
+    for (unsigned int j = 0; j < 4u; j++) {
+        unsigned int o = j * 8u;
+        dst8[j] = (half8){
+            (half)((float)qs[o+0u] * d), (half)((float)qs[o+1u] * d),
+            (half)((float)qs[o+2u] * d), (half)((float)qs[o+3u] * d),
+            (half)((float)qs[o+4u] * d), (half)((float)qs[o+5u] * d),
+            (half)((float)qs[o+6u] * d), (half)((float)qs[o+7u] * d)
+        };
+    }
+}
+
+/* ======================================================================
+ * 3b. WMMA Q8_0 Prefill GEMM: Y[T, M] = scale_out * X[T, K] * W_q8[M, K]^T
+ * Supports any K multiple of 64 (320, 640, 2560, 5120, 6144, 10240).
+ * ====================================================================== */
+kernel void gemm_q8_0_batch(global const unsigned char *restrict w_q8,
+                            global const float *restrict X,
+                            global float *restrict Y,
+                            unsigned int M,
+                            unsigned int K,
+                            unsigned int T,
+                            float scale_out) {
+    local half X_lds[64][72];
+    local half W_lds[64][72];
+
+    unsigned int tid     = __builtin_amdgcn_workitem_id_x();
+    unsigned int wave_id = tid >> 5;
+    unsigned int lane    = tid & 31u;
+    unsigned int lane16  = lane & 15u;
+    unsigned int lane_hi = lane >> 4;
+
+    unsigned int wg_m = __builtin_amdgcn_workgroup_id_x() * 64u;
+    unsigned int wg_t = __builtin_amdgcn_workgroup_id_y() * 64u;
+
+    unsigned int wave_t = (wave_id >> 1) * 32u;
+    unsigned int wave_m = (wave_id & 1u) * 32u;
+
+    float8 c00 = (float8)(0.0f), c01 = (float8)(0.0f);
+    float8 c10 = (float8)(0.0f), c11 = (float8)(0.0f);
+
+    unsigned int nb         = K >> 5;
+    unsigned long row_stride = (unsigned long)nb * 34ul;
+    unsigned int n_ktiles   = K >> 6;
+
+    unsigned int t_local = tid >> 1;
+    unsigned int x_koff  = (tid & 1u) * 32u;
+    unsigned int m_local = tid & 63u;
+    unsigned int w_half  = tid >> 6;
+    unsigned int w_koff  = w_half * 32u;
+    unsigned int t_glob  = wg_t + t_local;
+    unsigned int m_glob  = wg_m + m_local;
+
+    for (unsigned int kt = 0; kt < n_ktiles; kt++) {
+        unsigned int k_base = kt << 6;
+        {
+            local half8 *dst8 = (local half8 *)(&X_lds[t_local][x_koff]);
+            if (t_glob < T) {
+                global const float4 *xp = (global const float4 *)(X + (unsigned long)t_glob * K + k_base + x_koff);
+                #pragma unroll
+                for (unsigned int j = 0; j < 4u; j++) {
+                    float4 v0 = xp[2u * j + 0u];
+                    float4 v1 = xp[2u * j + 1u];
+                    dst8[j] = (half8){(half)v0.x,(half)v0.y,(half)v0.z,(half)v0.w,(half)v1.x,(half)v1.y,(half)v1.z,(half)v1.w};
+                }
+            } else {
+                dst8[0]=(half8)((half)0.0f); dst8[1]=(half8)((half)0.0f);
+                dst8[2]=(half8)((half)0.0f); dst8[3]=(half8)((half)0.0f);
+            }
+        }
+        {
+            local half *dst = &W_lds[m_local][w_koff];
+            if (m_glob < M) {
+                global const unsigned char *blk = w_q8 + (unsigned long)m_glob * row_stride + (unsigned long)((kt << 1) + w_half) * 34ul;
+                unpack_q8_0_to_lds(blk, dst);
+            } else {
+                local half8 *dst8 = (local half8 *)dst;
+                dst8[0]=(half8)((half)0.0f); dst8[1]=(half8)((half)0.0f);
+                dst8[2]=(half8)((half)0.0f); dst8[3]=(half8)((half)0.0f);
+            }
+        }
+        __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+        __builtin_amdgcn_s_barrier();
+        #pragma unroll
+        for (unsigned int kk = 0; kk < 64u; kk += 16u) {
+            half16 a0 = load_half16_vec(&X_lds[wave_t +       lane16][kk]);
+            half16 a1 = load_half16_vec(&X_lds[wave_t + 16u + lane16][kk]);
+            half16 b0 = load_half16_vec(&W_lds[wave_m +       lane16][kk]);
+            half16 b1 = load_half16_vec(&W_lds[wave_m + 16u + lane16][kk]);
+            c00 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, c00);
+            c01 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b1, c01);
+            c10 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0, c10);
+            c11 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, c11);
+        }
+        __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+        __builtin_amdgcn_s_barrier();
+    }
+    unsigned int m0 = wg_m + wave_m + lane16;
+    unsigned int m1 = m0 + 16u;
+    #pragma unroll
+    for (unsigned int i = 0; i < 8u; i++) {
+        unsigned int t0 = wg_t + wave_t + lane_hi + 2u * i;
+        unsigned int t1 = t0 + 16u;
+        if (t0 < T) {
+            if (m0 < M) Y[(unsigned long)t0 * M + m0] = c00[i] * scale_out;
+            if (m1 < M) Y[(unsigned long)t0 * M + m1] = c01[i] * scale_out;
+        }
+        if (t1 < T) {
+            if (m0 < M) Y[(unsigned long)t1 * M + m0] = c10[i] * scale_out;
+            if (m1 < M) Y[(unsigned long)t1 * M + m1] = c11[i] * scale_out;
         }
     }
 }
@@ -617,8 +736,10 @@ kernel void gdn_conv_silu_l2_batch(global const float *restrict qkv_in,
                                    global float *restrict conv_out,
                                    unsigned int n_qk_heads,
                                    float eps,
-                                   unsigned int T) {
-    unsigned int h    = __builtin_amdgcn_workgroup_id_x(); /* 0..63 */
+                                   unsigned int T,
+                                   unsigned int in_stride,
+                                   unsigned int conv_c) {
+    unsigned int h    = __builtin_amdgcn_workgroup_id_x();
     unsigned int lane = __builtin_amdgcn_workitem_id_x();
     unsigned int base = h * 128u;
     float h0[4], h1[4], h2[4];
@@ -634,8 +755,8 @@ kernel void gdn_conv_silu_l2_batch(global const float *restrict qkv_in,
     for (unsigned int t = 0; t < T; t++) {
         float vals[4];
         float ss = 0.0f;
-        unsigned long in_base  = (unsigned long)t * 12288ul + base;
-        unsigned long out_base = (unsigned long)t * 8192ul  + base;
+        unsigned long in_base  = (unsigned long)t * (unsigned long)in_stride + base;
+        unsigned long out_base = (unsigned long)t * (unsigned long)conv_c    + base;
         #pragma unroll
         for (unsigned int k = 0; k < 4u; k++) {
             unsigned int idx = lane + k * 32u;
@@ -689,20 +810,26 @@ kernel void gdn_recurrence_batch(global const float *restrict conv_out,
     float dt_h = ssm_dt[h];
     float a_h  = ssm_a[h];
 
+    unsigned long ba_stride   = (unsigned long)n_v_heads * 2ul;
+    unsigned long k_off       = (unsigned long)n_k_heads * 128ul;
+    unsigned long v_off       = k_off * 2ul;
+    unsigned long out_stride  = (unsigned long)n_v_heads * 128ul;
+    unsigned long conv_stride = v_off + out_stride;
+
     global float4 *s_ptr = state + ((unsigned long)h * 128ul + j) * 32ul;
     float4 sv = s_ptr[lane];
 
     for (unsigned int t = 0; t < T; t++) {
-        global const float *ba_t = ba + (unsigned long)t * 64ul;
+        global const float *ba_t = ba + (unsigned long)t * ba_stride;
         float bval  = fast_sigmoid(ba_t[h]);
         float gval  = fast_softplus(ba_t[n_v_heads + h] + dt_h) * a_h;
         float decay = fast_exp(gval);
         sv *= decay;
 
-        global const float *co = conv_out + (unsigned long)t * 8192ul;
+        global const float *co = conv_out + (unsigned long)t * conv_stride;
         float4 qv = ((global const float4 *)(co + (unsigned long)kh * 128ul))[lane];
-        float4 kv = ((global const float4 *)(co + 2048ul + (unsigned long)kh * 128ul))[lane];
-        float  vj = co[4096ul + (unsigned long)h * 128ul + j];
+        float4 kv = ((global const float4 *)(co + k_off + (unsigned long)kh * 128ul))[lane];
+        float  vj = co[v_off + (unsigned long)h * 128ul + j];
 
         float pk    = fma(sv.x, kv.x, fma(sv.y, kv.y, fma(sv.z, kv.z, sv.w * kv.w)));
         float pred  = wave32_sum(pk);
@@ -712,7 +839,7 @@ kernel void gdn_recurrence_batch(global const float *restrict conv_out,
         float pq = fma(sv.x, qv.x, fma(sv.y, qv.y, fma(sv.z, qv.z, sv.w * qv.w)));
         float o  = wave32_sum(pq) * 0.08838834764831844f;
         if (lane == 0u) {
-            out[(unsigned long)t * 4096ul + (unsigned long)h * 128ul + j] = o;
+            out[(unsigned long)t * out_stride + (unsigned long)h * 128ul + j] = o;
         }
     }
     s_ptr[lane] = sv;
@@ -723,13 +850,17 @@ kernel void gdn_gated_rmsnorm_batch(global const float *restrict attn_out,
                                     global const float *restrict ssm_norm,
                                     global float *restrict final_out,
                                     unsigned int head_dim,
-                                    float eps) {
+                                    float eps,
+                                    unsigned int n_v_heads,
+                                    unsigned int z_stride,
+                                    unsigned int z_off) {
     unsigned int h    = __builtin_amdgcn_workgroup_id_x();
     unsigned int t    = __builtin_amdgcn_workgroup_id_y();
     unsigned int lane = __builtin_amdgcn_workitem_id_x();
-    global const float *oh = attn_out  + (unsigned long)t * 4096ul  + (unsigned long)h * head_dim;
-    global const float *zh = qkvz      + (unsigned long)t * 12288ul + 8192ul + (unsigned long)h * head_dim;
-    global float       *yh = final_out + (unsigned long)t * 4096ul  + (unsigned long)h * head_dim;
+    unsigned long out_stride = (unsigned long)n_v_heads * (unsigned long)head_dim;
+    global const float *oh = attn_out  + (unsigned long)t * out_stride + (unsigned long)h * head_dim;
+    global const float *zh = qkvz      + (unsigned long)t * (unsigned long)z_stride + (unsigned long)z_off + (unsigned long)h * head_dim;
+    global float       *yh = final_out + (unsigned long)t * out_stride + (unsigned long)h * head_dim;
 
     float ss = 0.0f;
     for (unsigned int i = lane; i < head_dim; i += 32u) {
@@ -849,19 +980,23 @@ void qsa_gqa_attn_gated_batch(global const float *restrict q,
     local float s_S0[8][16][17];    /* d_half=0 partial QK^T scores */
     local float s_S1[8][16][17];    /* d_half=1 partial QK^T scores */
 
-    unsigned int kvh     = __builtin_amdgcn_workgroup_id_x();
+    unsigned int gqa     = n_head / n_kv_head;
+    unsigned int n_qgrp  = (gqa + 7u) >> 3;
+    unsigned int wg_x    = __builtin_amdgcn_workgroup_id_x();
+    unsigned int kvh     = wg_x / n_qgrp;
+    unsigned int qgrp    = wg_x - kvh * n_qgrp;
     unsigned int qt0     = __builtin_amdgcn_workgroup_id_y() * 16u;
     unsigned int tid     = __builtin_amdgcn_workitem_id_x();
     unsigned int wave_id = tid >> 5;       /* 0..15 */
-    unsigned int pair_id = wave_id >> 1;   /* 0..7 (GQA Q-head index) */
+    unsigned int pair_id = wave_id >> 1;   /* 0..7 (GQA Q-head index within group) */
+    unsigned int q_local = qgrp * 8u + pair_id;
     unsigned int d_half  = wave_id & 1u;   /* 0: dims 0..127, 1: dims 128..255 */
     unsigned int lane    = tid & 31u;
     unsigned int lane16  = lane & 15u;     /* 0..15 (Q token offset within tile) */
     unsigned int lane_hi = lane >> 4;      /* 0 or 1 */
     if (kvh >= n_kv_head || qt0 >= T) return;
 
-    unsigned int gqa     = n_head / n_kv_head;
-    unsigned int h       = kvh * gqa + pair_id;
+    unsigned int h       = kvh * gqa + q_local;
     unsigned int q_cnt   = (qt0 + 16u <= T) ? 16u : (T - qt0);
     unsigned int max_kv  = pos0 + qt0 + q_cnt;
     unsigned int q_pos   = pos0 + qt0 + lane16;
@@ -869,7 +1004,7 @@ void qsa_gqa_attn_gated_batch(global const float *restrict q,
 
     /* Load 128 dims of Q for this wave's 16 query tokens into VGPRs (64 VGPRs) */
     half16 q_reg[8];
-    if (pair_id < gqa && lane16 < q_cnt) {
+    if (q_local < gqa && lane16 < q_cnt) {
         unsigned long qoff = ((unsigned long)(qt0 + lane16) * n_head + h) * head_dim + d_base;
         global const float4 *qp = (global const float4 *)(q + qoff);
         #pragma unroll
@@ -944,7 +1079,7 @@ void qsa_gqa_attn_gated_batch(global const float *restrict q,
 
         /* 2. QK^T partial dot product via 8 hardware WMMAs (A=K_tile, B=Q_reg) */
         float8 s_part = (float8)(0.0f);
-        if (pair_id < gqa) {
+        if (q_local < gqa) {
             /* QK^T partial dot product via 8 hardware WMMAs (2-deep LDS/WMMA schedule) */
             #pragma unroll
             for (unsigned int db = 0; db < 8u; db += 2u) {
@@ -970,7 +1105,7 @@ void qsa_gqa_attn_gated_batch(global const float *restrict q,
         __builtin_amdgcn_s_barrier();
 
         /* 3. Combine S_lo + S_hi, branchless online softmax, register P pack, and PV WMMA */
-        if (pair_id < gqa) {
+        if (q_local < gqa) {
             if (d_half == 0u) {
                 #pragma unroll
                 for (unsigned int i = 0; i < 8u; i++) {
@@ -1085,7 +1220,7 @@ void qsa_gqa_attn_gated_batch(global const float *restrict q,
     }
 
     /* Epilogue: normalize by 1/l_sum, apply sigmoid output gate, store out */
-    if (pair_id < gqa && lane16 < q_cnt) {
+    if (q_local < gqa && lane16 < q_cnt) {
         unsigned long qoff = ((unsigned long)(qt0 + lane16) * n_head + h) * head_dim + d_base;
         global const float *gh = gate + qoff;
         global float       *oh = out  + qoff;
@@ -1126,10 +1261,10 @@ kernel void moe_topk_softmax_shexp_batch(global const float *restrict router_log
     if (lane == 0u) sh_gate_out[t] = fast_sigmoid(sh_logit);
 
     global const float *rl = router_logits + (unsigned long)t * n_expert;
-    float v[8];
+    float v[16];
     float lmax = -1e30f;
     #pragma unroll
-    for (unsigned int j = 0; j < 8u; j++) {
+    for (unsigned int j = 0; j < 16u; j++) {
         unsigned int idx = lane + j * 32u;
         v[j] = (idx < n_expert) ? rl[idx] : -1e30f;
         if (v[j] > lmax) lmax = v[j];
@@ -1144,23 +1279,23 @@ kernel void moe_topk_softmax_shexp_batch(global const float *restrict router_log
 
     float lsum = 0.0f;
     #pragma unroll
-    for (unsigned int j = 0; j < 8u; j++) {
+    for (unsigned int j = 0; j < 16u; j++) {
         v[j] = ((lane + j * 32u) < n_expert) ? fast_exp(v[j] - m) : 0.0f;
         lsum += v[j];
     }
     float inv_sum = 1.0f / wave32_sum(lsum);
     #pragma unroll
-    for (unsigned int j = 0; j < 8u; j++) v[j] *= inv_sum;
+    for (unsigned int j = 0; j < 16u; j++) v[j] *= inv_sum;
 
+    global unsigned int *eid_t = exp_ids + (unsigned long)t * top_k;
+    global float        *ew_t  = exp_w   + (unsigned long)t * top_k;
     float top_sum = 0.0f;
-    unsigned int top_ids[8];
-    float top_vals[8];
     for (unsigned int k = 0; k < top_k; k++) {
         float lb = -1.0f;
-        unsigned int li = 0u;
+        unsigned int lj = 0u;
         #pragma unroll
-        for (unsigned int j = 0; j < 8u; j++) {
-            if (v[j] > lb) { lb = v[j]; li = lane + j * 32u; }
+        for (unsigned int j = 0; j < 16u; j++) {
+            if (v[j] > lb) { lb = v[j]; lj = j; }
         }
         float gb = lb;
         gb = fmax(gb, as_float(__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), as_int(gb))));
@@ -1170,22 +1305,24 @@ kernel void moe_topk_softmax_shexp_batch(global const float *restrict router_log
         gb = fmax(gb, as_float(__builtin_amdgcn_ds_bpermute((int)((lane ^  1u) * 4u), as_int(gb))));
         unsigned int mask = (unsigned int)__builtin_amdgcn_ballot_w32(lb == gb);
         unsigned int win_lane = (unsigned int)__builtin_ctz(mask);
+        unsigned int li = lane + lj * 32u;
         unsigned int win_id = (unsigned int)__builtin_amdgcn_ds_bpermute((int)(win_lane * 4u), (int)li);
-        top_ids[k] = win_id;
-        top_vals[k] = gb;
+        if (lane == 0u) {
+            eid_t[k] = win_id;
+            ew_t[k]  = gb;
+        }
         top_sum += gb;
         if (lane == win_lane) {
-            unsigned int jw = (win_id - lane) >> 5;
-            v[jw] = -1.0f;
+            #pragma unroll
+            for (unsigned int j = 0; j < 16u; j++) {
+                if (j == lj) v[j] = -1.0f;
+            }
         }
     }
     if (lane == 0u) {
         float inv_top = (top_sum > 0.0f) ? (1.0f / top_sum) : 1.0f;
-        global unsigned int *eid_t = exp_ids + (unsigned long)t * top_k;
-        global float        *ew_t  = exp_w   + (unsigned long)t * top_k;
         for (unsigned int k = 0; k < top_k; k++) {
-            eid_t[k] = top_ids[k];
-            ew_t[k]  = top_vals[k] * inv_top;
+            ew_t[k] *= inv_top;
         }
     }
 }
@@ -1196,10 +1333,10 @@ kernel void moe_group_experts(global const unsigned int *restrict exp_ids,
                               global unsigned int *restrict sorted_slots,
                               unsigned int n_slots,
                               unsigned int n_expert) {
-    local unsigned int cnt[256];
-    local unsigned int off[257];
+    local unsigned int cnt[512];
+    local unsigned int off[513];
     unsigned int tid = __builtin_amdgcn_workitem_id_x();
-    cnt[tid] = 0u;
+    for (unsigned int e = tid; e < n_expert; e += 256u) cnt[e] = 0u;
     __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
     __builtin_amdgcn_s_barrier();
 
@@ -1706,8 +1843,10 @@ kernel void gdn_conv_silu_l2_batch_ckpt(global const float *restrict qkv_in,
                                         global float *restrict ckpt_out,
                                         unsigned int n_qk_heads,
                                         float eps,
-                                        unsigned int T) {
-    unsigned int h    = __builtin_amdgcn_workgroup_id_x(); /* 0..63 */
+                                        unsigned int T,
+                                        unsigned int in_stride,
+                                        unsigned int conv_c) {
+    unsigned int h    = __builtin_amdgcn_workgroup_id_x();
     unsigned int lane = __builtin_amdgcn_workitem_id_x();
     unsigned int base = h * 128u;
     float h0[4], h1[4], h2[4];
@@ -1720,12 +1859,12 @@ kernel void gdn_conv_silu_l2_batch_ckpt(global const float *restrict qkv_in,
         h0[k] = st[0]; h1[k] = st[1]; h2[k] = st[2];
         w0[k] = w[0];  w1[k] = w[1];  w2[k] = w[2]; w3[k] = w[3];
     }
-    unsigned long step_stride = 8192ul * 3ul;
+    unsigned long step_stride = (unsigned long)conv_c * 3ul;
     for (unsigned int t = 0; t < T; t++) {
         float vals[4];
         float ss = 0.0f;
-        unsigned long in_base  = (unsigned long)t * 12288ul + base;
-        unsigned long out_base = (unsigned long)t * 8192ul  + base;
+        unsigned long in_base  = (unsigned long)t * (unsigned long)in_stride + base;
+        unsigned long out_base = (unsigned long)t * (unsigned long)conv_c    + base;
         #pragma unroll
         for (unsigned int k = 0; k < 4u; k++) {
             unsigned int idx = lane + k * 32u;
@@ -1782,22 +1921,28 @@ kernel void gdn_recurrence_batch_ckpt(global const float *restrict conv_out,
     float dt_h = ssm_dt[h];
     float a_h  = ssm_a[h];
 
+    unsigned long ba_stride   = (unsigned long)n_v_heads * 2ul;
+    unsigned long k_off       = (unsigned long)n_k_heads * 128ul;
+    unsigned long v_off       = k_off * 2ul;
+    unsigned long out_stride  = (unsigned long)n_v_heads * 128ul;
+    unsigned long conv_stride = v_off + out_stride;
+
     unsigned long row_off = ((unsigned long)h * 128ul + j) * 32ul;
     unsigned long step_stride = (unsigned long)n_v_heads * 128ul * 32ul;
     global float4 *s_ptr = state + row_off;
     float4 sv = s_ptr[lane];
 
     for (unsigned int t = 0; t < T; t++) {
-        global const float *ba_t = ba + (unsigned long)t * 64ul;
+        global const float *ba_t = ba + (unsigned long)t * ba_stride;
         float bval  = fast_sigmoid(ba_t[h]);
         float gval  = fast_softplus(ba_t[n_v_heads + h] + dt_h) * a_h;
         float decay = fast_exp(gval);
         sv *= decay;
 
-        global const float *co = conv_out + (unsigned long)t * 8192ul;
+        global const float *co = conv_out + (unsigned long)t * conv_stride;
         float4 qv = ((global const float4 *)(co + (unsigned long)kh * 128ul))[lane];
-        float4 kv = ((global const float4 *)(co + 2048ul + (unsigned long)kh * 128ul))[lane];
-        float  vj = co[4096ul + (unsigned long)h * 128ul + j];
+        float4 kv = ((global const float4 *)(co + k_off + (unsigned long)kh * 128ul))[lane];
+        float  vj = co[v_off + (unsigned long)h * 128ul + j];
 
         float pk    = fma(sv.x, kv.x, fma(sv.y, kv.y, fma(sv.z, kv.z, sv.w * kv.w)));
         float pred  = wave32_sum(pk);
@@ -1809,8 +1954,623 @@ kernel void gdn_recurrence_batch_ckpt(global const float *restrict conv_out,
         float pq = fma(sv.x, qv.x, fma(sv.y, qv.y, fma(sv.z, qv.z, sv.w * qv.w)));
         float o  = wave32_sum(pq) * 0.08838834764831844f;
         if (lane == 0u) {
-            out[(unsigned long)t * 4096ul + (unsigned long)h * 128ul + j] = o;
+            out[(unsigned long)t * out_stride + (unsigned long)h * 128ul + j] = o;
         }
     }
     s_ptr[lane] = sv;
+}
+
+/* ======================================================================
+ * 10. WMMA Grouped MoE Kernels for Q8_0 / Q4_K / Q5_K / Q5_1 (Flash-Next)
+ * ====================================================================== */
+
+static __attribute__((always_inline)) void pf_get_scale_min_k4(unsigned int j,
+                                                               global const unsigned char *sc,
+                                                               unsigned int *d_out,
+                                                               unsigned int *m_out) {
+    if (j < 4u) {
+        *d_out = (unsigned int)(sc[j] & 63u);
+        *m_out = (unsigned int)(sc[j + 4u] & 63u);
+    } else {
+        *d_out = (unsigned int)((sc[j + 4u] & 0x0Fu) | ((sc[j - 4u] >> 6) << 4));
+        *m_out = (unsigned int)((sc[j + 4u] >> 4)    | ((sc[j]      >> 6) << 4));
+    }
+}
+
+static __attribute__((always_inline)) void unpack_q5_1_to_lds(global const unsigned char *blk, local half *dst) {
+    float d = (float)(*(global const half *)blk);
+    float m = (float)(*(global const half *)(blk + 2));
+    unsigned int qh = *(global const unsigned int *)(blk + 4);
+    global const unsigned char *qs = blk + 8;
+    #pragma unroll
+    for (unsigned int i = 0; i < 16u; i++) {
+        unsigned char qb = qs[i];
+        unsigned int h0 = ((qh >> i) & 1u) << 4;
+        unsigned int h1 = ((qh >> (i + 16u)) & 1u) << 4;
+        dst[i]       = (half)fma((float)((qb & 0x0Fu) | h0), d, m);
+        dst[i + 16u] = (half)fma((float)((qb >> 4)    | h1), d, m);
+    }
+}
+
+static __attribute__((always_inline)) void unpack_q4k_32_to_lds(global const unsigned char *blk,
+                                                                unsigned int g,
+                                                                unsigned int wh,
+                                                                local half *dst) {
+    float d    = (float)(*(global const half *)blk);
+    float dmin = (float)(*(global const half *)(blk + 2));
+    unsigned int sc, mn;
+    pf_get_scale_min_k4(2u * g + wh, blk + 4, &sc, &mn);
+    float ds = d * (float)sc;
+    float dm = -(dmin * (float)mn);
+    global const unsigned char *q = blk + 16u + g * 32u;
+    #pragma unroll
+    for (unsigned int l = 0; l < 32u; l++) {
+        unsigned int v = wh ? (unsigned int)(q[l] >> 4) : (unsigned int)(q[l] & 0x0Fu);
+        dst[l] = (half)fma(ds, (float)v, dm);
+    }
+}
+
+static __attribute__((always_inline)) void unpack_q5k_32_to_lds(global const unsigned char *blk,
+                                                                unsigned int g,
+                                                                unsigned int wh,
+                                                                local half *dst) {
+    float d    = (float)(*(global const half *)blk);
+    float dmin = (float)(*(global const half *)(blk + 2));
+    unsigned int sc, mn;
+    pf_get_scale_min_k4(2u * g + wh, blk + 4, &sc, &mn);
+    float ds = d * (float)sc;
+    float dm = -(dmin * (float)mn);
+    unsigned int u = 1u << (2u * g + wh);
+    global const unsigned char *qh = blk + 16u;
+    global const unsigned char *q  = blk + 48u + g * 32u;
+    #pragma unroll
+    for (unsigned int l = 0; l < 32u; l++) {
+        unsigned int v = (wh ? (unsigned int)(q[l] >> 4) : (unsigned int)(q[l] & 0x0Fu)) + ((qh[l] & u) ? 16u : 0u);
+        dst[l] = (half)fma(ds, (float)v, dm);
+    }
+}
+
+/* 10a. WMMA Grouped MoE Gate+Up+SwiGLU (Q8_0, K%64==0) */
+kernel void moe_gate_up_grouped_q8_0(global const unsigned char *restrict w_gate_exps,
+                                     global const unsigned char *restrict w_up_exps,
+                                     global const float4 *restrict x,
+                                     global const unsigned int *restrict exp_off,
+                                     global const unsigned int *restrict sorted_slots,
+                                     global float *restrict act_out,
+                                     unsigned int F,
+                                     unsigned int K,
+                                     unsigned int top_k) {
+    local half X_lds[32][72];
+    local half Wg_lds[64][72];
+    local half Wu_lds[64][72];
+    local unsigned int s_slots[32];
+    local unsigned int s_toks[32];
+
+    unsigned int e  = __builtin_amdgcn_workgroup_id_y();
+    unsigned int s0 = exp_off[e];
+    unsigned int s1 = exp_off[e + 1u];
+    if (s0 >= s1) return;
+
+    unsigned int tid     = __builtin_amdgcn_workitem_id_x();
+    unsigned int wave_id = tid >> 5;
+    unsigned int lane    = tid & 31u;
+    unsigned int lane16  = lane & 15u;
+    unsigned int lane_hi = lane >> 4;
+    unsigned int wg_f    = __builtin_amdgcn_workgroup_id_x() * 64u;
+
+    unsigned long row_bytes = (unsigned long)(K >> 5) * 34ul;
+    unsigned long exp_bytes = (unsigned long)F * row_bytes;
+    global const unsigned char *eg = w_gate_exps + (unsigned long)e * exp_bytes;
+    global const unsigned char *eu = w_up_exps   + (unsigned long)e * exp_bytes;
+    unsigned int n_ktiles  = K >> 6;
+    unsigned int k4        = K >> 2;
+
+    unsigned int x_row   = tid >> 2;
+    unsigned int x_col   = (tid & 3u) * 16u;
+    unsigned int m_local = tid & 63u;
+    unsigned int w_half  = tid >> 6;
+    unsigned int w_koff  = w_half * 32u;
+    unsigned int f_glob  = wg_f + m_local;
+
+    for (unsigned int p = s0; p < s1; p += 32u) {
+        unsigned int n_cur = (s1 - p < 32u) ? (s1 - p) : 32u;
+        if (tid < n_cur) {
+            unsigned int sl = sorted_slots[p + tid];
+            s_slots[tid] = sl;
+            s_toks[tid]  = sl / top_k;
+        }
+        __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+        __builtin_amdgcn_s_barrier();
+
+        float8 cg0 = (float8)(0.0f), cu0 = (float8)(0.0f);
+        float8 cg1 = (float8)(0.0f), cu1 = (float8)(0.0f);
+        for (unsigned int kt = 0; kt < n_ktiles; kt++) {
+            unsigned int k_base = kt << 6;
+            local half8 *xdst = (local half8 *)(&X_lds[x_row][x_col]);
+            if (x_row < n_cur) {
+                global const float4 *xp = x + (unsigned long)s_toks[x_row] * k4 + ((k_base + x_col) >> 2);
+                float4 v0 = xp[0], v1 = xp[1], v2 = xp[2], v3 = xp[3];
+                xdst[0] = (half8){(half)v0.x,(half)v0.y,(half)v0.z,(half)v0.w,(half)v1.x,(half)v1.y,(half)v1.z,(half)v1.w};
+                xdst[1] = (half8){(half)v2.x,(half)v2.y,(half)v2.z,(half)v2.w,(half)v3.x,(half)v3.y,(half)v3.z,(half)v3.w};
+            } else {
+                xdst[0] = (half8)((half)0.0f); xdst[1] = (half8)((half)0.0f);
+            }
+            local half *dg = &Wg_lds[m_local][w_koff];
+            local half *du = &Wu_lds[m_local][w_koff];
+            if (f_glob < F) {
+                unsigned long boff = (unsigned long)((kt << 1) + w_half) * 34ul;
+                unpack_q8_0_to_lds(eg + (unsigned long)f_glob * row_bytes + boff, dg);
+                unpack_q8_0_to_lds(eu + (unsigned long)f_glob * row_bytes + boff, du);
+            } else {
+                local half8 *dg8 = (local half8 *)dg, *du8 = (local half8 *)du;
+                dg8[0]=(half8)((half)0.0f); dg8[1]=(half8)((half)0.0f); dg8[2]=(half8)((half)0.0f); dg8[3]=(half8)((half)0.0f);
+                du8[0]=(half8)((half)0.0f); du8[1]=(half8)((half)0.0f); du8[2]=(half8)((half)0.0f); du8[3]=(half8)((half)0.0f);
+            }
+            __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+            __builtin_amdgcn_s_barrier();
+            unsigned int wave_f = wave_id * 16u;
+            #pragma unroll
+            for (unsigned int kk = 0; kk < 64u; kk += 16u) {
+                half16 a0 = load_half16_vec(&X_lds[lane16][kk]);
+                half16 bg = load_half16_vec(&Wg_lds[wave_f + lane16][kk]);
+                half16 bu = load_half16_vec(&Wu_lds[wave_f + lane16][kk]);
+                cg0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, bg, cg0);
+                cu0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, bu, cu0);
+                if (n_cur > 16u) {
+                    half16 a1 = load_half16_vec(&X_lds[16u + lane16][kk]);
+                    cg1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bg, cg1);
+                    cu1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bu, cu1);
+                }
+            }
+            __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+            __builtin_amdgcn_s_barrier();
+        }
+        unsigned int f_out = wg_f + wave_id * 16u + lane16;
+        if (f_out < F) {
+            #pragma unroll
+            for (unsigned int i = 0; i < 8u; i++) {
+                unsigned int t0 = lane_hi + 2u * i;
+                if (t0 < n_cur) act_out[(unsigned long)s_slots[t0] * F + f_out] = fast_silu(cg0[i]) * cu0[i];
+            }
+            if (n_cur > 16u) {
+                #pragma unroll
+                for (unsigned int i = 0; i < 8u; i++) {
+                    unsigned int t1 = 16u + lane_hi + 2u * i;
+                    if (t1 < n_cur) act_out[(unsigned long)s_slots[t1] * F + f_out] = fast_silu(cg1[i]) * cu1[i];
+                }
+            }
+        }
+        __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+        __builtin_amdgcn_s_barrier();
+    }
+}
+
+/* 10b. WMMA Grouped MoE Gate+Up+SwiGLU (Q4_K, K%256==0) */
+kernel void moe_gate_up_grouped_q4k(global const unsigned char *restrict w_gate_exps,
+                                    global const unsigned char *restrict w_up_exps,
+                                    global const float4 *restrict x,
+                                    global const unsigned int *restrict exp_off,
+                                    global const unsigned int *restrict sorted_slots,
+                                    global float *restrict act_out,
+                                    unsigned int F,
+                                    unsigned int K,
+                                    unsigned int top_k) {
+    local half X_lds[32][72];
+    local half Wg_lds[64][72];
+    local half Wu_lds[64][72];
+    local unsigned int s_slots[32];
+    local unsigned int s_toks[32];
+
+    unsigned int e  = __builtin_amdgcn_workgroup_id_y();
+    unsigned int s0 = exp_off[e];
+    unsigned int s1 = exp_off[e + 1u];
+    if (s0 >= s1) return;
+
+    unsigned int tid     = __builtin_amdgcn_workitem_id_x();
+    unsigned int wave_id = tid >> 5;
+    unsigned int lane    = tid & 31u;
+    unsigned int lane16  = lane & 15u;
+    unsigned int lane_hi = lane >> 4;
+    unsigned int wg_f    = __builtin_amdgcn_workgroup_id_x() * 64u;
+
+    unsigned long row_bytes = (unsigned long)(K >> 8) * 144ul;
+    unsigned long exp_bytes = (unsigned long)F * row_bytes;
+    global const unsigned char *eg = w_gate_exps + (unsigned long)e * exp_bytes;
+    global const unsigned char *eu = w_up_exps   + (unsigned long)e * exp_bytes;
+    unsigned int n_ktiles  = K >> 6;
+    unsigned int k4        = K >> 2;
+
+    unsigned int x_row   = tid >> 2;
+    unsigned int x_col   = (tid & 3u) * 16u;
+    unsigned int m_local = tid & 63u;
+    unsigned int w_half  = tid >> 6;
+    unsigned int w_koff  = w_half * 32u;
+    unsigned int f_glob  = wg_f + m_local;
+
+    for (unsigned int p = s0; p < s1; p += 32u) {
+        unsigned int n_cur = (s1 - p < 32u) ? (s1 - p) : 32u;
+        if (tid < n_cur) {
+            unsigned int sl = sorted_slots[p + tid];
+            s_slots[tid] = sl;
+            s_toks[tid]  = sl / top_k;
+        }
+        __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+        __builtin_amdgcn_s_barrier();
+
+        float8 cg0 = (float8)(0.0f), cu0 = (float8)(0.0f);
+        float8 cg1 = (float8)(0.0f), cu1 = (float8)(0.0f);
+        for (unsigned int kt = 0; kt < n_ktiles; kt++) {
+            unsigned int k_base = kt << 6;
+            local half8 *xdst = (local half8 *)(&X_lds[x_row][x_col]);
+            if (x_row < n_cur) {
+                global const float4 *xp = x + (unsigned long)s_toks[x_row] * k4 + ((k_base + x_col) >> 2);
+                float4 v0 = xp[0], v1 = xp[1], v2 = xp[2], v3 = xp[3];
+                xdst[0] = (half8){(half)v0.x,(half)v0.y,(half)v0.z,(half)v0.w,(half)v1.x,(half)v1.y,(half)v1.z,(half)v1.w};
+                xdst[1] = (half8){(half)v2.x,(half)v2.y,(half)v2.z,(half)v2.w,(half)v3.x,(half)v3.y,(half)v3.z,(half)v3.w};
+            } else {
+                xdst[0] = (half8)((half)0.0f); xdst[1] = (half8)((half)0.0f);
+            }
+            local half *dg = &Wg_lds[m_local][w_koff];
+            local half *du = &Wu_lds[m_local][w_koff];
+            if (f_glob < F) {
+                unsigned long sboff = (unsigned long)(kt >> 2) * 144ul;
+                unsigned int g = kt & 3u;
+                unpack_q4k_32_to_lds(eg + (unsigned long)f_glob * row_bytes + sboff, g, w_half, dg);
+                unpack_q4k_32_to_lds(eu + (unsigned long)f_glob * row_bytes + sboff, g, w_half, du);
+            } else {
+                local half8 *dg8 = (local half8 *)dg, *du8 = (local half8 *)du;
+                dg8[0]=(half8)((half)0.0f); dg8[1]=(half8)((half)0.0f); dg8[2]=(half8)((half)0.0f); dg8[3]=(half8)((half)0.0f);
+                du8[0]=(half8)((half)0.0f); du8[1]=(half8)((half)0.0f); du8[2]=(half8)((half)0.0f); du8[3]=(half8)((half)0.0f);
+            }
+            __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+            __builtin_amdgcn_s_barrier();
+            unsigned int wave_f = wave_id * 16u;
+            #pragma unroll
+            for (unsigned int kk = 0; kk < 64u; kk += 16u) {
+                half16 a0 = load_half16_vec(&X_lds[lane16][kk]);
+                half16 bg = load_half16_vec(&Wg_lds[wave_f + lane16][kk]);
+                half16 bu = load_half16_vec(&Wu_lds[wave_f + lane16][kk]);
+                cg0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, bg, cg0);
+                cu0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, bu, cu0);
+                if (n_cur > 16u) {
+                    half16 a1 = load_half16_vec(&X_lds[16u + lane16][kk]);
+                    cg1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bg, cg1);
+                    cu1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bu, cu1);
+                }
+            }
+            __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+            __builtin_amdgcn_s_barrier();
+        }
+        unsigned int f_out = wg_f + wave_id * 16u + lane16;
+        if (f_out < F) {
+            #pragma unroll
+            for (unsigned int i = 0; i < 8u; i++) {
+                unsigned int t0 = lane_hi + 2u * i;
+                if (t0 < n_cur) act_out[(unsigned long)s_slots[t0] * F + f_out] = fast_silu(cg0[i]) * cu0[i];
+            }
+            if (n_cur > 16u) {
+                #pragma unroll
+                for (unsigned int i = 0; i < 8u; i++) {
+                    unsigned int t1 = 16u + lane_hi + 2u * i;
+                    if (t1 < n_cur) act_out[(unsigned long)s_slots[t1] * F + f_out] = fast_silu(cg1[i]) * cu1[i];
+                }
+            }
+        }
+        __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+        __builtin_amdgcn_s_barrier();
+    }
+}
+
+/* 10c. WMMA Grouped MoE Gate+Up+SwiGLU (Q5_K, K%256==0) */
+kernel void moe_gate_up_grouped_q5k(global const unsigned char *restrict w_gate_exps,
+                                    global const unsigned char *restrict w_up_exps,
+                                    global const float4 *restrict x,
+                                    global const unsigned int *restrict exp_off,
+                                    global const unsigned int *restrict sorted_slots,
+                                    global float *restrict act_out,
+                                    unsigned int F,
+                                    unsigned int K,
+                                    unsigned int top_k) {
+    local half X_lds[32][72];
+    local half Wg_lds[64][72];
+    local half Wu_lds[64][72];
+    local unsigned int s_slots[32];
+    local unsigned int s_toks[32];
+
+    unsigned int e  = __builtin_amdgcn_workgroup_id_y();
+    unsigned int s0 = exp_off[e];
+    unsigned int s1 = exp_off[e + 1u];
+    if (s0 >= s1) return;
+
+    unsigned int tid     = __builtin_amdgcn_workitem_id_x();
+    unsigned int wave_id = tid >> 5;
+    unsigned int lane    = tid & 31u;
+    unsigned int lane16  = lane & 15u;
+    unsigned int lane_hi = lane >> 4;
+    unsigned int wg_f    = __builtin_amdgcn_workgroup_id_x() * 64u;
+
+    unsigned long row_bytes = (unsigned long)(K >> 8) * 176ul;
+    unsigned long exp_bytes = (unsigned long)F * row_bytes;
+    global const unsigned char *eg = w_gate_exps + (unsigned long)e * exp_bytes;
+    global const unsigned char *eu = w_up_exps   + (unsigned long)e * exp_bytes;
+    unsigned int n_ktiles  = K >> 6;
+    unsigned int k4        = K >> 2;
+
+    unsigned int x_row   = tid >> 2;
+    unsigned int x_col   = (tid & 3u) * 16u;
+    unsigned int m_local = tid & 63u;
+    unsigned int w_half  = tid >> 6;
+    unsigned int w_koff  = w_half * 32u;
+    unsigned int f_glob  = wg_f + m_local;
+
+    for (unsigned int p = s0; p < s1; p += 32u) {
+        unsigned int n_cur = (s1 - p < 32u) ? (s1 - p) : 32u;
+        if (tid < n_cur) {
+            unsigned int sl = sorted_slots[p + tid];
+            s_slots[tid] = sl;
+            s_toks[tid]  = sl / top_k;
+        }
+        __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+        __builtin_amdgcn_s_barrier();
+
+        float8 cg0 = (float8)(0.0f), cu0 = (float8)(0.0f);
+        float8 cg1 = (float8)(0.0f), cu1 = (float8)(0.0f);
+        for (unsigned int kt = 0; kt < n_ktiles; kt++) {
+            unsigned int k_base = kt << 6;
+            local half8 *xdst = (local half8 *)(&X_lds[x_row][x_col]);
+            if (x_row < n_cur) {
+                global const float4 *xp = x + (unsigned long)s_toks[x_row] * k4 + ((k_base + x_col) >> 2);
+                float4 v0 = xp[0], v1 = xp[1], v2 = xp[2], v3 = xp[3];
+                xdst[0] = (half8){(half)v0.x,(half)v0.y,(half)v0.z,(half)v0.w,(half)v1.x,(half)v1.y,(half)v1.z,(half)v1.w};
+                xdst[1] = (half8){(half)v2.x,(half)v2.y,(half)v2.z,(half)v2.w,(half)v3.x,(half)v3.y,(half)v3.z,(half)v3.w};
+            } else {
+                xdst[0] = (half8)((half)0.0f); xdst[1] = (half8)((half)0.0f);
+            }
+            local half *dg = &Wg_lds[m_local][w_koff];
+            local half *du = &Wu_lds[m_local][w_koff];
+            if (f_glob < F) {
+                unsigned long sboff = (unsigned long)(kt >> 2) * 176ul;
+                unsigned int g = kt & 3u;
+                unpack_q5k_32_to_lds(eg + (unsigned long)f_glob * row_bytes + sboff, g, w_half, dg);
+                unpack_q5k_32_to_lds(eu + (unsigned long)f_glob * row_bytes + sboff, g, w_half, du);
+            } else {
+                local half8 *dg8 = (local half8 *)dg, *du8 = (local half8 *)du;
+                dg8[0]=(half8)((half)0.0f); dg8[1]=(half8)((half)0.0f); dg8[2]=(half8)((half)0.0f); dg8[3]=(half8)((half)0.0f);
+                du8[0]=(half8)((half)0.0f); du8[1]=(half8)((half)0.0f); du8[2]=(half8)((half)0.0f); du8[3]=(half8)((half)0.0f);
+            }
+            __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+            __builtin_amdgcn_s_barrier();
+            unsigned int wave_f = wave_id * 16u;
+            #pragma unroll
+            for (unsigned int kk = 0; kk < 64u; kk += 16u) {
+                half16 a0 = load_half16_vec(&X_lds[lane16][kk]);
+                half16 bg = load_half16_vec(&Wg_lds[wave_f + lane16][kk]);
+                half16 bu = load_half16_vec(&Wu_lds[wave_f + lane16][kk]);
+                cg0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, bg, cg0);
+                cu0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, bu, cu0);
+                if (n_cur > 16u) {
+                    half16 a1 = load_half16_vec(&X_lds[16u + lane16][kk]);
+                    cg1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bg, cg1);
+                    cu1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bu, cu1);
+                }
+            }
+            __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+            __builtin_amdgcn_s_barrier();
+        }
+        unsigned int f_out = wg_f + wave_id * 16u + lane16;
+        if (f_out < F) {
+            #pragma unroll
+            for (unsigned int i = 0; i < 8u; i++) {
+                unsigned int t0 = lane_hi + 2u * i;
+                if (t0 < n_cur) act_out[(unsigned long)s_slots[t0] * F + f_out] = fast_silu(cg0[i]) * cu0[i];
+            }
+            if (n_cur > 16u) {
+                #pragma unroll
+                for (unsigned int i = 0; i < 8u; i++) {
+                    unsigned int t1 = 16u + lane_hi + 2u * i;
+                    if (t1 < n_cur) act_out[(unsigned long)s_slots[t1] * F + f_out] = fast_silu(cg1[i]) * cu1[i];
+                }
+            }
+        }
+        __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+        __builtin_amdgcn_s_barrier();
+    }
+}
+
+/* 10d. WMMA Grouped MoE Down (Q8_0, F%64==0) */
+kernel void moe_down_grouped_q8_0(global const unsigned char *restrict w_down_exps,
+                                  global const float4 *restrict act_exps,
+                                  global const unsigned int *restrict exp_off,
+                                  global const unsigned int *restrict sorted_slots,
+                                  global float *restrict down_out,
+                                  unsigned int D,
+                                  unsigned int F) {
+    local half X_lds[32][72];
+    local half W_lds[64][72];
+    local unsigned int s_slots[32];
+
+    unsigned int e  = __builtin_amdgcn_workgroup_id_y();
+    unsigned int s0 = exp_off[e];
+    unsigned int s1 = exp_off[e + 1u];
+    if (s0 >= s1) return;
+
+    unsigned int tid     = __builtin_amdgcn_workitem_id_x();
+    unsigned int wave_id = tid >> 5;
+    unsigned int lane    = tid & 31u;
+    unsigned int lane16  = lane & 15u;
+    unsigned int lane_hi = lane >> 4;
+    unsigned int wg_d    = __builtin_amdgcn_workgroup_id_x() * 64u;
+
+    unsigned long row_bytes = (unsigned long)(F >> 5) * 34ul;
+    unsigned long exp_bytes = (unsigned long)D * row_bytes;
+    global const unsigned char *ed = w_down_exps + (unsigned long)e * exp_bytes;
+    unsigned int n_ktiles  = F >> 6;
+    unsigned int f4        = F >> 2;
+
+    unsigned int x_row   = tid >> 2;
+    unsigned int x_col   = (tid & 3u) * 16u;
+    unsigned int m_local = tid & 63u;
+    unsigned int w_half  = tid >> 6;
+    unsigned int w_koff  = w_half * 32u;
+    unsigned int d_glob  = wg_d + m_local;
+
+    for (unsigned int p = s0; p < s1; p += 32u) {
+        unsigned int n_cur = (s1 - p < 32u) ? (s1 - p) : 32u;
+        if (tid < n_cur) s_slots[tid] = sorted_slots[p + tid];
+        __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+        __builtin_amdgcn_s_barrier();
+
+        float8 c0 = (float8)(0.0f), c1 = (float8)(0.0f);
+        for (unsigned int kt = 0; kt < n_ktiles; kt++) {
+            unsigned int k_base = kt << 6;
+            local half8 *xdst = (local half8 *)(&X_lds[x_row][x_col]);
+            if (x_row < n_cur) {
+                global const float4 *xp = act_exps + (unsigned long)s_slots[x_row] * f4 + ((k_base + x_col) >> 2);
+                float4 v0 = xp[0], v1 = xp[1], v2 = xp[2], v3 = xp[3];
+                xdst[0] = (half8){(half)v0.x,(half)v0.y,(half)v0.z,(half)v0.w,(half)v1.x,(half)v1.y,(half)v1.z,(half)v1.w};
+                xdst[1] = (half8){(half)v2.x,(half)v2.y,(half)v2.z,(half)v2.w,(half)v3.x,(half)v3.y,(half)v3.z,(half)v3.w};
+            } else {
+                xdst[0] = (half8)((half)0.0f); xdst[1] = (half8)((half)0.0f);
+            }
+            local half *dw = &W_lds[m_local][w_koff];
+            if (d_glob < D) {
+                unsigned long boff = (unsigned long)((kt << 1) + w_half) * 34ul;
+                unpack_q8_0_to_lds(ed + (unsigned long)d_glob * row_bytes + boff, dw);
+            } else {
+                local half8 *dw8 = (local half8 *)dw;
+                dw8[0]=(half8)((half)0.0f); dw8[1]=(half8)((half)0.0f); dw8[2]=(half8)((half)0.0f); dw8[3]=(half8)((half)0.0f);
+            }
+            __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+            __builtin_amdgcn_s_barrier();
+            unsigned int wave_d = wave_id * 16u;
+            #pragma unroll
+            for (unsigned int kk = 0; kk < 64u; kk += 16u) {
+                half16 a0 = load_half16_vec(&X_lds[lane16][kk]);
+                half16 b0 = load_half16_vec(&W_lds[wave_d + lane16][kk]);
+                c0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, c0);
+                if (n_cur > 16u) {
+                    half16 a1 = load_half16_vec(&X_lds[16u + lane16][kk]);
+                    c1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0, c1);
+                }
+            }
+            __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+            __builtin_amdgcn_s_barrier();
+        }
+        unsigned int d_out = wg_d + wave_id * 16u + lane16;
+        if (d_out < D) {
+            #pragma unroll
+            for (unsigned int i = 0; i < 8u; i++) {
+                unsigned int t0 = lane_hi + 2u * i;
+                if (t0 < n_cur) down_out[(unsigned long)s_slots[t0] * D + d_out] = c0[i];
+            }
+            if (n_cur > 16u) {
+                #pragma unroll
+                for (unsigned int i = 0; i < 8u; i++) {
+                    unsigned int t1 = 16u + lane_hi + 2u * i;
+                    if (t1 < n_cur) down_out[(unsigned long)s_slots[t1] * D + d_out] = c1[i];
+                }
+            }
+        }
+        __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+        __builtin_amdgcn_s_barrier();
+    }
+}
+
+/* 10e. WMMA Grouped MoE Down (Q5_1, F%64==0) */
+kernel void moe_down_grouped_q5_1(global const unsigned char *restrict w_down_exps,
+                                  global const float4 *restrict act_exps,
+                                  global const unsigned int *restrict exp_off,
+                                  global const unsigned int *restrict sorted_slots,
+                                  global float *restrict down_out,
+                                  unsigned int D,
+                                  unsigned int F) {
+    local half X_lds[32][72];
+    local half W_lds[64][72];
+    local unsigned int s_slots[32];
+
+    unsigned int e  = __builtin_amdgcn_workgroup_id_y();
+    unsigned int s0 = exp_off[e];
+    unsigned int s1 = exp_off[e + 1u];
+    if (s0 >= s1) return;
+
+    unsigned int tid     = __builtin_amdgcn_workitem_id_x();
+    unsigned int wave_id = tid >> 5;
+    unsigned int lane    = tid & 31u;
+    unsigned int lane16  = lane & 15u;
+    unsigned int lane_hi = lane >> 4;
+    unsigned int wg_d    = __builtin_amdgcn_workgroup_id_x() * 64u;
+
+    unsigned long row_bytes = (unsigned long)(F >> 5) * 24ul;
+    unsigned long exp_bytes = (unsigned long)D * row_bytes;
+    global const unsigned char *ed = w_down_exps + (unsigned long)e * exp_bytes;
+    unsigned int n_ktiles  = F >> 6;
+    unsigned int f4        = F >> 2;
+
+    unsigned int x_row   = tid >> 2;
+    unsigned int x_col   = (tid & 3u) * 16u;
+    unsigned int m_local = tid & 63u;
+    unsigned int w_half  = tid >> 6;
+    unsigned int w_koff  = w_half * 32u;
+    unsigned int d_glob  = wg_d + m_local;
+
+    for (unsigned int p = s0; p < s1; p += 32u) {
+        unsigned int n_cur = (s1 - p < 32u) ? (s1 - p) : 32u;
+        if (tid < n_cur) s_slots[tid] = sorted_slots[p + tid];
+        __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+        __builtin_amdgcn_s_barrier();
+
+        float8 c0 = (float8)(0.0f), c1 = (float8)(0.0f);
+        for (unsigned int kt = 0; kt < n_ktiles; kt++) {
+            unsigned int k_base = kt << 6;
+            local half8 *xdst = (local half8 *)(&X_lds[x_row][x_col]);
+            if (x_row < n_cur) {
+                global const float4 *xp = act_exps + (unsigned long)s_slots[x_row] * f4 + ((k_base + x_col) >> 2);
+                float4 v0 = xp[0], v1 = xp[1], v2 = xp[2], v3 = xp[3];
+                xdst[0] = (half8){(half)v0.x,(half)v0.y,(half)v0.z,(half)v0.w,(half)v1.x,(half)v1.y,(half)v1.z,(half)v1.w};
+                xdst[1] = (half8){(half)v2.x,(half)v2.y,(half)v2.z,(half)v2.w,(half)v3.x,(half)v3.y,(half)v3.z,(half)v3.w};
+            } else {
+                xdst[0] = (half8)((half)0.0f); xdst[1] = (half8)((half)0.0f);
+            }
+            local half *dw = &W_lds[m_local][w_koff];
+            if (d_glob < D) {
+                unsigned long boff = (unsigned long)((kt << 1) + w_half) * 24ul;
+                unpack_q5_1_to_lds(ed + (unsigned long)d_glob * row_bytes + boff, dw);
+            } else {
+                local half8 *dw8 = (local half8 *)dw;
+                dw8[0]=(half8)((half)0.0f); dw8[1]=(half8)((half)0.0f); dw8[2]=(half8)((half)0.0f); dw8[3]=(half8)((half)0.0f);
+            }
+            __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+            __builtin_amdgcn_s_barrier();
+            unsigned int wave_d = wave_id * 16u;
+            #pragma unroll
+            for (unsigned int kk = 0; kk < 64u; kk += 16u) {
+                half16 a0 = load_half16_vec(&X_lds[lane16][kk]);
+                half16 b0 = load_half16_vec(&W_lds[wave_d + lane16][kk]);
+                c0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, c0);
+                if (n_cur > 16u) {
+                    half16 a1 = load_half16_vec(&X_lds[16u + lane16][kk]);
+                    c1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0, c1);
+                }
+            }
+            __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+            __builtin_amdgcn_s_barrier();
+        }
+        unsigned int d_out = wg_d + wave_id * 16u + lane16;
+        if (d_out < D) {
+            #pragma unroll
+            for (unsigned int i = 0; i < 8u; i++) {
+                unsigned int t0 = lane_hi + 2u * i;
+                if (t0 < n_cur) down_out[(unsigned long)s_slots[t0] * D + d_out] = c0[i];
+            }
+            if (n_cur > 16u) {
+                #pragma unroll
+                for (unsigned int i = 0; i < 8u; i++) {
+                    unsigned int t1 = 16u + lane_hi + 2u * i;
+                    if (t1 < n_cur) down_out[(unsigned long)s_slots[t1] * D + d_out] = c1[i];
+                }
+            }
+        }
+        __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+        __builtin_amdgcn_s_barrier();
+    }
 }

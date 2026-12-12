@@ -5,19 +5,22 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define GZLA_GGUF_MAX_SHARDS 16
+
 /* GGML tensor types used in GGUF v3 */
 typedef enum {
-    GGML_TYPE_F32  = 0,
-    GGML_TYPE_F16  = 1,
-    GGML_TYPE_Q4_0 = 2,
-    GGML_TYPE_Q4_1 = 3,
-    GGML_TYPE_Q5_0 = 6,
-    GGML_TYPE_Q5_1 = 7,
-    GGML_TYPE_Q8_0 = 8,
-    GGML_TYPE_Q4_K = 12,
-    GGML_TYPE_Q5_K = 13,
-    GGML_TYPE_Q6_K = 14,
-    GGML_TYPE_BF16 = 30,
+    GGML_TYPE_F32    = 0,
+    GGML_TYPE_F16    = 1,
+    GGML_TYPE_Q4_0   = 2,
+    GGML_TYPE_Q4_1   = 3,
+    GGML_TYPE_Q5_0   = 6,
+    GGML_TYPE_Q5_1   = 7,
+    GGML_TYPE_Q8_0   = 8,
+    GGML_TYPE_Q4_K   = 12,
+    GGML_TYPE_Q5_K   = 13,
+    GGML_TYPE_Q6_K   = 14,
+    GGML_TYPE_IQ4_NL = 20,
+    GGML_TYPE_BF16   = 30,
 } ggml_type_t;
 
 typedef struct {
@@ -77,6 +80,13 @@ typedef struct {
     size_t                map_size;
     uint64_t              data_start;
     uint32_t              alignment;
+    uint32_t              n_shards;
+    int                   shard_fds[GZLA_GGUF_MAX_SHARDS];
+    void                 *shard_bases[GZLA_GGUF_MAX_SHARDS];
+    size_t                shard_sizes[GZLA_GGUF_MAX_SHARDS];
+    uint32_t              split_no;
+    uint32_t              split_count;
+    uint64_t              split_tensors_count;
     uint32_t              n_tensors;
     gzla_gguf_tensor_t   *tensors;
     gzla_qwen4_hparams_t  hp;
@@ -102,11 +112,19 @@ float gzla_bf16_to_f32(uint16_t b);
 void  gzla_dequant_q4_0_row(const void *src, float *dst, uint32_t K);
 /* Dequantize a single Q4_1 row of K elements to F32 */
 void  gzla_dequant_q4_1_row(const void *src, float *dst, uint32_t K);
-/* Dequantize a single Q8_0 row of K elements to F32 */
-void  gzla_dequant_q8_0_row(const void *src, float *dst, uint32_t K);
+/* Dequantize a single Q8_0 / Q5_1 / Q4_K / Q5_K / Q6_K / IQ4_NL row of K elements to F32 */
+void   gzla_dequant_q8_0_row(const void *src, float *dst, uint32_t K);
+void   gzla_dequant_q5_1_row(const void *src, float *dst, uint32_t K);
+void   gzla_dequant_q4_k_row(const void *src, float *dst, uint32_t K);
+void   gzla_dequant_q5_k_row(const void *src, float *dst, uint32_t K);
+void   gzla_dequant_q6_k_row(const void *src, float *dst, uint32_t K);
+void   gzla_dequant_iq4_nl_row(const void *src, float *dst, uint32_t K);
+/* Generic row byte size & row dequantizer for any supported GGML type */
+size_t gzla_gguf_row_bytes(uint32_t type, uint32_t K);
+int    gzla_dequant_row(uint32_t type, const void *src, float *dst, uint32_t K);
 /* Dequantize F16/BF16 array to F32 */
-void  gzla_dequant_f16(const uint16_t *src, float *dst, size_t n);
-void  gzla_dequant_bf16(const uint16_t *src, float *dst, size_t n);
+void   gzla_dequant_f16(const uint16_t *src, float *dst, size_t n);
+void   gzla_dequant_bf16(const uint16_t *src, float *dst, size_t n);
 
 /*
  * Lossless wave32-swizzled repackers (Q4_0 -> Q4_G32, Q4_1 -> Q4A_G32).

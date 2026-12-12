@@ -35,7 +35,9 @@ typedef struct {
     gzla_gpu_weight_t ple_conv1d;
 
     /* Linear attention (Gated DeltaNet) */
+    bool              has_split_qkv_gate;
     gzla_gpu_weight_t attn_qkv_gate;
+    gzla_gpu_weight_t attn_gate;
     gzla_gpu_weight_t ssm_beta_alpha;
     gzla_gpu_weight_t ssm_conv1d;
     gzla_gpu_weight_t ssm_dt;
@@ -175,6 +177,7 @@ typedef struct {
     gzla_kernel_t k_pf_gemm_q4;
     gzla_kernel_t k_pf_gemm_q4a;
     gzla_kernel_t k_pf_gemm_f32;
+    gzla_kernel_t k_pf_gemm_q8_0;
     gzla_kernel_t k_pf_hc_norm;
     gzla_kernel_t k_pf_silu_ext;
     gzla_kernel_t k_pf_hc_pre;
@@ -189,8 +192,13 @@ typedef struct {
     gzla_kernel_t k_pf_moe_topk;
     gzla_kernel_t k_pf_moe_group;
     gzla_kernel_t k_pf_moe_gu;
+    gzla_kernel_t k_pf_moe_gu_q8_0;
+    gzla_kernel_t k_pf_moe_gu_q4k;
+    gzla_kernel_t k_pf_moe_gu_q5k;
     gzla_kernel_t k_pf_moe_dn_q4;
     gzla_kernel_t k_pf_moe_dn_q4a;
+    gzla_kernel_t k_pf_moe_dn_q8_0;
+    gzla_kernel_t k_pf_moe_dn_q5_1;
     gzla_kernel_t k_pf_swiglu;
     gzla_kernel_t k_pf_moe_comb;
     gzla_kernel_t k_pf_ple_conv_ckpt;
@@ -204,6 +212,7 @@ typedef struct {
     gzla_kernel_t k_gemv_q4a_smallm;
     gzla_kernel_t k_gemv_q4a_k512;
     gzla_kernel_t k_gemv_f32;
+    gzla_kernel_t k_gemv_q8_0;
     gzla_kernel_t k_gemv_q6k;
     gzla_kernel_t k_argmax1;
     gzla_kernel_t k_argmax2;
@@ -233,6 +242,11 @@ typedef struct {
     gzla_kernel_t k_swiglu;
     gzla_kernel_t k_moe_gate_up_f32;
     gzla_kernel_t k_moe_down_red_f32;
+    gzla_kernel_t k_moe_gate_up_q8_0;
+    gzla_kernel_t k_moe_gate_up_q4k;
+    gzla_kernel_t k_moe_gate_up_q5k;
+    gzla_kernel_t k_moe_down_red_q8_0;
+    gzla_kernel_t k_moe_down_red_q5_1;
     gzla_kernel_t k_mtp_concat_eh;
     gzla_kernel_t k_mtp_broadcast_hc;
     gzla_kernel_t k_vec_add_inplace;
@@ -305,8 +319,9 @@ typedef struct {
     gzla_kfd_buf_t pb_ple_val;   /* [B, 2048] */
     gzla_kfd_buf_t pb_ple_gated; /* [B, 8192] */
     gzla_kfd_buf_t pb_ple_norm;  /* [B, 8192] */
-    gzla_kfd_buf_t pb_qkvz;      /* [B, 12288] */
-    gzla_kfd_buf_t pb_conv_out;  /* [B, 8192] */
+    gzla_kfd_buf_t pb_qkvz;      /* [B, gdn_qkvz_c] */
+    gzla_kfd_buf_t pb_gdn_z;     /* [B, gdn_inner] (split attn_gate) */
+    gzla_kfd_buf_t pb_conv_out;  /* [B, gdn_conv_c] */
     gzla_kfd_buf_t pb_ba;        /* [B, 64] */
     gzla_kfd_buf_t pb_gdn_out;   /* [B, 4096] */
     gzla_kfd_buf_t pb_gdn_norm;  /* [B, 4096] */

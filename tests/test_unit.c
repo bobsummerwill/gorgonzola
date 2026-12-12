@@ -230,8 +230,8 @@ static float round_f16(float x) {
     return gzla_fp16_to_f32(f32_to_f16_simple(x));
 }
 
-static void run_wmma_flash_attn_case(uint32_t pos0, uint32_t T) {
-    const uint32_t H = 16, KVH = 2, GQA = 8, HD = 256;
+static void run_wmma_flash_attn_case(uint32_t pos0, uint32_t T, uint32_t H, uint32_t KVH) {
+    const uint32_t GQA = H / KVH, HD = 256;
     const uint32_t total_kv = pos0 + T;
     const float inv_sqrt_d = 1.0f / sqrtf((float)HD);
 
@@ -285,8 +285,11 @@ static void run_wmma_flash_attn_case(uint32_t pos0, uint32_t T) {
         }
     }
 
-    /* Exact lane-level Split-D WMMA simulation matching qsa_gqa_attn_gated_batch */
-    for (uint32_t kvh = 0; kvh < KVH; kvh++) {
+    /* Exact lane-level Split-D WMMA simulation matching qsa_gqa_attn_gated_batch (tiled GQA groups of 8) */
+    const uint32_t n_qgrp = (GQA + 7u) >> 3;
+    for (uint32_t wg_x = 0; wg_x < KVH * n_qgrp; wg_x++) {
+        uint32_t kvh  = wg_x / n_qgrp;
+        uint32_t qgrp = wg_x - kvh * n_qgrp;
         for (uint32_t qt0 = 0; qt0 < T; qt0 += 16u) {
             uint32_t q_cnt  = (qt0 + 16u <= T) ? 16u : (T - qt0);
             uint32_t max_kv = pos0 + qt0 + q_cnt;
@@ -305,14 +308,15 @@ static void run_wmma_flash_attn_case(uint32_t pos0, uint32_t T) {
 
             for (uint32_t w = 0; w < 16u; w++) {
                 uint32_t pair_id = w >> 1;
+                uint32_t q_local = qgrp * 8u + pair_id;
                 uint32_t d_half  = w & 1u;
-                uint32_t h       = kvh * GQA + pair_id;
+                uint32_t h       = kvh * GQA + q_local;
                 uint32_t d_base  = d_half * 128u;
                 for (uint32_t lane = 0; lane < 32u; lane++) {
                     uint32_t lane16 = lane & 15u;
                     m_max[w][lane] = -1e30f;
                     l_sum[w][lane] = 0.0f;
-                    if (lane16 < q_cnt) {
+                    if (q_local < GQA && lane16 < q_cnt) {
                         const float *qh = Q + ((size_t)(qt0 + lane16) * H + h) * HD + d_base;
                         for (uint32_t db = 0; db < 8u; db++) {
                             for (uint32_t k = 0; k < 16u; k++) {
@@ -432,8 +436,10 @@ static void run_wmma_flash_attn_case(uint32_t pos0, uint32_t T) {
             /* Epilogue */
             for (uint32_t w = 0; w < 16u; w++) {
                 uint32_t pair_id = w >> 1;
+                uint32_t q_local = qgrp * 8u + pair_id;
+                if (q_local >= GQA) continue;
                 uint32_t d_half  = w & 1u;
-                uint32_t h       = kvh * GQA + pair_id;
+                uint32_t h       = kvh * GQA + q_local;
                 uint32_t d_base  = d_half * 128u;
                 for (uint32_t lane = 0; lane < 32u; lane++) {
                     uint32_t lane16  = lane & 15u;
@@ -472,11 +478,14 @@ static void run_wmma_flash_attn_case(uint32_t pos0, uint32_t T) {
 }
 
 static void test_wmma_flash_attn_reference(void) {
-    run_wmma_flash_attn_case(0, 7);
-    run_wmma_flash_attn_case(0, 16);
-    run_wmma_flash_attn_case(0, 33);
-    run_wmma_flash_attn_case(25, 19);
-    printf("  [PASS] test_wmma_flash_attn_reference (pos0/T edge cases: cos > 0.9999)\n");
+    run_wmma_flash_attn_case(0, 7, 16, 2);
+    run_wmma_flash_attn_case(0, 16, 16, 2);
+    run_wmma_flash_attn_case(0, 33, 16, 2);
+    run_wmma_flash_attn_case(25, 19, 16, 2);
+    /* Qwen3.8-Flash-Next GQA=12 (H=24, KVH=2, 2 tiled Q-groups per KV head) */
+    run_wmma_flash_attn_case(0, 19, 24, 2);
+    run_wmma_flash_attn_case(17, 13, 24, 2);
+    printf("  [PASS] test_wmma_flash_attn_reference (GQA=8 & Flash-Next GQA=12: cos > 0.9999)\n");
 }
 
 /* Bit-accurate CPU check of WMMA grouped MoE Q4_0 Gate+Up+SwiGLU & Q4_0/Q4_1 Down */
@@ -850,6 +859,225 @@ static void test_mtp_qwen4exp_schema_compat_and_rollback(void) {
     printf("  [PASS] test_mtp_qwen4exp_schema_compat_and_rollback\n");
 }
 
+static void write_kv_str(FILE *fp, const char *k, const char *v) {
+    uint64_t kl = strlen(k), vl = strlen(v); uint32_t vt = 8;
+    fwrite(&kl, 8, 1, fp); fwrite(k, 1, kl, fp); fwrite(&vt, 4, 1, fp);
+    fwrite(&vl, 8, 1, fp); fwrite(v, 1, vl, fp);
+}
+
+static void write_kv_u32(FILE *fp, const char *k, uint32_t val) {
+    uint64_t kl = strlen(k); uint32_t vt = 4;
+    fwrite(&kl, 8, 1, fp); fwrite(k, 1, kl, fp); fwrite(&vt, 4, 1, fp);
+    fwrite(&val, 4, 1, fp);
+}
+
+static void test_flash_next_dequant_rows(void) {
+    /* 1. IQ4_NL (32 weights, 18 bytes) */
+    static const int8_t iq4nl_lut[16] = {
+        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+    };
+    uint8_t iq_blk[18];
+    uint16_t dh = f32_to_f16_simple(0.5f);
+    memcpy(iq_blk, &dh, 2);
+    for (int i = 0; i < 16; i++) iq_blk[2 + i] = (uint8_t)((i & 0xFu) | (((15 - i) & 0xFu) << 4));
+    float out32[32];
+    assert(gzla_gguf_row_bytes(GGML_TYPE_IQ4_NL, 32) == 18);
+    assert(gzla_dequant_row(GGML_TYPE_IQ4_NL, iq_blk, out32, 32) == 0);
+    for (int i = 0; i < 16; i++) {
+        assert(fabsf(out32[i]      - 0.5f * (float)iq4nl_lut[i])      < 1e-5f);
+        assert(fabsf(out32[i + 16] - 0.5f * (float)iq4nl_lut[15 - i]) < 1e-5f);
+    }
+
+    /* 2. Q5_1 (32 weights, 24 bytes) */
+    uint8_t q51_blk[24];
+    uint16_t d5 = f32_to_f16_simple(0.25f), m5 = f32_to_f16_simple(-1.0f);
+    uint32_t qh = 0xAAAA5555u;
+    memcpy(q51_blk, &d5, 2); memcpy(q51_blk + 2, &m5, 2); memcpy(q51_blk + 4, &qh, 4);
+    for (int i = 0; i < 16; i++) q51_blk[8 + i] = (uint8_t)((i & 0xFu) | (((i * 3) & 0xFu) << 4));
+    assert(gzla_gguf_row_bytes(GGML_TYPE_Q5_1, 32) == 24);
+    assert(gzla_dequant_row(GGML_TYPE_Q5_1, q51_blk, out32, 32) == 0);
+    for (int i = 0; i < 16; i++) {
+        uint32_t v0 = (uint32_t)i | (((qh >> i) & 1u) << 4);
+        uint32_t v1 = (uint32_t)((i * 3) & 0xFu) | (((qh >> (i + 16)) & 1u) << 4);
+        assert(fabsf(out32[i]      - ((float)v0 * 0.25f - 1.0f)) < 1e-5f);
+        assert(fabsf(out32[i + 16] - ((float)v1 * 0.25f - 1.0f)) < 1e-5f);
+    }
+
+    /* 3. Q4_K (256 weights, 144 bytes) & Q5_K (256 weights, 176 bytes) */
+    uint8_t q4k_blk[144]; memset(q4k_blk, 0, sizeof(q4k_blk));
+    uint16_t dk = f32_to_f16_simple(0.5f), dmk = f32_to_f16_simple(0.25f);
+    memcpy(q4k_blk, &dk, 2); memcpy(q4k_blk + 2, &dmk, 2);
+    q4k_blk[4] = 2; q4k_blk[8] = 1; /* group 0 lo: d1=1.0, min1=0.25 */
+    q4k_blk[16] = 0x35u; /* elem 0 = 5 -> 5*1 - 0.25 = 4.75 */
+    float out256[256];
+    assert(gzla_gguf_row_bytes(GGML_TYPE_Q4_K, 256) == 144);
+    assert(gzla_dequant_row(GGML_TYPE_Q4_K, q4k_blk, out256, 256) == 0);
+    assert(fabsf(out256[0] - 4.75f) < 1e-5f);
+
+    uint8_t q5k_blk[176]; memset(q5k_blk, 0, sizeof(q5k_blk));
+    memcpy(q5k_blk, &dk, 2); memcpy(q5k_blk + 2, &dmk, 2);
+    q5k_blk[4] = 2; q5k_blk[8] = 1; /* d1=1.0, min1=0.25 */
+    q5k_blk[16] = 1; /* high bit set for elem 0 -> +16 */
+    q5k_blk[48] = 0x05u; /* elem 0 = 5 + 16 = 21 -> 21*1 - 0.25 = 20.75 */
+    assert(gzla_gguf_row_bytes(GGML_TYPE_Q5_K, 256) == 176);
+    assert(gzla_dequant_row(GGML_TYPE_Q5_K, q5k_blk, out256, 256) == 0);
+    assert(fabsf(out256[0] - 20.75f) < 1e-5f);
+
+    printf("  [PASS] test_flash_next_dequant_rows (IQ4_NL, Q5_1, Q4_K, Q5_K)\n");
+}
+
+static void test_flash_next_split_gguf_and_mtp_compat(void) {
+    /* 1. Synthetic 3-shard split GGUF matching Qwen3.8-Flash-Next (D=2560, L=48, H=24, E=512, topK=10) */
+    const char *p1 = "/tmp/test_flash_next-00001-of-00003.gguf";
+    const char *p2 = "/tmp/test_flash_next-00002-of-00003.gguf";
+    const char *p3 = "/tmp/test_flash_next-00003-of-00003.gguf";
+    uint32_t magic = 0x46554747u, ver = 3;
+
+    /* Shard 1: 0 tensors, full Qwen3.8-Flash-Next metadata + split.{no,count,tensors.count} */
+    {
+        FILE *fp = fopen(p1, "wb"); assert(fp != NULL);
+        uint64_t nt = 0, nkv = 20;
+        fwrite(&magic, 4, 1, fp); fwrite(&ver, 4, 1, fp);
+        fwrite(&nt, 8, 1, fp); fwrite(&nkv, 8, 1, fp);
+        write_kv_str(fp, "general.architecture", "qwen4exp");
+        write_kv_u32(fp, "qwen4exp.block_count", 48);
+        write_kv_u32(fp, "qwen4exp.embedding_length", 2560);
+        write_kv_u32(fp, "qwen4exp.attention.head_count", 24);
+        write_kv_u32(fp, "qwen4exp.attention.head_count_kv", 2);
+        write_kv_u32(fp, "qwen4exp.attention.key_length", 256);
+        write_kv_u32(fp, "qwen4exp.rope.dimension_count", 64);
+        write_kv_u32(fp, "qwen4exp.expert_count", 512);
+        write_kv_u32(fp, "qwen4exp.expert_used_count", 10);
+        write_kv_u32(fp, "qwen4exp.expert_feed_forward_length", 640);
+        write_kv_u32(fp, "qwen4exp.expert_shared_feed_forward_length", 640);
+        write_kv_u32(fp, "qwen4exp.full_attention_interval", 4);
+        write_kv_u32(fp, "qwen4exp.hyper_connection.count", 4);
+        write_kv_u32(fp, "qwen4exp.hyper_connection.low_rank", 320);
+        write_kv_u32(fp, "qwen4exp.ssm.group_count", 16);
+        write_kv_u32(fp, "qwen4exp.ssm.time_step_rank", 48);
+        write_kv_u32(fp, "qwen4exp.ssm.state_size", 128);
+        write_kv_u32(fp, "split.no", 0);
+        write_kv_u32(fp, "split.count", 3);
+        write_kv_u32(fp, "split.tensors.count", 3);
+        uint8_t pad[64] = {0}; fwrite(pad, 1, sizeof(pad), fp);
+        fclose(fp);
+    }
+    /* Shard 2: 2 F32 tensors */
+    {
+        FILE *fp = fopen(p2, "wb"); assert(fp != NULL);
+        uint64_t nt = 2, nkv = 1;
+        fwrite(&magic, 4, 1, fp); fwrite(&ver, 4, 1, fp);
+        fwrite(&nt, 8, 1, fp); fwrite(&nkv, 8, 1, fp);
+        write_kv_u32(fp, "split.no", 1);
+        const char *t1 = "blk.0.ssm_a", *t2 = "blk.47.attn_q_norm.weight";
+        uint64_t l1 = strlen(t1), l2 = strlen(t2), ne1 = 4, ne2 = 4, o1 = 0, o2 = 32;
+        uint32_t nd = 1, ty = GGML_TYPE_F32;
+        fwrite(&l1, 8, 1, fp); fwrite(t1, 1, l1, fp); fwrite(&nd, 4, 1, fp); fwrite(&ne1, 8, 1, fp); fwrite(&ty, 4, 1, fp); fwrite(&o1, 8, 1, fp);
+        fwrite(&l2, 8, 1, fp); fwrite(t2, 1, l2, fp); fwrite(&nd, 4, 1, fp); fwrite(&ne2, 8, 1, fp); fwrite(&ty, 4, 1, fp); fwrite(&o2, 8, 1, fp);
+        long pos = ftell(fp); long aligned = (pos + 31L) & ~31L;
+        for (long i = pos; i < aligned; i++) fputc(0, fp);
+        float v1[4] = { 1.5f, 2.5f, 3.5f, 4.5f };
+        float v2[4] = { -1.0f, 0.25f, 0.5f, 0.75f };
+        uint8_t z16[16] = {0};
+        fwrite(v1, sizeof(float), 4, fp); fwrite(z16, 1, 16, fp);
+        fwrite(v2, sizeof(float), 4, fp);
+        fclose(fp);
+    }
+    /* Shard 3: 1 IQ4_NL PLE tensor */
+    {
+        FILE *fp = fopen(p3, "wb"); assert(fp != NULL);
+        uint64_t nt = 1, nkv = 1;
+        fwrite(&magic, 4, 1, fp); fwrite(&ver, 4, 1, fp);
+        fwrite(&nt, 8, 1, fp); fwrite(&nkv, 8, 1, fp);
+        write_kv_u32(fp, "split.no", 2);
+        const char *t3 = "per_layer_token_embd.weight";
+        uint64_t l3 = strlen(t3), ne3 = 32, o3 = 0;
+        uint32_t nd = 1, ty = GGML_TYPE_IQ4_NL;
+        fwrite(&l3, 8, 1, fp); fwrite(t3, 1, l3, fp); fwrite(&nd, 4, 1, fp); fwrite(&ne3, 8, 1, fp); fwrite(&ty, 4, 1, fp); fwrite(&o3, 8, 1, fp);
+        long pos = ftell(fp); long aligned = (pos + 31L) & ~31L;
+        for (long i = pos; i < aligned; i++) fputc(0, fp);
+        uint8_t iq[18]; uint16_t dh = f32_to_f16_simple(1.0f);
+        memcpy(iq, &dh, 2); memset(iq + 2, 0x88, 16); /* index 8 -> +1 */
+        fwrite(iq, 1, sizeof(iq), fp);
+        fclose(fp);
+    }
+
+    gzla_gguf_t g;
+    assert(gzla_gguf_open(p1, &g) == 0);
+    assert(g.n_shards == 3 && g.split_count == 3 && g.n_tensors == 3);
+    assert(g.hp.n_layer == 48 && g.hp.n_embd == 2560 && g.hp.n_head == 24 && g.hp.n_head_kv == 2);
+    assert(g.hp.n_expert == 512 && g.hp.n_expert_used == 10 && g.hp.n_ff_exp == 640);
+    assert(g.hp.hc_lowrank == 320 && g.hp.ssm_dt_rank == 48);
+    const gzla_gguf_tensor_t *ta = gzla_gguf_find(&g, "blk.0.ssm_a");
+    const gzla_gguf_tensor_t *tb = gzla_gguf_find(&g, "blk.47.attn_q_norm.weight");
+    const gzla_gguf_tensor_t *tc = gzla_gguf_find(&g, "per_layer_token_embd.weight");
+    assert(ta != NULL && tb != NULL && tc != NULL);
+    assert(fabsf(((const float *)ta->data)[0] - 1.5f) < 1e-6f);
+    assert(fabsf(((const float *)tb->data)[3] - 0.75f) < 1e-6f);
+    float iq_out[32];
+    assert(gzla_dequant_row(tc->type, tc->data, iq_out, 32) == 0);
+    assert(fabsf(iq_out[0] - 1.0f) < 1e-5f && fabsf(iq_out[31] - 1.0f) < 1e-5f);
+
+    /* 2. Synthetic D=2560 MTP GGUF (matching camel's blk.48.nextn.* Q8_0 MTP) */
+    const char *pmtp = "/tmp/test_flash_next_mtp_d2560.gguf";
+    {
+        FILE *fp = fopen(pmtp, "wb"); assert(fp != NULL);
+        uint64_t nt = 10, nkv = 9;
+        fwrite(&magic, 4, 1, fp); fwrite(&ver, 4, 1, fp);
+        fwrite(&nt, 8, 1, fp); fwrite(&nkv, 8, 1, fp);
+        write_kv_str(fp, "general.architecture", "qwen4exp");
+        write_kv_u32(fp, "qwen4exp.block_count", 49);
+        write_kv_u32(fp, "qwen4exp.embedding_length", 2560);
+        write_kv_u32(fp, "qwen4exp.attention.head_count", 24);
+        write_kv_u32(fp, "qwen4exp.attention.head_count_kv", 2);
+        write_kv_u32(fp, "qwen4exp.attention.key_length", 256);
+        write_kv_u32(fp, "qwen4exp.expert_count", 512);
+        write_kv_u32(fp, "qwen4exp.expert_used_count", 10);
+        write_kv_u32(fp, "qwen4exp.expert_feed_forward_length", 640);
+        const char *tn[10] = {
+            "blk.48.nextn.enorm.weight", "blk.48.nextn.hnorm.weight", "blk.48.nextn.eh_proj.weight",
+            "blk.48.nextn.hc_head_norm.weight", "blk.48.hc_attn_down.weight", "blk.48.hc_attn_inject.weight",
+            "blk.48.attn_q.weight", "blk.48.attn_output.weight", "blk.48.ffn_gate_inp.weight", "blk.48.ffn_gate_exps.weight"
+        };
+        uint32_t tt[10] = {
+            GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_Q8_0, GGML_TYPE_F32, GGML_TYPE_Q8_0,
+            GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_F32, GGML_TYPE_Q8_0
+        };
+        uint64_t ne0[10] = { 2560, 10240, 5120, 10240, 10240, 10240, 2560, 6144, 2560, 2560 };
+        uint64_t off = 0;
+        for (int i = 0; i < 10; i++) {
+            uint64_t nl = strlen(tn[i]); uint32_t nd = 1;
+            fwrite(&nl, 8, 1, fp); fwrite(tn[i], 1, nl, fp);
+            fwrite(&nd, 4, 1, fp); fwrite(&ne0[i], 8, 1, fp);
+            fwrite(&tt[i], 4, 1, fp); fwrite(&off, 8, 1, fp);
+            off += 128;
+        }
+        uint8_t pad[2048] = {0}; fwrite(pad, 1, sizeof(pad), fp);
+        fclose(fp);
+    }
+
+    gzla_mtp_info_t minfo;
+    assert(gzla_mtp_inspect_gguf(pmtp, &minfo, false) == 0);
+    assert(minfo.schema == GZLA_MTP_SCHEMA_BLK_NEXT && minfo.blk_idx == 48);
+    assert(minfo.hnorm_is_hc && minfo.has_hc && minfo.has_hc_head);
+    gzla_gguf_t gmtp;
+    assert(gzla_gguf_open(pmtp, &gmtp) == 0);
+    char err[256] = {0};
+    assert(gzla_mtp_validate_compat(&g.hp, &gmtp.hp, &minfo, err, sizeof(err)) == 0);
+
+    /* Must reject pairing D=2560 MTP with D=2048 Qwen4-35B-A3B base */
+    gzla_qwen4_hparams_t hp35b = g.hp;
+    hp35b.n_layer = 40; hp35b.n_embd = 2048; hp35b.n_head = 16;
+    hp35b.n_expert = 256; hp35b.n_expert_used = 8; hp35b.n_ff_exp = 512;
+    assert(gzla_mtp_validate_compat(&hp35b, &gmtp.hp, &minfo, err, sizeof(err)) != 0);
+    assert(strstr(err, "embedding_length mismatch") != NULL);
+
+    gzla_gguf_close(&gmtp);
+    gzla_gguf_close(&g);
+    remove(p1); remove(p2); remove(p3); remove(pmtp);
+    printf("  [PASS] test_flash_next_split_gguf_and_mtp_compat (3-shard GGUF + D=2560 L=48 MTP)\n");
+}
+
 int main(void) {
     printf("Running Gorgonzola C unit tests...\n");
     test_arch_profiles();
@@ -858,10 +1086,12 @@ int main(void) {
     test_server_reasoning_and_chatml();
     test_server_stops_and_tokenize();
     test_q8_0_dequant();
+    test_flash_next_dequant_rows();
     test_wmma_flash_attn_reference();
     test_wmma_moe_grouped_reference();
     test_mtp_verifiers_and_inspector();
     test_mtp_qwen4exp_schema_compat_and_rollback();
+    test_flash_next_split_gguf_and_mtp_compat();
     printf("All C unit tests PASSED.\n");
     return 0;
 }

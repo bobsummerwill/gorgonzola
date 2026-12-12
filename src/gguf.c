@@ -108,19 +108,24 @@ static bool rd_int_any(cursor_t *c, uint32_t t, uint64_t *out) {
 
 static size_t ggml_type_nbytes(uint32_t type, uint64_t n_elems) {
     switch (type) {
-        case GGML_TYPE_F32:  return (size_t)n_elems * 4;
-        case GGML_TYPE_F16:  return (size_t)n_elems * 2;
-        case GGML_TYPE_BF16: return (size_t)n_elems * 2;
-        case GGML_TYPE_Q4_0: return (size_t)(n_elems / 32) * 18;
-        case GGML_TYPE_Q4_1: return (size_t)(n_elems / 32) * 20;
-        case GGML_TYPE_Q5_0: return (size_t)(n_elems / 32) * 22;
-        case GGML_TYPE_Q5_1: return (size_t)(n_elems / 32) * 24;
-        case GGML_TYPE_Q8_0: return (size_t)(n_elems / 32) * 34;
-        case GGML_TYPE_Q4_K: return (size_t)(n_elems / 256) * 144;
-        case GGML_TYPE_Q5_K: return (size_t)(n_elems / 256) * 176;
-        case GGML_TYPE_Q6_K: return (size_t)(n_elems / 256) * 210;
+        case GGML_TYPE_F32:    return (size_t)n_elems * 4;
+        case GGML_TYPE_F16:    return (size_t)n_elems * 2;
+        case GGML_TYPE_BF16:   return (size_t)n_elems * 2;
+        case GGML_TYPE_Q4_0:   return (size_t)(n_elems / 32) * 18;
+        case GGML_TYPE_Q4_1:   return (size_t)(n_elems / 32) * 20;
+        case GGML_TYPE_Q5_0:   return (size_t)(n_elems / 32) * 22;
+        case GGML_TYPE_Q5_1:   return (size_t)(n_elems / 32) * 24;
+        case GGML_TYPE_Q8_0:   return (size_t)(n_elems / 32) * 34;
+        case GGML_TYPE_Q4_K:   return (size_t)(n_elems / 256) * 144;
+        case GGML_TYPE_Q5_K:   return (size_t)(n_elems / 256) * 176;
+        case GGML_TYPE_Q6_K:   return (size_t)(n_elems / 256) * 210;
+        case GGML_TYPE_IQ4_NL: return (size_t)(n_elems / 32) * 18;
         default: return 0;
     }
+}
+
+size_t gzla_gguf_row_bytes(uint32_t type, uint32_t K) {
+    return ggml_type_nbytes(type, (uint64_t)K);
 }
 
 static bool key_eq(const char *k, uint64_t kl, const char *lit) {
@@ -128,9 +133,82 @@ static bool key_eq(const char *k, uint64_t kl, const char *lit) {
     return kl == ll && memcmp(k, lit, ll) == 0;
 }
 
+static int load_extra_shard(gzla_gguf_t *g, const char *shard_path) {
+    if (g->n_shards >= GZLA_GGUF_MAX_SHARDS) {
+        fprintf(stderr, "[gguf] too many shards (>%d)\n", GZLA_GGUF_MAX_SHARDS);
+        return -1;
+    }
+    int fd = open(shard_path, O_RDONLY);
+    if (fd < 0) { perror("open gguf shard"); return -1; }
+    struct stat st;
+    if (fstat(fd, &st) < 0) { perror("fstat gguf shard"); close(fd); return -1; }
+    size_t msz = (size_t)st.st_size;
+    void *mbase = mmap(NULL, msz, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (mbase == MAP_FAILED) { perror("mmap gguf shard"); close(fd); return -1; }
+
+    uint32_t si = g->n_shards++;
+    g->shard_fds[si]   = fd;
+    g->shard_bases[si] = mbase;
+    g->shard_sizes[si] = msz;
+
+    cursor_t c = { (const uint8_t *)mbase, msz, 0 };
+    uint32_t magic = 0, ver = 0;
+    uint64_t n_tensors = 0, n_kv = 0;
+    if (!rd_u32(&c, &magic) || magic != GGUF_MAGIC ||
+        !rd_u32(&c, &ver) || ver < 2 || ver > 3 ||
+        !rd_u64(&c, &n_tensors) || !rd_u64(&c, &n_kv)) {
+        fprintf(stderr, "[gguf] invalid shard header: %s\n", shard_path);
+        return -1;
+    }
+    uint32_t align = g->alignment ? g->alignment : 32u;
+    for (uint64_t i = 0; i < n_kv; i++) {
+        const char *k = NULL; uint64_t kl = 0; uint32_t vt = 0;
+        if (!rd_str_view(&c, &k, &kl) || !rd_u32(&c, &vt)) return -1;
+        if (key_eq(k, kl, "general.alignment")) {
+            uint64_t iv = 0;
+            if (!rd_int_any(&c, vt, &iv)) return -1;
+            if (iv > 0) align = (uint32_t)iv;
+        } else {
+            if (!skip_val(&c, vt)) return -1;
+        }
+    }
+    if (n_tensors == 0) return 0;
+
+    uint32_t old_n = g->n_tensors;
+    uint32_t new_n = old_n + (uint32_t)n_tensors;
+    gzla_gguf_tensor_t *grown = (gzla_gguf_tensor_t *)realloc(g->tensors, (size_t)new_n * sizeof(gzla_gguf_tensor_t));
+    if (!grown) return -1;
+    g->tensors = grown;
+    memset(g->tensors + old_n, 0, (size_t)n_tensors * sizeof(gzla_gguf_tensor_t));
+
+    for (uint64_t i = 0; i < n_tensors; i++) {
+        gzla_gguf_tensor_t *t = &g->tensors[old_n + (uint32_t)i];
+        const char *name = NULL; uint64_t nl = 0;
+        if (!rd_str_view(&c, &name, &nl) || !rd_u32(&c, &t->ndims) || t->ndims > 4) return -1;
+        size_t cp = nl < sizeof(t->name) - 1 ? (size_t)nl : sizeof(t->name) - 1;
+        memcpy(t->name, name, cp); t->name[cp] = '\0';
+        uint64_t n_elems = 1;
+        for (uint32_t d = 0; d < t->ndims; d++) {
+            if (!rd_u64(&c, &t->ne[d])) return -1;
+            n_elems *= t->ne[d];
+        }
+        if (!rd_u32(&c, &t->type) || !rd_u64(&c, &t->offset)) return -1;
+        t->nbytes = ggml_type_nbytes(t->type, n_elems);
+    }
+    uint64_t a64 = align ? align : 32u;
+    uint64_t data_start = (c.pos + a64 - 1) & ~(a64 - 1);
+    for (uint64_t i = 0; i < n_tensors; i++) {
+        gzla_gguf_tensor_t *t = &g->tensors[old_n + (uint32_t)i];
+        t->data = (const uint8_t *)mbase + data_start + t->offset;
+    }
+    g->n_tensors = new_n;
+    return 0;
+}
+
 int gzla_gguf_open(const char *path, gzla_gguf_t *g) {
     memset(g, 0, sizeof(*g));
     g->fd = -1;
+    for (int i = 0; i < GZLA_GGUF_MAX_SHARDS; i++) g->shard_fds[i] = -1;
     g->alignment = 32;
     g->hp.ple_layer = -1;
     g->hp.bos_token_id = -1;
@@ -151,6 +229,10 @@ int gzla_gguf_open(const char *path, gzla_gguf_t *g) {
         gzla_gguf_close(g);
         return -1;
     }
+    g->n_shards = 1;
+    g->shard_fds[0] = g->fd;
+    g->shard_bases[0] = g->map_base;
+    g->shard_sizes[0] = g->map_size;
 
     cursor_t c = { (const uint8_t *)g->map_base, g->map_size, 0 };
     uint32_t magic = 0, ver = 0;
@@ -177,6 +259,15 @@ int gzla_gguf_open(const char *path, gzla_gguf_t *g) {
         } else if (key_eq(k, kl, "general.alignment")) {
             if (!rd_int_any(&c, vt, &iv)) { gzla_gguf_close(g); return -1; }
             g->alignment = (uint32_t)iv;
+        } else if (key_eq(k, kl, "split.no")) {
+            if (!rd_int_any(&c, vt, &iv)) { gzla_gguf_close(g); return -1; }
+            g->split_no = (uint32_t)iv;
+        } else if (key_eq(k, kl, "split.count")) {
+            if (!rd_int_any(&c, vt, &iv)) { gzla_gguf_close(g); return -1; }
+            g->split_count = (uint32_t)iv;
+        } else if (key_eq(k, kl, "split.tensors.count")) {
+            if (!rd_int_any(&c, vt, &iv)) { gzla_gguf_close(g); return -1; }
+            g->split_tensors_count = iv;
         } else if (key_eq(k, kl, "qwen4exp.block_count")) {
             if (!rd_int_any(&c, vt, &iv)) return -1;
             hp->n_layer = (uint32_t)iv;
@@ -307,30 +398,54 @@ int gzla_gguf_open(const char *path, gzla_gguf_t *g) {
     }
 
     g->n_tensors = (uint32_t)n_tensors;
-    g->tensors = (gzla_gguf_tensor_t *)calloc(n_tensors, sizeof(gzla_gguf_tensor_t));
-    for (uint64_t i = 0; i < n_tensors; i++) {
-        gzla_gguf_tensor_t *t = &g->tensors[i];
-        const char *name = NULL; uint64_t nl = 0;
-        if (!rd_str_view(&c, &name, &nl) || !rd_u32(&c, &t->ndims) || t->ndims > 4) {
-            gzla_gguf_close(g); return -1;
+    if (n_tensors > 0) {
+        g->tensors = (gzla_gguf_tensor_t *)calloc(n_tensors, sizeof(gzla_gguf_tensor_t));
+        for (uint64_t i = 0; i < n_tensors; i++) {
+            gzla_gguf_tensor_t *t = &g->tensors[i];
+            const char *name = NULL; uint64_t nl = 0;
+            if (!rd_str_view(&c, &name, &nl) || !rd_u32(&c, &t->ndims) || t->ndims > 4) {
+                gzla_gguf_close(g); return -1;
+            }
+            size_t cp = nl < sizeof(t->name) - 1 ? (size_t)nl : sizeof(t->name) - 1;
+            memcpy(t->name, name, cp); t->name[cp] = '\0';
+            uint64_t n_elems = 1;
+            for (uint32_t d = 0; d < t->ndims; d++) {
+                if (!rd_u64(&c, &t->ne[d])) { gzla_gguf_close(g); return -1; }
+                n_elems *= t->ne[d];
+            }
+            if (!rd_u32(&c, &t->type) || !rd_u64(&c, &t->offset)) {
+                gzla_gguf_close(g); return -1;
+            }
+            t->nbytes = ggml_type_nbytes(t->type, n_elems);
         }
-        size_t cp = nl < sizeof(t->name) - 1 ? (size_t)nl : sizeof(t->name) - 1;
-        memcpy(t->name, name, cp); t->name[cp] = '\0';
-        uint64_t n_elems = 1;
-        for (uint32_t d = 0; d < t->ndims; d++) {
-            if (!rd_u64(&c, &t->ne[d])) { gzla_gguf_close(g); return -1; }
-            n_elems *= t->ne[d];
-        }
-        if (!rd_u32(&c, &t->type) || !rd_u64(&c, &t->offset)) {
-            gzla_gguf_close(g); return -1;
-        }
-        t->nbytes = ggml_type_nbytes(t->type, n_elems);
     }
 
     uint64_t align = g->alignment ? g->alignment : 32;
     g->data_start = (c.pos + align - 1) & ~(align - 1);
     for (uint32_t i = 0; i < g->n_tensors; i++) {
         g->tensors[i].data = (const uint8_t *)g->map_base + g->data_start + g->tensors[i].offset;
+    }
+
+    /* Auto-load remaining shards for split GGUF files (*-00001-of-NNNNN.gguf) */
+    if (g->split_count > 1u && g->split_no == 0u) {
+        const char *of_tag = strstr(path, "-of-");
+        const char *dot = of_tag ? strstr(of_tag, ".gguf") : NULL;
+        if (!of_tag || !dot || of_tag < path + 6 || of_tag[-6] != '-') {
+            fprintf(stderr, "[gguf] split.count=%u but path does not match *-NNNNN-of-MMMMM.gguf: %s\n",
+                    g->split_count, path);
+            gzla_gguf_close(g);
+            return -1;
+        }
+        size_t prefix_len = (size_t)((of_tag - 5) - path);
+        for (uint32_t s = 2u; s <= g->split_count; s++) {
+            char spath[1024];
+            int nw = snprintf(spath, sizeof(spath), "%.*s%05u-of-%05u.gguf",
+                              (int)prefix_len, path, s, g->split_count);
+            if (nw <= 0 || (size_t)nw >= sizeof(spath) || load_extra_shard(g, spath) != 0) {
+                gzla_gguf_close(g);
+                return -1;
+            }
+        }
     }
     /* Build O(1) open-addressed FNV-1a hash table over vocab tokens */
     if (g->n_vocab > 0) {
@@ -368,10 +483,18 @@ void gzla_gguf_close(gzla_gguf_t *g) {
     free(g->vocab_tokens);
     free(g->vocab_lens);
     free(g->tok_ht_ids);
-    if (g->map_base) munmap(g->map_base, g->map_size);
-    if (g->fd >= 0) close(g->fd);
+    if (g->n_shards > 0) {
+        for (uint32_t i = 0; i < g->n_shards && i < GZLA_GGUF_MAX_SHARDS; i++) {
+            if (g->shard_bases[i]) munmap(g->shard_bases[i], g->shard_sizes[i]);
+            if (g->shard_fds[i] >= 0) close(g->shard_fds[i]);
+        }
+    } else {
+        if (g->map_base) munmap(g->map_base, g->map_size);
+        if (g->fd >= 0) close(g->fd);
+    }
     memset(g, 0, sizeof(*g));
     g->fd = -1;
+    for (int i = 0; i < GZLA_GGUF_MAX_SHARDS; i++) g->shard_fds[i] = -1;
 }
 
 const gzla_gguf_tensor_t *gzla_gguf_find(const gzla_gguf_t *g, const char *name) {
@@ -469,6 +592,170 @@ void gzla_dequant_q8_0_row(const void *src, float *dst, uint32_t K) {
             out[i] = (float)qs[i] * d;
         }
         p += 34;
+    }
+}
+
+void gzla_dequant_q5_1_row(const void *src, float *dst, uint32_t K) {
+    const uint8_t *p = (const uint8_t *)src;
+    uint32_t nb = K / 32;
+    for (uint32_t b = 0; b < nb; b++) {
+        uint16_t dh, mh; uint32_t qh;
+        memcpy(&dh, p, 2); memcpy(&mh, p + 2, 2); memcpy(&qh, p + 4, 4);
+        float d = gzla_fp16_to_f32(dh);
+        float m = gzla_fp16_to_f32(mh);
+        const uint8_t *qs = p + 8;
+        float *out = dst + b * 32;
+        for (int i = 0; i < 16; i++) {
+            uint32_t xh0 = ((qh >> i) & 1u) << 4;
+            uint32_t xh1 = ((qh >> (i + 16)) & 1u) << 4;
+            out[i]      = (float)((qs[i] & 0x0Fu) | xh0) * d + m;
+            out[i + 16] = (float)((qs[i] >> 4)    | xh1) * d + m;
+        }
+        p += 24;
+    }
+}
+
+static inline void get_scale_min_k4(int j, const uint8_t *q, uint8_t *d, uint8_t *m) {
+    if (j < 4) {
+        *d = q[j] & 63u;
+        *m = q[j + 4] & 63u;
+    } else {
+        *d = (uint8_t)((q[j + 4] & 0x0Fu) | ((q[j - 4] >> 6) << 4));
+        *m = (uint8_t)((q[j + 4] >> 4)    | ((q[j]     >> 6) << 4));
+    }
+}
+
+void gzla_dequant_q4_k_row(const void *src, float *dst, uint32_t K) {
+    const uint8_t *p = (const uint8_t *)src;
+    uint32_t nb = K / 256;
+    for (uint32_t b = 0; b < nb; b++) {
+        uint16_t dh, dmh;
+        memcpy(&dh, p, 2); memcpy(&dmh, p + 2, 2);
+        float d = gzla_fp16_to_f32(dh);
+        float dmin = gzla_fp16_to_f32(dmh);
+        const uint8_t *scales = p + 4;
+        const uint8_t *qs = p + 16;
+        float *out = dst + b * 256;
+        int is = 0;
+        for (int g = 0; g < 4; g++) {
+            uint8_t sc1, m1, sc2, m2;
+            get_scale_min_k4(is + 0, scales, &sc1, &m1);
+            get_scale_min_k4(is + 1, scales, &sc2, &m2);
+            float d1 = d * (float)sc1, min1 = dmin * (float)m1;
+            float d2 = d * (float)sc2, min2 = dmin * (float)m2;
+            const uint8_t *q = qs + g * 32;
+            float *og = out + g * 64;
+            for (int l = 0; l < 32; l++) {
+                og[l]      = d1 * (float)(q[l] & 0x0Fu) - min1;
+                og[l + 32] = d2 * (float)(q[l] >> 4)    - min2;
+            }
+            is += 2;
+        }
+        p += 144;
+    }
+}
+
+void gzla_dequant_q5_k_row(const void *src, float *dst, uint32_t K) {
+    const uint8_t *p = (const uint8_t *)src;
+    uint32_t nb = K / 256;
+    for (uint32_t b = 0; b < nb; b++) {
+        uint16_t dh, dmh;
+        memcpy(&dh, p, 2); memcpy(&dmh, p + 2, 2);
+        float d = gzla_fp16_to_f32(dh);
+        float dmin = gzla_fp16_to_f32(dmh);
+        const uint8_t *scales = p + 4;
+        const uint8_t *qh = p + 16;
+        const uint8_t *qs = p + 48;
+        float *out = dst + b * 256;
+        int is = 0;
+        uint8_t u1 = 1u, u2 = 2u;
+        for (int g = 0; g < 4; g++) {
+            uint8_t sc1, m1, sc2, m2;
+            get_scale_min_k4(is + 0, scales, &sc1, &m1);
+            get_scale_min_k4(is + 1, scales, &sc2, &m2);
+            float d1 = d * (float)sc1, min1 = dmin * (float)m1;
+            float d2 = d * (float)sc2, min2 = dmin * (float)m2;
+            const uint8_t *q = qs + g * 32;
+            float *og = out + g * 64;
+            for (int l = 0; l < 32; l++) {
+                int v1 = (q[l] & 0x0Fu) + ((qh[l] & u1) ? 16 : 0);
+                int v2 = (q[l] >> 4)    + ((qh[l] & u2) ? 16 : 0);
+                og[l]      = d1 * (float)v1 - min1;
+                og[l + 32] = d2 * (float)v2 - min2;
+            }
+            is += 2;
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+        p += 176;
+    }
+}
+
+void gzla_dequant_q6_k_row(const void *src, float *dst, uint32_t K) {
+    const uint8_t *p = (const uint8_t *)src;
+    uint32_t nb = K / 256;
+    for (uint32_t b = 0; b < nb; b++) {
+        const uint8_t *ql = p;
+        const uint8_t *qh = p + 128;
+        const int8_t  *sc = (const int8_t *)(p + 192);
+        uint16_t dh; memcpy(&dh, p + 208, 2);
+        float d = gzla_fp16_to_f32(dh);
+        float *out = dst + b * 256;
+        for (int n = 0; n < 2; n++) {
+            const uint8_t *qlp = ql + n * 64;
+            const uint8_t *qhp = qh + n * 32;
+            const int8_t  *scp = sc + n * 8;
+            float *y = out + n * 128;
+            for (int l = 0; l < 32; l++) {
+                int is = l / 16;
+                int q1 = (int)((qlp[l]      & 0xFu) | (((qhp[l] >> 0) & 3u) << 4)) - 32;
+                int q2 = (int)((qlp[l + 32] & 0xFu) | (((qhp[l] >> 2) & 3u) << 4)) - 32;
+                int q3 = (int)((qlp[l]      >> 4)   | (((qhp[l] >> 4) & 3u) << 4)) - 32;
+                int q4 = (int)((qlp[l + 32] >> 4)   | (((qhp[l] >> 6) & 3u) << 4)) - 32;
+                y[l +  0] = d * (float)scp[is + 0] * (float)q1;
+                y[l + 32] = d * (float)scp[is + 2] * (float)q2;
+                y[l + 64] = d * (float)scp[is + 4] * (float)q3;
+                y[l + 96] = d * (float)scp[is + 6] * (float)q4;
+            }
+        }
+        p += 210;
+    }
+}
+
+static const int8_t kvalues_iq4nl[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
+
+void gzla_dequant_iq4_nl_row(const void *src, float *dst, uint32_t K) {
+    const uint8_t *p = (const uint8_t *)src;
+    uint32_t nb = K / 32;
+    for (uint32_t b = 0; b < nb; b++) {
+        uint16_t dh; memcpy(&dh, p, 2);
+        float d = gzla_fp16_to_f32(dh);
+        const uint8_t *qs = p + 2;
+        float *out = dst + b * 32;
+        for (int i = 0; i < 16; i++) {
+            out[i]      = d * (float)kvalues_iq4nl[qs[i] & 0x0Fu];
+            out[i + 16] = d * (float)kvalues_iq4nl[qs[i] >> 4];
+        }
+        p += 18;
+    }
+}
+
+int gzla_dequant_row(uint32_t type, const void *src, float *dst, uint32_t K) {
+    switch (type) {
+        case GGML_TYPE_F32:    memcpy(dst, src, (size_t)K * sizeof(float)); return 0;
+        case GGML_TYPE_F16:    gzla_dequant_f16((const uint16_t *)src, dst, K); return 0;
+        case GGML_TYPE_BF16:   gzla_dequant_bf16((const uint16_t *)src, dst, K); return 0;
+        case GGML_TYPE_Q4_0:   gzla_dequant_q4_0_row(src, dst, K); return 0;
+        case GGML_TYPE_Q4_1:   gzla_dequant_q4_1_row(src, dst, K); return 0;
+        case GGML_TYPE_Q5_1:   gzla_dequant_q5_1_row(src, dst, K); return 0;
+        case GGML_TYPE_Q8_0:   gzla_dequant_q8_0_row(src, dst, K); return 0;
+        case GGML_TYPE_Q4_K:   gzla_dequant_q4_k_row(src, dst, K); return 0;
+        case GGML_TYPE_Q5_K:   gzla_dequant_q5_k_row(src, dst, K); return 0;
+        case GGML_TYPE_Q6_K:   gzla_dequant_q6_k_row(src, dst, K); return 0;
+        case GGML_TYPE_IQ4_NL: gzla_dequant_iq4_nl_row(src, dst, K); return 0;
+        default: return -1;
     }
 }
 
