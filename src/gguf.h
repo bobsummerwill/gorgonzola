@@ -85,6 +85,9 @@ typedef struct {
     uint32_t              n_vocab;
     char                **vocab_tokens;
     uint32_t             *vocab_lens;
+    int32_t              *tok_ht_ids;
+    uint32_t              tok_ht_mask;
+    uint32_t              max_tok_len;
 } gzla_gguf_t;
 
 int  gzla_gguf_open(const char *path, gzla_gguf_t *g);
@@ -99,6 +102,8 @@ float gzla_bf16_to_f32(uint16_t b);
 void  gzla_dequant_q4_0_row(const void *src, float *dst, uint32_t K);
 /* Dequantize a single Q4_1 row of K elements to F32 */
 void  gzla_dequant_q4_1_row(const void *src, float *dst, uint32_t K);
+/* Dequantize a single Q8_0 row of K elements to F32 */
+void  gzla_dequant_q8_0_row(const void *src, float *dst, uint32_t K);
 /* Dequantize F16/BF16 array to F32 */
 void  gzla_dequant_f16(const uint16_t *src, float *dst, size_t n);
 void  gzla_dequant_bf16(const uint16_t *src, float *dst, size_t n);

@@ -6,7 +6,8 @@
 #include "kfd.h"
 
 #define Q4_MAX_LAYERS  64
-#define Q4_BATCH_MAX   256
+#define Q4_BATCH_MAX   640
+#define Q4_MTP_MAX_DRAFT 8
 
 typedef struct {
     gzla_kfd_buf_t buf;
@@ -64,9 +65,102 @@ typedef struct {
     gzla_kfd_buf_t gdn_conv_state;  /* [8192 * 3] F32 */
     gzla_kfd_buf_t gdn_ssm_state;   /* [32 * 128 * 128] F32 */
     gzla_kfd_buf_t ple_conv_state;  /* [8192 * 9] F32 (only if is_ple) */
-    gzla_kfd_buf_t k_cache;         /* [max_ctx * 2 * 256] F32 (only if !is_linear) */
-    gzla_kfd_buf_t v_cache;         /* [max_ctx * 2 * 256] F32 (only if !is_linear) */
+    gzla_kfd_buf_t k_cache;         /* [max_ctx * 2 * 256] F16 (only if !is_linear) */
+    gzla_kfd_buf_t v_cache;         /* [max_ctx * 2 * 256] F16 (only if !is_linear) */
 } gzla_qwen4_layer_t;
+
+/* ======================================================================
+ * Native MTP (Multi-Token Prediction) Speculative Decoding Structures
+ * ====================================================================== */
+
+typedef enum {
+    GZLA_MTP_SCHEMA_UNKNOWN = 0,
+    GZLA_MTP_SCHEMA_PREFIXED,    /* mtp.* / mtp.blk.0.* (Qwen3.5/Qwen4 standalone MTP GGUF) */
+    GZLA_MTP_SCHEMA_BLK_NEXT,    /* blk.<N_LAYER>.* (merged or standalone qwen4exp MTP GGUF) */
+    GZLA_MTP_SCHEMA_BLK0,        /* blk.0.* (standalone 1-layer MTP GGUF) */
+} gzla_mtp_schema_t;
+
+typedef struct {
+    gzla_mtp_schema_t schema;
+    int32_t  blk_idx;            /* -1 if none, else block index (e.g. 0, 40, 48) */
+    uint32_t n_tensors;
+    uint32_t n_q8_0;
+    uint32_t n_q4_0;
+    uint32_t n_f32;
+    uint32_t n_f16_bf16;
+    uint32_t n_other;
+    size_t   total_bytes;
+    bool     has_eh_proj;        /* fusion projection [2*D, D] */
+    bool     has_enorm;          /* token embedding pre-FC RMSNorm */
+    bool     has_hnorm;          /* hidden state pre-FC RMSNorm */
+    bool     hnorm_is_hc;        /* true if hnorm has 4*D elements (HC streams) */
+    bool     has_final_norm;     /* post-layer RMSNorm before shared LM head */
+    bool     has_hc_head;        /* nextn.hc_head_{norm,down,up} present */
+    bool     has_attn;           /* QSA full attention weights */
+    bool     has_moe;            /* MoE router + experts weights */
+    bool     has_hc;             /* hyper-connection weights (if present) */
+    char     blk_prefix[64];     /* e.g. "blk.40.", "blk.48.", "mtp.blk.0.", "blk.0." */
+    char     eh_proj_name[128];
+    char     enorm_name[128];
+    char     hnorm_name[128];
+    char     final_norm_name[128];
+} gzla_mtp_info_t;
+
+typedef struct {
+    uint64_t total_steps;
+    uint64_t total_drafted;
+    uint64_t total_accepted;
+    uint64_t total_emitted;      /* total_accepted + total_steps (bonus token per step) */
+    uint64_t total_rollbacks;    /* steps with n_acc < actual_k requiring GDN/PLE restore */
+} gzla_mtp_stats_t;
+
+typedef struct {
+    bool               loaded;
+    uint32_t           n_draft;         /* K draft tokens per speculative step (default 3) */
+    uint32_t           kv_pos;          /* MTP QSA KV cache write position */
+    bool               hnorm_is_hc;     /* true if hnorm operates on 4*D HC hidden state */
+    bool               has_hc_head;     /* true if nextn.hc_head_{norm,down,up} loaded */
+    bool               has_attn_norm;   /* non-HC pre-attn RMSNorm */
+    bool               has_ffn_norm;    /* non-HC pre-ffn RMSNorm */
+    gzla_gguf_t        gguf;
+    gzla_mtp_info_t    info;
+    gzla_gpu_weight_t  enorm;
+    gzla_gpu_weight_t  hnorm;
+    gzla_gpu_weight_t  eh_proj;         /* [2*D -> D] */
+    gzla_gpu_weight_t  final_norm;
+    gzla_gpu_weight_t  hc_head_norm;
+    gzla_gpu_weight_t  hc_head_down;
+    gzla_gpu_weight_t  hc_head_up;
+    gzla_gpu_weight_t  attn_norm;
+    gzla_gpu_weight_t  ffn_norm;
+    gzla_qwen4_layer_t layer;           /* 1 full-attention + MoE draft layer + KV cache */
+    gzla_kfd_buf_t     b_hidden_in;     /* [D] base pre-LM-head hidden state */
+    gzla_kfd_buf_t     b_hidden_hc;     /* [4*D] base 4-stream HC hidden state */
+    gzla_kfd_buf_t     b_tok_emb;       /* [D] MTP draft token embedding */
+    gzla_kfd_buf_t     b_e_norm;        /* [D] */
+    gzla_kfd_buf_t     b_h_norm;        /* [4*D] */
+    gzla_kfd_buf_t     b_concat_eh;     /* [2*D] [RMSNorm(e), RMSNorm(h)] */
+    gzla_kfd_buf_t     b_verify_argmax; /* [Q4_MTP_MAX_DRAFT + 1] int32 (host-visible uncached) */
+    gzla_kfd_buf_t     gdn_conv_ckpt[Q4_MAX_LAYERS]; /* [(K+1) * 8192 * 3] F32 */
+    gzla_kfd_buf_t     gdn_ssm_ckpt[Q4_MAX_LAYERS];  /* [(K+1) * 32 * 128 * 128] F32 */
+    gzla_kfd_buf_t     ple_conv_ckpt;                /* [(K+1) * 8192 * 9] F32 */
+    gzla_mtp_stats_t   stats;
+} gzla_mtp_t;
+
+/* Host-testable view for GDN + PLE checkpoint capture & rollback */
+typedef struct {
+    void    *gdn_conv[Q4_MAX_LAYERS];
+    void    *gdn_ssm[Q4_MAX_LAYERS];
+    void    *ple_conv;
+    void    *gdn_conv_ckpt[Q4_MAX_LAYERS];
+    void    *gdn_ssm_ckpt[Q4_MAX_LAYERS];
+    void    *ple_conv_ckpt;
+    size_t   gdn_conv_bytes;
+    size_t   gdn_ssm_bytes;
+    size_t   ple_conv_bytes;
+    uint32_t n_layer;
+    uint32_t max_steps;
+} gzla_mtp_state_view_t;
 
 typedef struct {
     gzla_kfd_t           kfd;
@@ -99,6 +193,9 @@ typedef struct {
     gzla_kernel_t k_pf_moe_dn_q4a;
     gzla_kernel_t k_pf_swiglu;
     gzla_kernel_t k_pf_moe_comb;
+    gzla_kernel_t k_pf_ple_conv_ckpt;
+    gzla_kernel_t k_pf_gdn_conv_ckpt;
+    gzla_kernel_t k_pf_gdn_rec_ckpt;
     gzla_kernel_t k_gemv_q4_scaled;
     gzla_kernel_t k_gemv_q4_smallm;
     gzla_kernel_t k_gemv_q4_k256;
@@ -134,6 +231,12 @@ typedef struct {
     gzla_kernel_t k_ple_gate;
     gzla_kernel_t k_ple_conv;
     gzla_kernel_t k_swiglu;
+    gzla_kernel_t k_moe_gate_up_f32;
+    gzla_kernel_t k_moe_down_red_f32;
+    gzla_kernel_t k_mtp_concat_eh;
+    gzla_kernel_t k_mtp_broadcast_hc;
+    gzla_kernel_t k_vec_add_inplace;
+    gzla_kernel_t k_buf_copy;
 
     /* Host-mmap'd embedding tables (zero GPU copy) */
     const gzla_gguf_tensor_t *t_tok_embd;
@@ -189,7 +292,7 @@ typedef struct {
     gzla_kfd_buf_t b_arg_idx;    /* [128] */
     gzla_kfd_buf_t b_arg_out;    /* [1] int32 */
 
-    /* Batched WMMA prefill scratch buffers (Q4_BATCH_MAX = 64, ~25 MB total) */
+    /* Batched WMMA prefill scratch buffers (Q4_BATCH_MAX = 640: 10x64 GEMM tiles, 80=2x40 CU attn WGs) */
     gzla_kfd_buf_t pb_res_hc;    /* [B, 8192] */
     gzla_kfd_buf_t pb_xn;        /* [B, 8192] */
     gzla_kfd_buf_t pb_lo_inj;    /* [B, 260] */
@@ -231,11 +334,59 @@ typedef struct {
     /* Token history for PLE n-gram hashing */
     int32_t *tok_hist;
     uint32_t tok_pos;
+
+    /* Optional native MTP speculative decoding state */
+    gzla_mtp_t mtp;
 } gzla_qwen4_t;
 
 int  gzla_qwen4_load(gzla_qwen4_t *m, const char *gguf_path, const char *kernel_dir, uint32_t max_ctx);
 void gzla_qwen4_free(gzla_qwen4_t *m);
 void gzla_qwen4_reset(gzla_qwen4_t *m);
+
+/* Native MTP speculative decoding lifecycle & execution */
+int  gzla_qwen4_mtp_load(gzla_qwen4_t *m, const char *mtp_gguf_path, uint32_t n_draft);
+void gzla_qwen4_mtp_free(gzla_qwen4_t *m);
+void gzla_qwen4_mtp_reset(gzla_qwen4_t *m);
+
+/* Run one full speculative step (K autoregressive MTP drafts + batched K+1 verify + GDN/PLE rollback).
+ * cur_tok: last emitted token (not yet fed to base model).
+ * out_toks[0..n_draft]: receives accepted draft tokens + 1 bonus/correction token.
+ * Returns n_emit in [1 .. n_draft+1], or -1 on error. */
+int  gzla_qwen4_mtp_step(gzla_qwen4_t *m, int32_t cur_tok, int32_t *out_toks, int *n_accepted_out);
+
+/* Pure host helpers for MTP compatibility validation & GDN/PLE checkpoint/rollback (unit-testable) */
+int  gzla_mtp_validate_compat(const gzla_qwen4_hparams_t *base_hp, const gzla_qwen4_hparams_t *mtp_hp,
+                              const gzla_mtp_info_t *info, char *err_buf, size_t err_cap);
+void gzla_mtp_ckpt_capture_host(const gzla_mtp_state_view_t *v, uint32_t step);
+int  gzla_mtp_ckpt_restore_host(const gzla_mtp_state_view_t *v, uint32_t step);
+
+/* Inspect an MTP GGUF file without requiring /dev/kfd (prints tensor inventory if verbose). */
+int gzla_mtp_inspect_gguf(const char *mtp_gguf_path, gzla_mtp_info_t *info, bool verbose);
+
+/* Exact greedy speculative verifier:
+ *   draft_toks[0..n_draft-1]: K proposed tokens from MTP
+ *   target_argmax[0..n_draft]: K+1 argmax tokens from base verify pass (pos 0..K)
+ *   out_toks[0..n_draft]: receives accepted prefix + 1 bonus/correction token
+ * Returns number of emitted tokens in [1 .. n_draft+1] and sets *n_accepted_out in [0..n_draft]. */
+int gzla_mtp_verify_greedy(const int32_t *draft_toks, const int32_t *target_argmax,
+                           int n_draft, int32_t *out_toks, int *n_accepted_out);
+
+/* Exact lossless Leviathan-et-al. stochastic rejection-sampling verifier:
+ *   draft_toks[0..n_draft-1]: K proposed tokens
+ *   draft_probs[0..n_draft-1]: pointer to draft probability distribution [vocab_size] at each step
+ *   target_probs[0..n_draft]: pointer to target probability distribution [vocab_size] at each step
+ *   u_rand[0..n_draft]: uniform random values in [0, 1) for acceptance checks + residual/bonus draw
+ *   out_toks[0..n_draft]: receives accepted prefix + 1 exact corrected/bonus token
+ * Returns number of emitted tokens in [1 .. n_draft+1] and sets *n_accepted_out in [0..n_draft]. */
+int gzla_mtp_verify_rejection(const int32_t *draft_toks,
+                              const float *const *draft_probs,
+                              const float *const *target_probs,
+                              uint32_t vocab_size,
+                              int n_draft,
+                              const float *u_rand,
+                              float u_bonus,
+                              int32_t *out_toks,
+                              int *n_accepted_out);
 
 /* Run 1 token through all 40 layers + LM head; returns logits pointer (vocab_size floats) */
 const float *gzla_qwen4_forward(gzla_qwen4_t *m, int32_t token_id, bool compute_logits);

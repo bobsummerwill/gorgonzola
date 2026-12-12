@@ -1253,8 +1253,8 @@ kernel void qsa_qk_norm_rope_kv(global const float *restrict q_full,
                                 global const float *restrict sin_tab,
                                 global float *restrict q_out,
                                 global float *restrict gate_out,
-                                global float *restrict k_cache,
-                                global float *restrict v_cache,
+                                global half *restrict k_cache,
+                                global half *restrict v_cache,
                                 unsigned int n_head,
                                 unsigned int n_kv_head,
                                 unsigned int head_dim,
@@ -1299,14 +1299,14 @@ kernel void qsa_qk_norm_rope_kv(global const float *restrict q_full,
         global const float *ks = k_in + (unsigned long)kvh * head_dim;
         global const float *vs = v_in + (unsigned long)kvh * head_dim;
         unsigned long kv_off = ((unsigned long)pos * n_kv_head + kvh) * head_dim;
-        global float *kd = k_cache + kv_off;
-        global float *vd = v_cache + kv_off;
+        global half *kd = k_cache + kv_off;
+        global half *vd = v_cache + kv_off;
 
         float ss = 0.0f;
         for (unsigned int i = lane; i < head_dim; i += 32u) {
             float v = ks[i];
             ss = fma(v, v, ss);
-            vd[i] = vs[i];
+            vd[i] = (half)vs[i];
         }
         ss = wave32_sum(ss);
         float inv_rms = __builtin_amdgcn_rsqf(ss / (float)head_dim + eps);
@@ -1316,11 +1316,11 @@ kernel void qsa_qk_norm_rope_kv(global const float *restrict q_full,
             float x1 = ks[lane + half_rot] * inv_rms * k_norm[lane + half_rot];
             float c  = cos_tab[lane];
             float s  = sin_tab[lane];
-            kd[lane]            = x0 * c - x1 * s;
-            kd[lane + half_rot] = x0 * s + x1 * c;
+            kd[lane]            = (half)(x0 * c - x1 * s);
+            kd[lane + half_rot] = (half)(x0 * s + x1 * c);
         }
         for (unsigned int i = n_rot + lane; i < head_dim; i += 32u) {
-            kd[i] = ks[i] * inv_rms * k_norm[i];
+            kd[i] = (half)(ks[i] * inv_rms * k_norm[i]);
         }
     }
 }
@@ -1330,8 +1330,8 @@ kernel void qsa_qk_norm_rope_kv(global const float *restrict q_full,
  * Grid: grid_x = n_head * 256, wg_x = 256 */
 kernel void qsa_gqa_attn_gated(global const float *restrict q,
                                global const float *restrict gate,
-                               global const float *restrict k_cache,
-                               global const float *restrict v_cache,
+                               global const half *restrict k_cache,
+                               global const half *restrict v_cache,
                                global float *restrict out,
                                unsigned int n_head,
                                unsigned int n_kv_head,
@@ -1362,12 +1362,12 @@ kernel void qsa_gqa_attn_gated(global const float *restrict q,
     float l_sum = 0.0f;
     for (unsigned int t = wave_id; t < seq_len; t += 8u) {
         unsigned long kv_off = ((unsigned long)t * n_kv_head + kvh) * head_dim;
-        global const float *kt = k_cache + kv_off;
-        global const float *vt = v_cache + kv_off;
+        global const half *kt = k_cache + kv_off;
+        global const half *vt = v_cache + kv_off;
         float dot = 0.0f;
         #pragma unroll
         for (unsigned int k = 0; k < 8u; k++) {
-            dot = fma(qv[k], kt[lane + k * 32u], dot);
+            dot = fma(qv[k], (float)kt[lane + k * 32u], dot);
         }
         float score = wave32_sum(dot) * inv_sqrt_d;
         float m_new = (score > m_max) ? score : m_max;
@@ -1376,7 +1376,7 @@ kernel void qsa_gqa_attn_gated(global const float *restrict q,
         l_sum = l_sum * alpha + p;
         #pragma unroll
         for (unsigned int k = 0; k < 8u; k++) {
-            acc[k] = fma(p, vt[lane + k * 32u], acc[k] * alpha);
+            acc[k] = fma(p, (float)vt[lane + k * 32u], acc[k] * alpha);
         }
         m_max = m_new;
     }
@@ -1476,4 +1476,138 @@ kernel void ple_dilated_conv_add(global const float *restrict normed,
     for (int i = 0; i < 8; i++) st[i] = st[i + 1];
     st[8] = x;
     res_hc[ch] += gated[ch] + fast_silu(y);
+}
+
+/* ======================================================================
+ * 20. Native MTP Speculative Decoding & F32 MoE Helpers (0 LDS, 0 scratch)
+ * ====================================================================== */
+
+/* 20a. F32 MoE Gate + Up + SwiGLU (for Q8_0-dequantized MTP experts, 8 rows/WG, wg_x=128, grid_y=top_k) */
+kernel void moe_gate_up_swiglu_f32(global const float4 *restrict w_gate_exps,
+                                   global const float4 *restrict w_up_exps,
+                                   global const float4 *restrict x,
+                                   global const unsigned int *restrict exp_ids,
+                                   global float *restrict act_out,
+                                   unsigned int F,
+                                   unsigned int K) {
+    unsigned int tid     = __builtin_amdgcn_workitem_id_x();
+    unsigned int wave_id = tid >> 5;
+    unsigned int lane    = tid & 31u;
+    unsigned int row0    = (__builtin_amdgcn_workgroup_id_x() * 4u + wave_id) * 2u;
+    unsigned int k_idx   = __builtin_amdgcn_workgroup_id_y();
+    if (row0 >= F) return;
+    unsigned int valid1  = (row0 + 1u < F);
+
+    unsigned int e  = exp_ids[k_idx];
+    unsigned int k4 = K >> 2;
+    unsigned long exp_stride = (unsigned long)F * k4;
+    global const float4 *rg0 = w_gate_exps + (unsigned long)e * exp_stride + (unsigned long)row0 * k4;
+    global const float4 *ru0 = w_up_exps   + (unsigned long)e * exp_stride + (unsigned long)row0 * k4;
+    global const float4 *rg1 = rg0 + (valid1 ? (unsigned long)k4 : 0ul);
+    global const float4 *ru1 = ru0 + (valid1 ? (unsigned long)k4 : 0ul);
+
+    float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
+    for (unsigned int i = lane; i < k4; i += 32u) {
+        float4 xv = x[i];
+        float4 g0 = rg0[i];
+        float4 u0 = ru0[i];
+        ag0 = fma(g0.x, xv.x, fma(g0.y, xv.y, fma(g0.z, xv.z, fma(g0.w, xv.w, ag0))));
+        au0 = fma(u0.x, xv.x, fma(u0.y, xv.y, fma(u0.z, xv.z, fma(u0.w, xv.w, au0))));
+        if (valid1) {
+            float4 g1 = rg1[i];
+            float4 u1 = ru1[i];
+            ag1 = fma(g1.x, xv.x, fma(g1.y, xv.y, fma(g1.z, xv.z, fma(g1.w, xv.w, ag1))));
+            au1 = fma(u1.x, xv.x, fma(u1.y, xv.y, fma(u1.z, xv.z, fma(u1.w, xv.w, au1))));
+        }
+    }
+    float tg0 = wave32_sum(ag0);
+    float tu0 = wave32_sum(au0);
+    if (lane == 0u) act_out[(unsigned long)k_idx * F + row0] = fast_silu(tg0) * tu0;
+    if (valid1) {
+        float tg1 = wave32_sum(ag1);
+        float tu1 = wave32_sum(au1);
+        if (lane == 0u) act_out[(unsigned long)k_idx * F + row0 + 1u] = fast_silu(tg1) * tu1;
+    }
+}
+
+/* 20b. F32 MoE Down + Weighted Sum + Shared Expert Add (4 rows/WG, wg_x=128) */
+kernel void moe_down_reduce_f32(global const float4 *restrict w_down_exps,
+                                global const float4 *restrict act_exps,
+                                global const unsigned int *restrict exp_ids,
+                                global const float *restrict exp_weights,
+                                global const float *restrict sh_down,
+                                global const float *restrict sh_gate,
+                                global float *restrict out,
+                                unsigned int D,
+                                unsigned int F,
+                                unsigned int top_k) {
+    unsigned int tid     = __builtin_amdgcn_workitem_id_x();
+    unsigned int wave_id = tid >> 5;
+    unsigned int lane    = tid & 31u;
+    unsigned int row     = __builtin_amdgcn_workgroup_id_x() * 4u + wave_id;
+    if (row >= D) return;
+
+    unsigned int f4 = F >> 2;
+    unsigned long exp_stride = (unsigned long)D * f4;
+    float total = 0.0f;
+    for (unsigned int k = 0; k < top_k; k++) {
+        unsigned int e = exp_ids[k];
+        float ew = exp_weights[k];
+        global const float4 *rp = w_down_exps + (unsigned long)e * exp_stride + (unsigned long)row * f4;
+        global const float4 *xp = act_exps + (unsigned long)k * f4;
+        float acc = 0.0f;
+        for (unsigned int i = lane; i < f4; i += 32u) {
+            float4 wv = rp[i];
+            float4 xv = xp[i];
+            acc = fma(wv.x, xv.x, fma(wv.y, xv.y, fma(wv.z, xv.z, fma(wv.w, xv.w, acc))));
+        }
+        total = fma(ew, wave32_sum(acc), total);
+    }
+    if (lane == 0u) {
+        out[row] = fma(sh_gate[0], sh_down[row], total);
+    }
+}
+
+/* 20c. MTP concat [e_norm(D), h_norm(D or mean-over-4-HC)] -> out_2d[2*D] (grid_x=D, wg_x=256) */
+kernel void mtp_concat_eh(global const float *restrict e_norm,
+                          global const float *restrict h_norm,
+                          global float *restrict out_2d,
+                          unsigned int D,
+                          unsigned int h_is_hc) {
+    unsigned int i = __builtin_amdgcn_workgroup_id_x() * 256u + __builtin_amdgcn_workitem_id_x();
+    if (i >= D) return;
+    out_2d[i] = e_norm[i];
+    float hv;
+    if (h_is_hc != 0u) {
+        hv = 0.25f * ((h_norm[i] + h_norm[D + i]) + (h_norm[2u * D + i] + h_norm[3u * D + i]));
+    } else {
+        hv = h_norm[i];
+    }
+    out_2d[D + i] = hv;
+}
+
+/* 20d. Broadcast [D] -> [hc_count * D] (grid_x = hc_count * D, wg_x = 256) */
+kernel void mtp_broadcast_hc(global const float *restrict src_d,
+                             global float *restrict dst_hc,
+                             unsigned int D,
+                             unsigned int hc_count) {
+    unsigned int idx = __builtin_amdgcn_workgroup_id_x() * 256u + __builtin_amdgcn_workitem_id_x();
+    if (idx >= hc_count * D) return;
+    dst_hc[idx] = src_d[idx % D];
+}
+
+/* 20e. In-place vector add: dst[i] += src[i] (grid_x = N, wg_x = 256) */
+kernel void vec_add_inplace_f32(global float *restrict dst,
+                                global const float *restrict src,
+                                unsigned int N) {
+    unsigned int idx = __builtin_amdgcn_workgroup_id_x() * 256u + __builtin_amdgcn_workitem_id_x();
+    if (idx < N) dst[idx] += src[idx];
+}
+
+/* 20f. Coalesced GPU float copy for GDN/PLE state rollback & hidden capture (grid_x = N, wg_x = 256) */
+kernel void buf_copy_f32(global float *restrict dst,
+                         global const float *restrict src,
+                         unsigned int N) {
+    unsigned int idx = __builtin_amdgcn_workgroup_id_x() * 256u + __builtin_amdgcn_workitem_id_x();
+    if (idx < N) dst[idx] = src[idx];
 }

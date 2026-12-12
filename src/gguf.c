@@ -332,6 +332,33 @@ int gzla_gguf_open(const char *path, gzla_gguf_t *g) {
     for (uint32_t i = 0; i < g->n_tensors; i++) {
         g->tensors[i].data = (const uint8_t *)g->map_base + g->data_start + g->tensors[i].offset;
     }
+    /* Build O(1) open-addressed FNV-1a hash table over vocab tokens */
+    if (g->n_vocab > 0) {
+        uint32_t cap = 1024u;
+        while (cap < g->n_vocab * 2u) cap <<= 1;
+        g->tok_ht_ids = (int32_t *)malloc((size_t)cap * sizeof(int32_t));
+        if (g->tok_ht_ids) {
+            g->tok_ht_mask = cap - 1u;
+            memset(g->tok_ht_ids, 0xFF, (size_t)cap * sizeof(int32_t)); /* -1 */
+            uint32_t max_l = 0;
+            for (uint32_t id = 0; id < g->n_vocab; id++) {
+                uint32_t vl = g->vocab_lens[id];
+                if (vl == 0) continue;
+                if (vl > max_l) max_l = vl;
+                const uint8_t *s = (const uint8_t *)g->vocab_tokens[id];
+                uint64_t h = 14695981039346656037ULL;
+                for (uint32_t k = 0; k < vl; k++) { h ^= s[k]; h *= 1099511628211ULL; }
+                uint32_t slot = (uint32_t)h & g->tok_ht_mask;
+                while (g->tok_ht_ids[slot] >= 0) {
+                    int32_t eid = g->tok_ht_ids[slot];
+                    if (g->vocab_lens[eid] == vl && memcmp(g->vocab_tokens[eid], s, vl) == 0) break;
+                    slot = (slot + 1u) & g->tok_ht_mask;
+                }
+                if (g->tok_ht_ids[slot] < 0) g->tok_ht_ids[slot] = (int32_t)id;
+            }
+            g->max_tok_len = max_l;
+        }
+    }
     return 0;
 }
 
@@ -340,6 +367,7 @@ void gzla_gguf_close(gzla_gguf_t *g) {
     free(g->tensors);
     free(g->vocab_tokens);
     free(g->vocab_lens);
+    free(g->tok_ht_ids);
     if (g->map_base) munmap(g->map_base, g->map_size);
     if (g->fd >= 0) close(g->fd);
     memset(g, 0, sizeof(*g));
@@ -425,6 +453,22 @@ void gzla_dequant_q4_1_row(const void *src, float *dst, uint32_t K) {
             out[i + 16] = (float)(qs[i] >> 4)    * d + m;
         }
         p += 20;
+    }
+}
+
+void gzla_dequant_q8_0_row(const void *src, float *dst, uint32_t K) {
+    const uint8_t *p = (const uint8_t *)src;
+    uint32_t nb = K / 32;
+    for (uint32_t b = 0; b < nb; b++) {
+        uint16_t dh;
+        memcpy(&dh, p, 2);
+        float d = gzla_fp16_to_f32(dh);
+        const int8_t *qs = (const int8_t *)(p + 2);
+        float *out = dst + b * 32;
+        for (int i = 0; i < 32; i++) {
+            out[i] = (float)qs[i] * d;
+        }
+        p += 34;
     }
 }
 
@@ -638,10 +682,21 @@ static void byte_to_gpt2_utf8(uint8_t b, char *buf, size_t *len) {
     }
 }
 
+static int32_t tok_ht_lookup(const gzla_gguf_t *g, const char *s, uint32_t len, uint64_t h) {
+    uint32_t slot = (uint32_t)h & g->tok_ht_mask;
+    while (g->tok_ht_ids[slot] >= 0) {
+        int32_t id = g->tok_ht_ids[slot];
+        if (g->vocab_lens[id] == len && memcmp(g->vocab_tokens[id], s, len) == 0) return id;
+        slot = (slot + 1u) & g->tok_ht_mask;
+    }
+    return -1;
+}
+
 int gzla_gguf_encode_simple(const gzla_gguf_t *g, const char *text, int32_t *out, int max_toks) {
-    /* Convert input text to GPT-2 byte-encoded UTF-8 string, then greedy longest-match */
+    /* Convert input text to GPT-2 byte-encoded UTF-8 string, then O(N) hash-table longest-match */
     size_t tlen = strlen(text);
     char *enc = (char *)malloc(tlen * 2 + 4);
+    if (!enc) return 0;
     size_t elen = 0;
     for (size_t i = 0; i < tlen; i++) {
         size_t n = 0;
@@ -650,15 +705,27 @@ int gzla_gguf_encode_simple(const gzla_gguf_t *g, const char *text, int32_t *out
     }
     int ntok = 0;
     size_t pos = 0;
+    uint32_t max_l = g->max_tok_len ? g->max_tok_len : 128u;
     while (pos < elen && ntok < max_toks) {
         int32_t best_id = -1;
         uint32_t best_len = 0;
-        for (uint32_t id = 0; id < g->n_vocab; id++) {
-            uint32_t vl = g->vocab_lens[id];
-            if (vl > best_len && pos + vl <= elen &&
-                memcmp(enc + pos, g->vocab_tokens[id], vl) == 0) {
-                best_len = vl;
-                best_id = (int32_t)id;
+        if (g->tok_ht_ids) {
+            uint32_t lim = (elen - pos < max_l) ? (uint32_t)(elen - pos) : max_l;
+            uint64_t h = 14695981039346656037ULL;
+            for (uint32_t l = 1; l <= lim; l++) {
+                h ^= (uint8_t)enc[pos + l - 1];
+                h *= 1099511628211ULL;
+                int32_t id = tok_ht_lookup(g, enc + pos, l, h);
+                if (id >= 0) { best_id = id; best_len = l; }
+            }
+        } else {
+            for (uint32_t id = 0; id < g->n_vocab; id++) {
+                uint32_t vl = g->vocab_lens[id];
+                if (vl > best_len && pos + vl <= elen &&
+                    memcmp(enc + pos, g->vocab_tokens[id], vl) == 0) {
+                    best_len = vl;
+                    best_id = (int32_t)id;
+                }
             }
         }
         if (best_id < 0) break;
@@ -671,6 +738,11 @@ int gzla_gguf_encode_simple(const gzla_gguf_t *g, const char *text, int32_t *out
 
 int32_t gzla_gguf_find_token(const gzla_gguf_t *g, const char *piece) {
     size_t len = strlen(piece);
+    if (g->tok_ht_ids && len > 0) {
+        uint64_t h = 14695981039346656037ULL;
+        for (size_t i = 0; i < len; i++) { h ^= (uint8_t)piece[i]; h *= 1099511628211ULL; }
+        return tok_ht_lookup(g, piece, (uint32_t)len, h);
+    }
     for (uint32_t id = 0; id < g->n_vocab; id++) {
         if (g->vocab_lens[id] == len && memcmp(g->vocab_tokens[id], piece, len) == 0) {
             return (int32_t)id;

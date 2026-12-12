@@ -543,6 +543,10 @@ int gzla_kfd_dispatch_ex(gzla_kfd_t *ctx,
                          bool barrier, bool ring_doorbell,
                          gzla_amd_signal_t *sig) {
     if (kernargs_size > ctx->kernarg_cap) return -1;
+    if (private_segment_size > 0) {
+        fprintf(stderr, "[kfd] FATAL: refusing dispatch of kernel with private_segment_size=%u (no scratch backing)\n", private_segment_size);
+        return -1;
+    }
 
     uint64_t idx  = ctx->write_idx++;
     uint32_t slot = (uint32_t)(idx & (ctx->ring_slots - 1));
