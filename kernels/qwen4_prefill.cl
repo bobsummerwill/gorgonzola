@@ -5,6 +5,7 @@
  * GDN recurrence keeps the 2 MB state matrix in VGPRs across the entire chunk T (64x BW cut).
  * MoE experts group tokens by expert ID so each active expert weight is read ONCE per chunk.
  */
+#include "entry.h"
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 
 typedef half  half8  __attribute__((ext_vector_type(8)));
@@ -108,7 +109,7 @@ static __attribute__((always_inline)) half16 load_half16_vec(local const half *p
  * Supports K in {256, 512, 1024, 2048, 4096, 8192}.
  * Grid: grid_x = ceil(M/64)*128, grid_y = ceil(T/64), wg_x = 128
  * ====================================================================== */
-kernel void gemm_q4_batch(global const unsigned char *restrict w_q4,
+GZLA_KERNEL void gemm_q4_batch(global const unsigned char *restrict w_q4,
                           global const float *restrict X,
                           global float *restrict Y,
                           unsigned int M,
@@ -231,7 +232,7 @@ kernel void gemm_q4_batch(global const unsigned char *restrict w_q4,
 /* ======================================================================
  * 2. WMMA Q4_1 Prefill GEMM: Y[T, M] = scale_out * X[T, K] * W_q4a[M, K]^T
  * ====================================================================== */
-kernel void gemm_q4a_batch(global const unsigned char *restrict w_q4a,
+GZLA_KERNEL void gemm_q4a_batch(global const unsigned char *restrict w_q4a,
                            global const float *restrict X,
                            global float *restrict Y,
                            unsigned int M,
@@ -356,7 +357,7 @@ kernel void gemm_q4a_batch(global const unsigned char *restrict w_q4a,
 /* ======================================================================
  * 3. WMMA F32 Prefill GEMM (Router / HC down_inject: arbitrary M, K%64==0)
  * ====================================================================== */
-kernel void gemm_f32_batch(global const float *restrict W,
+GZLA_KERNEL void gemm_f32_batch(global const float *restrict W,
                            global const float *restrict X,
                            global float *restrict Y,
                            unsigned int M,
@@ -466,7 +467,7 @@ static __attribute__((always_inline)) void unpack_q8_0_to_lds(global const unsig
  * 3b. WMMA Q8_0 Prefill GEMM: Y[T, M] = scale_out * X[T, K] * W_q8[M, K]^T
  * Supports any K multiple of 64 (320, 640, 2560, 5120, 6144, 10240).
  * ====================================================================== */
-kernel void gemm_q8_0_batch(global const unsigned char *restrict w_q8,
+GZLA_KERNEL void gemm_q8_0_batch(global const unsigned char *restrict w_q8,
                             global const float *restrict X,
                             global float *restrict Y,
                             unsigned int M,
@@ -567,7 +568,7 @@ kernel void gemm_q8_0_batch(global const unsigned char *restrict w_q8,
 /* ======================================================================
  * 4. Batched Hyper-Connections (grid_y = T)
  * ====================================================================== */
-kernel void hc_rmsnorm_4_batch(global const float *restrict x,
+GZLA_KERNEL void hc_rmsnorm_4_batch(global const float *restrict x,
                                global const float *restrict weight,
                                global float *restrict out,
                                unsigned int D,
@@ -601,7 +602,7 @@ kernel void hc_rmsnorm_4_batch(global const float *restrict x,
 }
 
 /* Extract & SiLU first N=256 elements of each [T, stride_in] row into contiguous [T, 256] */
-kernel void silu_extract_batch(global const float *restrict src,
+GZLA_KERNEL void silu_extract_batch(global const float *restrict src,
                                global float *restrict dst,
                                unsigned int stride_in,
                                unsigned int N) {
@@ -612,7 +613,7 @@ kernel void silu_extract_batch(global const float *restrict src,
     }
 }
 
-kernel void hc_pre_gate_mean_batch(global const float *restrict xn,
+GZLA_KERNEL void hc_pre_gate_mean_batch(global const float *restrict xn,
                                    global const float *restrict gate,
                                    global float *restrict mixed,
                                    unsigned int D) {
@@ -629,7 +630,7 @@ kernel void hc_pre_gate_mean_batch(global const float *restrict xn,
     mixed[(unsigned long)t * D + i] = acc * 0.25f;
 }
 
-kernel void hc_post_combine_batch(global float *restrict res_hc,
+GZLA_KERNEL void hc_post_combine_batch(global float *restrict res_hc,
                                   global const float *restrict block_out,
                                   global const float *restrict lo_inj,
                                   unsigned int D,
@@ -648,7 +649,7 @@ kernel void hc_post_combine_batch(global float *restrict res_hc,
 /* ======================================================================
  * 5. Batched PLE (Layer 1)
  * ====================================================================== */
-kernel void ple_gate_norm_batch(global const float *restrict key,
+GZLA_KERNEL void ple_gate_norm_batch(global const float *restrict key,
                                 global const float *restrict value,
                                 global const float *restrict res_hc,
                                 global const float *restrict norm_key,
@@ -703,7 +704,7 @@ kernel void ple_gate_norm_batch(global const float *restrict key,
     }
 }
 
-kernel void ple_dilated_conv_add_batch(global const float *restrict normed,
+GZLA_KERNEL void ple_dilated_conv_add_batch(global const float *restrict normed,
                                        global const float *restrict gated,
                                        global float *restrict conv_state,
                                        global const float *restrict conv_w,
@@ -730,7 +731,7 @@ kernel void ple_dilated_conv_add_batch(global const float *restrict normed,
 /* ======================================================================
  * 6. Batched Gated DeltaNet (30 layers) — State stays in VGPRs across all T!
  * ====================================================================== */
-kernel void gdn_conv_silu_l2_batch(global const float *restrict qkv_in,
+GZLA_KERNEL void gdn_conv_silu_l2_batch(global const float *restrict qkv_in,
                                    global float *restrict conv_state,
                                    global const float *restrict conv_w,
                                    global float *restrict conv_out,
@@ -789,7 +790,7 @@ kernel void gdn_conv_silu_l2_batch(global const float *restrict qkv_in,
 }
 
 /* State matrix [32, 128, 128] read ONCE, updated in VGPRs for all T tokens, written ONCE */
-kernel void gdn_recurrence_batch(global const float *restrict conv_out,
+GZLA_KERNEL void gdn_recurrence_batch(global const float *restrict conv_out,
                                  global const float *restrict ba,
                                  global const float *restrict ssm_dt,
                                  global const float *restrict ssm_a,
@@ -845,7 +846,7 @@ kernel void gdn_recurrence_batch(global const float *restrict conv_out,
     s_ptr[lane] = sv;
 }
 
-kernel void gdn_gated_rmsnorm_batch(global const float *restrict attn_out,
+GZLA_KERNEL void gdn_gated_rmsnorm_batch(global const float *restrict attn_out,
                                     global const float *restrict qkvz,
                                     global const float *restrict ssm_norm,
                                     global float *restrict final_out,
@@ -876,7 +877,7 @@ kernel void gdn_gated_rmsnorm_batch(global const float *restrict attn_out,
 /* ======================================================================
  * 7. Batched QSA Full Attention (10 layers, grid_y = T)
  * ====================================================================== */
-kernel void qsa_qk_norm_rope_kv_batch(global const float *restrict q_full,
+GZLA_KERNEL void qsa_qk_norm_rope_kv_batch(global const float *restrict q_full,
                                       global const float *restrict k_in,
                                       global const float *restrict v_in,
                                       global const float *restrict q_norm,
@@ -962,7 +963,7 @@ kernel void qsa_qk_norm_rope_kv_batch(global const float *restrict q_full,
  * acc[8] (64 VGPRs) stay 100% in VGPRs with ZERO private scratch and ZERO ds_bpermute for Q.
  * Double-buffered LDS (s_K[2], s_VT[2]) overlaps next-tile DRAM loads with current QK^T + PV.
  * Grid: grid_x = n_kv_head * 512, grid_y = ceil(T/16), wg_x = 512 */
-kernel __attribute__((amdgpu_flat_work_group_size(512, 512)))
+GZLA_KERNEL __attribute__((amdgpu_flat_work_group_size(512, 512)))
 void qsa_gqa_attn_gated_batch(global const float *restrict q,
                                      global const float *restrict gate,
                                      global const half *restrict k_cache,
@@ -1239,7 +1240,7 @@ void qsa_gqa_attn_gated_batch(global const float *restrict q,
 /* ======================================================================
  * 8. Batched MoE Routing, Expert Grouping & Grouped Expert GEMM
  * ====================================================================== */
-kernel void moe_topk_softmax_shexp_batch(global const float *restrict router_logits,
+GZLA_KERNEL void moe_topk_softmax_shexp_batch(global const float *restrict router_logits,
                                          global const float4 *restrict w_shexp,
                                          global const float4 *restrict x,
                                          global unsigned int *restrict exp_ids,
@@ -1285,7 +1286,10 @@ kernel void moe_topk_softmax_shexp_batch(global const float *restrict router_log
     }
     float inv_sum = 1.0f / wave32_sum(lsum);
     #pragma unroll
-    for (unsigned int j = 0; j < 16u; j++) v[j] *= inv_sum;
+    for (unsigned int j = 0; j < 16u; j++) {
+        float prob = v[j] * inv_sum;
+        v[j] = lane + j * 32u < n_expert ? (prob >= 0.0f ? prob : 0.0f) : -2.0f;
+    }
 
     global unsigned int *eid_t = exp_ids + (unsigned long)t * top_k;
     global float        *ew_t  = exp_w   + (unsigned long)t * top_k;
@@ -1328,7 +1332,7 @@ kernel void moe_topk_softmax_shexp_batch(global const float *restrict router_log
 }
 
 /* Group T*8 routed slots by expert ID (1 WG x 256 threads -> runs in ~2 us) */
-kernel void moe_group_experts(global const unsigned int *restrict exp_ids,
+GZLA_KERNEL void moe_group_experts(global const unsigned int *restrict exp_ids,
                               global unsigned int *restrict exp_off,
                               global unsigned int *restrict sorted_slots,
                               unsigned int n_slots,
@@ -1374,7 +1378,7 @@ kernel void moe_group_experts(global const unsigned int *restrict exp_ids,
  * X global loads), computes Gate+Up via v_wmma_f32_16x16x16_f16_w32, fuses SwiGLU in VGPRs,
  * and writes coalesced 16-lane contiguous rows to act_out.
  * Grid: grid_x = ((F+63)/64)*128, grid_y = n_expert (256), wg_x = 128 */
-kernel void moe_gate_up_grouped_q4(global const unsigned char *restrict w_gate_exps,
+GZLA_KERNEL void moe_gate_up_grouped_q4(global const unsigned char *restrict w_gate_exps,
                                    global const unsigned char *restrict w_up_exps,
                                    global const float4 *restrict x,
                                    global const unsigned int *restrict exp_off,
@@ -1530,7 +1534,7 @@ kernel void moe_gate_up_grouped_q4(global const unsigned char *restrict w_gate_e
 
 /* WMMA Grouped MoE Down (Q4_0, K=F=512, 64 rows/WG x up to 32 tokens/pass, wg_x=128).
  * Grid: grid_x = ((D+63)/64)*128, grid_y = n_expert (256), wg_x = 128 */
-kernel void moe_down_grouped_q4(global const unsigned char *restrict w_down_exps,
+GZLA_KERNEL void moe_down_grouped_q4(global const unsigned char *restrict w_down_exps,
                                 global const float4 *restrict act_exps,
                                 global const unsigned int *restrict exp_off,
                                 global const unsigned int *restrict sorted_slots,
@@ -1653,7 +1657,7 @@ kernel void moe_down_grouped_q4(global const unsigned char *restrict w_down_exps
 }
 
 /* WMMA Grouped MoE Down (Q4_1, K=F=512, 64 rows/WG x up to 32 tokens/pass, wg_x=128) for layers 0..4 */
-kernel void moe_down_grouped_q4a(global const unsigned char *restrict w_down_exps,
+GZLA_KERNEL void moe_down_grouped_q4a(global const unsigned char *restrict w_down_exps,
                                  global const float4 *restrict act_exps,
                                  global const unsigned int *restrict exp_off,
                                  global const unsigned int *restrict sorted_slots,
@@ -1778,7 +1782,7 @@ kernel void moe_down_grouped_q4a(global const unsigned char *restrict w_down_exp
 }
 
 /* Shared-expert SwiGLU + MoE weighted-sum combine */
-kernel void swiglu_batch(global const float *restrict gate,
+GZLA_KERNEL void swiglu_batch(global const float *restrict gate,
                          global const float *restrict up,
                          global float *restrict out,
                          unsigned int N) {
@@ -1786,7 +1790,7 @@ kernel void swiglu_batch(global const float *restrict gate,
     if (idx < N) out[idx] = fast_silu(gate[idx]) * up[idx];
 }
 
-kernel void moe_combine_batch(global const float *restrict down_out,
+GZLA_KERNEL void moe_combine_batch(global const float *restrict down_out,
                               global const float *restrict exp_w,
                               global const float *restrict sh_down,
                               global const float *restrict sh_gate,
@@ -1808,7 +1812,7 @@ kernel void moe_combine_batch(global const float *restrict down_out,
  * 9. MTP Verify Checkpoint Kernels (save per-step PLE/GDN state for rollback)
  * ====================================================================== */
 
-kernel void ple_dilated_conv_add_batch_ckpt(global const float *restrict normed,
+GZLA_KERNEL void ple_dilated_conv_add_batch_ckpt(global const float *restrict normed,
                                             global const float *restrict gated,
                                             global float *restrict conv_state,
                                             global const float *restrict conv_w,
@@ -1836,7 +1840,7 @@ kernel void ple_dilated_conv_add_batch_ckpt(global const float *restrict normed,
     st[0]=s0; st[1]=s1; st[2]=s2; st[3]=s3; st[4]=s4; st[5]=s5; st[6]=s6; st[7]=s7; st[8]=s8;
 }
 
-kernel void gdn_conv_silu_l2_batch_ckpt(global const float *restrict qkv_in,
+GZLA_KERNEL void gdn_conv_silu_l2_batch_ckpt(global const float *restrict qkv_in,
                                         global float *restrict conv_state,
                                         global const float *restrict conv_w,
                                         global float *restrict conv_out,
@@ -1899,7 +1903,7 @@ kernel void gdn_conv_silu_l2_batch_ckpt(global const float *restrict qkv_in,
     }
 }
 
-kernel void gdn_recurrence_batch_ckpt(global const float *restrict conv_out,
+GZLA_KERNEL void gdn_recurrence_batch_ckpt(global const float *restrict conv_out,
                                       global const float *restrict ba,
                                       global const float *restrict ssm_dt,
                                       global const float *restrict ssm_a,
@@ -2031,7 +2035,7 @@ static __attribute__((always_inline)) void unpack_q5k_32_to_lds(global const uns
 }
 
 /* 10a. WMMA Grouped MoE Gate+Up+SwiGLU (Q8_0, K%64==0) */
-kernel void moe_gate_up_grouped_q8_0(global const unsigned char *restrict w_gate_exps,
+GZLA_KERNEL void moe_gate_up_grouped_q8_0(global const unsigned char *restrict w_gate_exps,
                                      global const unsigned char *restrict w_up_exps,
                                      global const float4 *restrict x,
                                      global const unsigned int *restrict exp_off,
@@ -2146,7 +2150,7 @@ kernel void moe_gate_up_grouped_q8_0(global const unsigned char *restrict w_gate
 }
 
 /* 10b. WMMA Grouped MoE Gate+Up+SwiGLU (Q4_K, K%256==0) */
-kernel void moe_gate_up_grouped_q4k(global const unsigned char *restrict w_gate_exps,
+GZLA_KERNEL void moe_gate_up_grouped_q4k(global const unsigned char *restrict w_gate_exps,
                                     global const unsigned char *restrict w_up_exps,
                                     global const float4 *restrict x,
                                     global const unsigned int *restrict exp_off,
@@ -2262,7 +2266,7 @@ kernel void moe_gate_up_grouped_q4k(global const unsigned char *restrict w_gate_
 }
 
 /* 10c. WMMA Grouped MoE Gate+Up+SwiGLU (Q5_K, K%256==0) */
-kernel void moe_gate_up_grouped_q5k(global const unsigned char *restrict w_gate_exps,
+GZLA_KERNEL void moe_gate_up_grouped_q5k(global const unsigned char *restrict w_gate_exps,
                                     global const unsigned char *restrict w_up_exps,
                                     global const float4 *restrict x,
                                     global const unsigned int *restrict exp_off,
@@ -2378,7 +2382,7 @@ kernel void moe_gate_up_grouped_q5k(global const unsigned char *restrict w_gate_
 }
 
 /* 10d. WMMA Grouped MoE Down (Q8_0, F%64==0) */
-kernel void moe_down_grouped_q8_0(global const unsigned char *restrict w_down_exps,
+GZLA_KERNEL void moe_down_grouped_q8_0(global const unsigned char *restrict w_down_exps,
                                   global const float4 *restrict act_exps,
                                   global const unsigned int *restrict exp_off,
                                   global const unsigned int *restrict sorted_slots,
@@ -2477,7 +2481,7 @@ kernel void moe_down_grouped_q8_0(global const unsigned char *restrict w_down_ex
 }
 
 /* 10e. WMMA Grouped MoE Down (Q5_1, F%64==0) */
-kernel void moe_down_grouped_q5_1(global const unsigned char *restrict w_down_exps,
+GZLA_KERNEL void moe_down_grouped_q5_1(global const unsigned char *restrict w_down_exps,
                                   global const float4 *restrict act_exps,
                                   global const unsigned int *restrict exp_off,
                                   global const unsigned int *restrict sorted_slots,

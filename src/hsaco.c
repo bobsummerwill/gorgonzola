@@ -8,58 +8,101 @@
 #define EM_AMDGPU 224
 #endif
 
+static bool within(uint64_t off, uint64_t len, uint64_t size) {
+    return off <= size && len <= size - off;
+}
+
+/* Only linked, self-contained gfx1151 HSA code objects (v4 through v6). */
+static bool valid_elf(const uint8_t *elf, size_t size) {
+    if (!elf || size < sizeof(Elf64_Ehdr) || (uintptr_t)elf % _Alignof(Elf64_Ehdr)) return false;
+    const Elf64_Ehdr *e = (const Elf64_Ehdr *)elf;
+    if (memcmp(e->e_ident, ELFMAG, SELFMAG) || e->e_machine != EM_AMDGPU ||
+        e->e_type != ET_DYN || e->e_ident[EI_CLASS] != ELFCLASS64 ||
+        e->e_ident[EI_DATA] != ELFDATA2LSB || e->e_ident[EI_OSABI] != 64 ||
+        e->e_ident[EI_ABIVERSION] < 2 || e->e_ident[EI_ABIVERSION] > 4 ||
+        (e->e_flags & 0xff) != 0x4a || e->e_ehsize != sizeof(*e) ||
+        !e->e_phnum || e->e_phentsize != sizeof(Elf64_Phdr) ||
+        !e->e_shnum || e->e_shentsize != sizeof(Elf64_Shdr) ||
+        e->e_phoff < sizeof(*e) || e->e_phoff % _Alignof(Elf64_Phdr) ||
+        e->e_shoff < sizeof(*e) || e->e_shoff % _Alignof(Elf64_Shdr) ||
+        !within(e->e_phoff, (size_t)e->e_phnum * sizeof(Elf64_Phdr), size) ||
+        !within(e->e_shoff, (size_t)e->e_shnum * sizeof(Elf64_Shdr), size)) return false;
+    const Elf64_Phdr *ph = (const Elf64_Phdr *)(elf + e->e_phoff);
+    uint64_t end = 0;
+    for (unsigned i = 0; i < e->e_phnum; ++i) {
+        const Elf64_Phdr *p = &ph[i];
+        if (!within(p->p_offset, p->p_filesz, size)) return false;
+        if (p->p_type != PT_LOAD) continue;
+        if (p->p_filesz > p->p_memsz || p->p_vaddr < end ||
+            !within(p->p_vaddr, p->p_memsz, UINT64_MAX)) return false;
+        end = p->p_vaddr + p->p_memsz;
+    }
+    const Elf64_Shdr *sh = (const Elf64_Shdr *)(elf + e->e_shoff);
+    for (unsigned i = 0; i < e->e_shnum; ++i) {
+        const Elf64_Shdr *h = &sh[i];
+        if (h->sh_type != SHT_NOBITS && !within(h->sh_offset, h->sh_size, size)) return false;
+        if ((h->sh_type == SHT_REL || h->sh_type == SHT_RELA) && h->sh_size) return false;
+        if (h->sh_type != SHT_SYMTAB && h->sh_type != SHT_DYNSYM) continue;
+        if (h->sh_link >= e->e_shnum || sh[h->sh_link].sh_type != SHT_STRTAB ||
+            h->sh_offset % _Alignof(Elf64_Sym) || h->sh_entsize != sizeof(Elf64_Sym) ||
+            h->sh_size % sizeof(Elf64_Sym)) return false;
+        const Elf64_Shdr *str = &sh[h->sh_link];
+        if (!within(str->sh_offset, str->sh_size, size) || !str->sh_size ||
+            elf[str->sh_offset + str->sh_size - 1] != 0) return false;
+        const Elf64_Sym *sym = (const Elf64_Sym *)(elf + h->sh_offset);
+        for (size_t j = 0; j < h->sh_size / sizeof(*sym); ++j)
+            if (sym[j].st_name >= str->sh_size) return false;
+    }
+    return true;
+}
+
+static const uint8_t *file_backed(const uint8_t *elf, uint64_t va, size_t len, unsigned flags) {
+    const Elf64_Ehdr *e = (const Elf64_Ehdr *)elf;
+    const Elf64_Phdr *ph = (const Elf64_Phdr *)(elf + e->e_phoff);
+    for (unsigned i = 0; i < e->e_phnum; ++i) {
+        const Elf64_Phdr *p = &ph[i];
+        if (p->p_type == PT_LOAD && (p->p_flags & flags) == flags && va >= p->p_vaddr &&
+            within(va - p->p_vaddr, len, p->p_filesz))
+            return elf + p->p_offset + (va - p->p_vaddr);
+    }
+    return NULL;
+}
+
 int gzla_hsaco_find_kd_offset(const uint8_t *elf, size_t elf_size,
                               const char *kernel_name,
                               uint64_t *vaddr_out,
                               uint32_t *group_seg_out,
                               uint32_t *priv_seg_out) {
-    if (elf_size < sizeof(Elf64_Ehdr)) return -1;
+    if (!valid_elf(elf, elf_size)) return -2;
     const Elf64_Ehdr *eh = (const Elf64_Ehdr *)elf;
-    if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 || eh->e_machine != EM_AMDGPU) {
-        return -2;
-    }
-    if (eh->e_shoff == 0 || eh->e_shoff + (size_t)eh->e_shnum * eh->e_shentsize > elf_size) {
-        return -3;
-    }
-
     char kd_name[256];
+    if (!kernel_name || strlen(kernel_name) > sizeof(kd_name) - 4) return -3;
     snprintf(kd_name, sizeof(kd_name), "%s.kd", kernel_name);
-
-    const Elf64_Shdr *shdrs = (const Elf64_Shdr *)(elf + eh->e_shoff);
-    for (uint16_t i = 0; i < eh->e_shnum; i++) {
-        if (shdrs[i].sh_type != SHT_SYMTAB && shdrs[i].sh_type != SHT_DYNSYM) continue;
-        if (shdrs[i].sh_link >= eh->e_shnum) continue;
-        const Elf64_Shdr *str_sh = &shdrs[shdrs[i].sh_link];
-        if (shdrs[i].sh_offset + shdrs[i].sh_size > elf_size) continue;
-        if (str_sh->sh_offset + str_sh->sh_size > elf_size) continue;
-
-        const char *strtab = (const char *)(elf + str_sh->sh_offset);
-        const Elf64_Sym *syms = (const Elf64_Sym *)(elf + shdrs[i].sh_offset);
-        size_t nsyms = shdrs[i].sh_size / sizeof(Elf64_Sym);
-        for (size_t s = 0; s < nsyms; s++) {
-            if (syms[s].st_name >= str_sh->sh_size) continue;
-            const char *nm = strtab + syms[s].st_name;
-            if (strcmp(nm, kd_name) == 0) {
-                uint64_t vaddr = syms[s].st_value;
-                if (vaddr_out) *vaddr_out = vaddr;
-                /* Locate file offset of the 64-byte kernel descriptor via PT_LOAD */
-                const Elf64_Phdr *phdrs = (const Elf64_Phdr *)(elf + eh->e_phoff);
-                for (uint16_t p = 0; p < eh->e_phnum; p++) {
-                    if (phdrs[p].p_type != PT_LOAD) continue;
-                    if (vaddr >= phdrs[p].p_vaddr && vaddr + 16 <= phdrs[p].p_vaddr + phdrs[p].p_filesz) {
-                        size_t foff = (size_t)(phdrs[p].p_offset + (vaddr - phdrs[p].p_vaddr));
-                        if (foff + 16 <= elf_size) {
-                            uint32_t gseg = 0, pseg = 0;
-                            memcpy(&gseg, elf + foff + 0, 4);
-                            memcpy(&pseg, elf + foff + 4, 4);
-                            if (group_seg_out) *group_seg_out = gseg;
-                            if (priv_seg_out)  *priv_seg_out  = pseg;
-                        }
-                        return 0;
-                    }
-                }
-                return 0;
-            }
+    const Elf64_Shdr *sh = (const Elf64_Shdr *)(elf + eh->e_shoff);
+    for (unsigned i = 0; i < eh->e_shnum; ++i) {
+        if (sh[i].sh_type != SHT_SYMTAB && sh[i].sh_type != SHT_DYNSYM) continue;
+        const char *names = (const char *)elf + sh[sh[i].sh_link].sh_offset;
+        const Elf64_Sym *syms = (const Elf64_Sym *)(elf + sh[i].sh_offset);
+        for (size_t s = 0; s < sh[i].sh_size / sizeof(*syms); ++s) {
+            if (strcmp(names + syms[s].st_name, kd_name)) continue;
+            uint64_t va = syms[s].st_value;
+            const uint8_t *kd = file_backed(elf, va, 64, PF_R);
+            if (!kd || va % 64 || syms[s].st_shndx == SHN_UNDEF) return -5;
+            int64_t delta;
+            uint64_t entry;
+            memcpy(&delta, kd + 16, 8);
+            if (__builtin_add_overflow(va, delta, &entry) || entry % 256 ||
+                !file_backed(elf, entry, 4, PF_X)) return -5;
+            uint32_t group, priv, args;
+            memcpy(&group, kd, 4);
+            memcpy(&priv, kd + 4, 4);
+            memcpy(&args, kd + 8, 4);
+            /* Kernel code properties bits 10 (wave32), 11 (dynamic stack). */
+            if (priv || group > 65536 || args > 256 || (kd[57] & 12) != 4) return -6;
+            if (vaddr_out) *vaddr_out = va;
+            if (group_seg_out) *group_seg_out = group;
+            if (priv_seg_out) *priv_seg_out = priv;
+            return 0;
         }
     }
     return -4;
@@ -72,9 +115,9 @@ int gzla_hsaco_load(gzla_kfd_t *kfd, const char *path, gzla_hsaco_t *out) {
         fprintf(stderr, "[hsaco] Cannot open %s\n", path);
         return -1;
     }
-    fseek(f, 0, SEEK_END);
+    if (fseek(f, 0, SEEK_END)) { fclose(f); return -1; }
     long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
+    if (fseek(f, 0, SEEK_SET)) { fclose(f); return -1; }
     if (sz <= (long)sizeof(Elf64_Ehdr)) { fclose(f); return -1; }
 
     uint8_t *elf = (uint8_t *)malloc((size_t)sz);
@@ -83,8 +126,8 @@ int gzla_hsaco_load(gzla_kfd_t *kfd, const char *path, gzla_hsaco_t *out) {
     fclose(f);
 
     const Elf64_Ehdr *eh = (const Elf64_Ehdr *)elf;
-    if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 || eh->e_machine != EM_AMDGPU) {
-        fprintf(stderr, "[hsaco] %s is not an AMDGPU ELF64\n", path);
+    if (!valid_elf(elf, (size_t)sz)) {
+        fprintf(stderr, "[hsaco] %s invalid or incompatible gfx1151 ELF64\n", path);
         free(elf);
         return -2;
     }
@@ -100,6 +143,9 @@ int gzla_hsaco_load(gzla_kfd_t *kfd, const char *path, gzla_hsaco_t *out) {
         free(elf);
         return -3;
     }
+
+    min_va &= ~4095ULL;
+    if (max_va - min_va > SIZE_MAX - 8191u) { free(elf); return -3; }
 
     /* Add a 4 KB trailing guard page so GFX11 SQC instruction prefetch past the last
      * kernel in .text never faults on an unmapped page. */
@@ -118,6 +164,7 @@ int gzla_hsaco_load(gzla_kfd_t *kfd, const char *path, gzla_hsaco_t *out) {
      * reads stale/zero kernel descriptors or shader instructions. */
     gzla_kfd_flush_cpu_cache(out->code_buf.ptr, out->code_buf.size);
 
+    gzla_kfd_mark_cpu_write(kfd);
     out->min_vaddr = min_va;
     out->elf_copy  = elf;
     out->elf_size  = (size_t)sz;

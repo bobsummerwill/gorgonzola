@@ -18,6 +18,7 @@ typedef struct {
 } gzla_stop_list_t;
 
 /* Pure parsing & formatting helpers (exposed for unit testing) */
+int    gzla_server_body_length(const char *headers, size_t limit, size_t *length);
 bool   gzla_server_thinking_disabled(const char *body);
 size_t gzla_server_build_chatml_prompt(const char *body, char *out, size_t cap);
 void   gzla_server_parse_stops(const char *body, gzla_stop_list_t *stops);

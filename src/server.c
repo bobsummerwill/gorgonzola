@@ -14,6 +14,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -29,15 +30,15 @@ static double now_sec(void) {
 static ssize_t send_all(int fd, const void *buf, size_t len) {
     const uint8_t *p = (const uint8_t *)buf;
     size_t sent = 0;
-    while (sent < len) {
+    while (sent < len && !g_stop) {
         ssize_t n = send(fd, p + sent, len - sent, MSG_NOSIGNAL);
         if (n <= 0) {
-            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && errno == EINTR && !g_stop) continue;
             return -1;
         }
         sent += (size_t)n;
     }
-    return (ssize_t)sent;
+    return sent == len ? (ssize_t)sent : -1;
 }
 
 static void send_json(int fd, int status, const char *status_text, const char *body) {
@@ -192,45 +193,71 @@ static const char *json_parse_str(const char *p, char *out, size_t cap) {
 }
 
 static const char *json_skip_str(const char *p) {
-    if (*p != '"') return p;
-    p++;
-    while (*p && *p != '"') {
-        if (*p == '\\' && p[1]) p += 2;
-        else p++;
+    if (*p != '"') return NULL;
+    while (*++p != '"') {
+        if ((unsigned char)*p < 32) return NULL;
+        if (*p != '\\') continue;
+        ++p;
+        if (*p == 'u') {
+            uint32_t cp;
+            if (!parse_hex4(p + 1, &cp)) return NULL;
+            p += 4;
+        } else if (!*p || !strchr("\"\\/bfnrt", *p)) return NULL;
     }
-    if (*p == '"') p++;
+    return p + 1;
+}
+
+static const char *json_value(const char *p, unsigned depth) {
+    if (depth > 64) return NULL;
+    p = json_skip_ws(p);
+    if (*p == '"') return json_skip_str(p);
+    if (*p == '{' || *p == '[') {
+        char close = *p == '{' ? '}' : ']';
+        p = json_skip_ws(p + 1);
+        if (*p == close) return p + 1;
+        for (;;) {
+            if (close == '}') {
+                p = json_skip_str(p);
+                if (!p || *(p = json_skip_ws(p)) != ':') return NULL;
+                ++p;
+            }
+            const char *end = json_value(p, depth + 1);
+            if (!end || end <= p) return NULL;
+            p = json_skip_ws(end);
+            if (*p == close) return p + 1;
+            if (*p != ',') return NULL;
+            p = json_skip_ws(p + 1);
+        }
+    }
+    if (!strncmp(p, "true", 4) || !strncmp(p, "null", 4)) return p + 4;
+    if (!strncmp(p, "false", 5)) return p + 5;
+    if (*p == '-') ++p;
+    if (!isdigit((unsigned char)*p)) return NULL;
+    if (*p == '0') ++p;
+    else while (isdigit((unsigned char)*p)) ++p;
+    if (*p == '.') {
+        ++p;
+        if (!isdigit((unsigned char)*p)) return NULL;
+        while (isdigit((unsigned char)*p)) ++p;
+    }
+    if (*p == 'e' || *p == 'E') {
+        ++p;
+        if (*p == '+' || *p == '-') ++p;
+        if (!isdigit((unsigned char)*p)) return NULL;
+        while (isdigit((unsigned char)*p)) ++p;
+    }
     return p;
 }
 
 static const char *json_skip_value(const char *p) {
-    p = json_skip_ws(p);
-    if (!*p) return p;
-    if (*p == '"') return json_skip_str(p);
-    if (*p == '{' || *p == '[') {
-        char open = *p;
-        char close = (open == '{') ? '}' : ']';
-        int depth = 1;
-        p++;
-        while (*p && depth > 0) {
-            if (*p == '"') {
-                p = json_skip_str(p);
-            } else if (*p == open) {
-                depth++;
-                p++;
-            } else if (*p == close) {
-                depth--;
-                p++;
-            } else {
-                p++;
-            }
-        }
-        return p;
-    }
-    while (*p && *p != ',' && *p != '}' && *p != ']' &&
-           *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
-        p++;
-    }
-    return p;
+    const char *end = json_value(p, 0);
+    return end && end > p && strchr(",}] \t\r\n", *end) ? end : NULL;
+}
+
+static bool valid_request_json(const char *body) {
+    if (!body || *json_skip_ws(body) != '{') return false;
+    const char *end = json_skip_value(body);
+    return end && !*json_skip_ws(end);
 }
 
 /* Find a direct (top-level) key inside the JSON object starting at `json`. */
@@ -247,6 +274,7 @@ static const char *json_find_key_obj(const char *json, const char *key) {
         if (*p != '"') break;
         const char *kstart = p + 1;
         const char *kend = json_skip_str(p);
+        if (!kend) return NULL;
         size_t slen = (kend > kstart && kend[-1] == '"') ? (size_t)(kend - kstart - 1) : 0;
         p = json_skip_ws(kend);
         if (*p != ':') break;
@@ -255,6 +283,7 @@ static const char *json_find_key_obj(const char *json, const char *key) {
             return p;
         }
         p = json_skip_value(p);
+        if (!p) break;
     }
     return NULL;
 }
@@ -272,7 +301,7 @@ static double json_get_num(const char *json, const char *key, double defv) {
     if (!p) return defv;
     char *end = NULL;
     double v = strtod(p, &end);
-    return (end != p) ? v : defv;
+    return (end != p && isfinite(v)) ? v : defv;
 }
 
 /* Parse a reasoning_effort string value: 1 = disabled ("off"/"none"), 0 = enabled, -1 = unset/unknown */
@@ -355,10 +384,9 @@ static size_t parse_message_content(const char *cp, char *out, size_t cap) {
                     json_parse_str_len(tp, out + o, cap - o, &plen);
                     o += plen;
                 }
-                p = json_skip_value(p);
-            } else {
-                p = json_skip_value(p);
             }
+            p = json_skip_value(p);
+            if (!p) return 0;
         }
         out[o] = '\0';
         return o;
@@ -369,7 +397,7 @@ static size_t parse_message_content(const char *cp, char *out, size_t cap) {
 /* Parse OpenAI messages array into ChatML prompt (dynamically sized for 262K-1M+ prompts).
  * Appends <think>\n\n</think>\n\n when reasoning_effort is "off"/"none" (or enable_thinking=false). */
 size_t gzla_server_build_chatml_prompt(const char *body, char *out, size_t cap) {
-    if (!body || !out || cap == 0) return 0;
+    if (!valid_request_json(body) || !out || cap == 0) return 0;
     out[0] = '\0';
     const char *p = json_find_key_obj(body, "messages");
     if (!p || *p != '[') return 0;
@@ -384,8 +412,9 @@ size_t gzla_server_build_chatml_prompt(const char *body, char *out, size_t cap) 
         p = json_skip_ws(p);
         if (!*p || *p == ']') break;
         if (*p == ',') { p++; continue; }
-        if (*p != '{') { p = json_skip_value(p); continue; }
         const char *obj_end = json_skip_value(p);
+        if (!obj_end) { free(content); return 0; }
+        if (*p != '{') { p = obj_end; continue; }
         role[0] = '\0';
         content[0] = '\0';
         const char *rp = json_find_key_obj(p, "role");
@@ -414,7 +443,7 @@ size_t gzla_server_build_chatml_prompt(const char *body, char *out, size_t cap) 
 /* Parse OpenAI "stop" field (either string or array of strings) */
 void gzla_server_parse_stops(const char *body, gzla_stop_list_t *stops) {
     memset(stops, 0, sizeof(*stops));
-    if (!body) return;
+    if (!valid_request_json(body)) return;
     const char *p = json_find_key_obj(body, "stop");
     if (!p) return;
     if (*p == '"') {
@@ -442,6 +471,7 @@ void gzla_server_parse_stops(const char *body, gzla_stop_list_t *stops) {
                 }
             } else {
                 p = json_skip_value(p);
+                if (!p) break;
             }
         }
     }
@@ -610,6 +640,11 @@ static void handle_tokenize(int fd, gzla_qwen4_t *model, const char *body) {
     }
     int n_toks = gzla_gguf_encode_simple(&model->gguf, text, toks, (int)max_toks);
     free(text);
+    if (n_toks <= 0) {
+        free(toks);
+        send_error_json(fd, 400, "Bad Request", "unencodable text", "invalid_request_error");
+        return;
+    }
     char *resp = gzla_server_format_tokens_json(toks, n_toks);
     free(toks);
     if (!resp) {
@@ -654,6 +689,12 @@ static int send_sse_delta(int fd, long now_ts, const char *esc_model, bool is_ch
     return rc;
 }
 
+static void inference_failed(int fd, gzla_qwen4_t *model, bool streaming) {
+    if (!streaming) send_error_json(fd, 500, "Internal Server Error", "inference failed", "server_error");
+    gzla_kfd_fault(&model->kfd, -EIO);
+    g_stop = 1;
+}
+
 static void handle_generate(int fd, gzla_qwen4_t *model, const char *model_id,
                             const char *body, bool is_chat) {
     size_t body_len = strlen(body);
@@ -677,8 +718,9 @@ static void handle_generate(int fd, gzla_qwen4_t *model, const char *model_id,
         }
     }
 
-    int max_tokens = (int)json_get_num(body, "max_tokens", -1);
-    if (max_tokens < 0) max_tokens = (int)json_get_num(body, "max_completion_tokens", 256);
+    double requested = json_get_num(body, "max_tokens", -1);
+    if (requested < 0) requested = json_get_num(body, "max_completion_tokens", 256);
+    int max_tokens = (int)fmin(model->max_ctx, fmax(0, requested));
     if (max_tokens <= 0) max_tokens = 256;
     if ((uint32_t)max_tokens > model->max_ctx) max_tokens = (int)model->max_ctx;
     float temp  = (float)json_get_num(body, "temperature", 0.0);
@@ -717,10 +759,22 @@ static void handle_generate(int fd, gzla_qwen4_t *model, const char *model_id,
     gzla_qwen4_reset(model);
     double t_pf0 = now_sec();
     int32_t next_tok = -1;
-    const float *logits = gzla_qwen4_prefill(model, toks, (uint32_t)n_prompt, true);
+    const float *logits = NULL;
+    for (uint32_t off = 0; off < (uint32_t)n_prompt && !g_stop;) {
+        uint32_t chunk = (uint32_t)n_prompt - off;
+        if (chunk > Q4_BATCH_MAX) chunk = Q4_BATCH_MAX;
+        logits = gzla_qwen4_prefill(model, toks + off, chunk, off + chunk == (uint32_t)n_prompt);
+        if (model->kfd.faulted || model->tok_pos != off + chunk) break;
+        off += chunk;
+    }
     if (logits) next_tok = sample_logits(logits, model->hp.vocab_size, temp, top_p);
     double t_pf = now_sec() - t_pf0;
     free(toks);
+    if (g_stop) return;
+    if (!logits || model->kfd.faulted || next_tok < 0 || (uint32_t)next_tok >= model->hp.vocab_size) {
+        inference_failed(fd, model, false);
+        return;
+    }
 
     long now_ts = (long)time(NULL);
     char esc_model[512];
@@ -728,6 +782,7 @@ static void handle_generate(int fd, gzla_qwen4_t *model, const char *model_id,
 
     size_t out_cap = 65536;
     char *out_buf = (char *)calloc(1, out_cap);
+    if (!out_buf) { send_error_json(fd, 500, "Internal Server Error", "oom", "server_error"); return; }
     size_t out_len = 0;
     char pending[GZLA_MAX_STOP_LEN + 512];
     size_t pend_len = 0;
@@ -741,8 +796,8 @@ static void handle_generate(int fd, gzla_qwen4_t *model, const char *model_id,
     bool hit_stop = false;
     int32_t spec_buf[Q4_MTP_MAX_DRAFT + 1];
     int spec_pos = 0, spec_len = 0;
-    for (int step = 0; step < max_tokens; step++) {
-        if (next_tok < 0 || next_tok == eos ||
+    for (int step = 0; step < max_tokens && !g_stop; step++) {
+        if (next_tok == eos ||
             (im_end >= 0 && next_tok == im_end) ||
             (eot >= 0 && next_tok == eot)) {
             finish_reason = "stop";
@@ -792,14 +847,18 @@ static void handle_generate(int fd, gzla_qwen4_t *model, const char *model_id,
                 size_t ncap = out_cap * 2u;
                 while (out_len + plen + 1 >= ncap) ncap *= 2u;
                 char *nb = (char *)realloc(out_buf, ncap);
-                if (nb) { out_buf = nb; out_cap = ncap; }
+                if (!nb) {
+                    free(out_buf);
+                    send_error_json(fd, 500, "Internal Server Error", "oom", "server_error");
+                    return;
+                }
+                out_buf = nb;
+                out_cap = ncap;
             }
-            if (out_buf && out_len + plen + 1 < out_cap) {
-                memcpy(out_buf + out_len, piece, plen);
-                out_len += plen;
-                out_buf[out_len] = '\0';
-            }
-            if (stops.count > 0 && out_buf) {
+            memcpy(out_buf + out_len, piece, plen);
+            out_len += plen;
+            out_buf[out_len] = '\0';
+            if (stops.count > 0) {
                 size_t scan_back = plen + stops.max_len;
                 size_t scan_off = (out_len > scan_back) ? (out_len - scan_back) : 0;
                 size_t rel_match = 0;
@@ -832,7 +891,13 @@ static void handle_generate(int fd, gzla_qwen4_t *model, const char *model_id,
             const float *dlogits = gzla_qwen4_forward(model, next_tok, true);
             next_tok = dlogits ? sample_logits(dlogits, model->hp.vocab_size, temp, top_p) : -1;
         }
+        if (model->kfd.faulted || next_tok < 0 || (uint32_t)next_tok >= model->hp.vocab_size) {
+            free(out_buf);
+            inference_failed(fd, model, stream);
+            return;
+        }
     }
+    if (g_stop) { free(out_buf); return; }
     (void)hit_stop;
     double t_dec = now_sec() - t_dec0;
     double pf_ms  = t_pf * 1000.0;
@@ -919,7 +984,40 @@ static void handle_generate(int fd, gzla_qwen4_t *model, const char *model_id,
     free(out_buf);
 }
 
+/* Parse only complete header lines. No chunked or ambiguous framing. */
+int gzla_server_body_length(const char *headers, size_t limit, size_t *length) {
+    const char *p = strstr(headers, "\r\n");
+    bool seen = false;
+    *length = 0;
+    if (!p) return 400;
+    for (p += 2; ; ) {
+        const char *end = strstr(p, "\r\n");
+        if (!end) return 400;
+        if (p == end) return 0;
+        const char *colon = memchr(p, ':', (size_t)(end - p));
+        if (!colon || p == colon || isspace((unsigned char)*p) ||
+            isspace((unsigned char)colon[-1])) return 400;
+        if (colon - p == 17 && !strncasecmp(p, "Transfer-Encoding", 17)) return 400;
+        if (colon - p == 14 && !strncasecmp(p, "Content-Length", 14)) {
+            if (seen) return 400;
+            seen = true;
+            p = colon + 1;
+            while (*p == ' ' || *p == '\t') ++p;
+            if (!isdigit((unsigned char)*p)) return 400;
+            while (isdigit((unsigned char)*p)) {
+                unsigned digit = *p++ - '0';
+                if (digit > limit || *length > (limit - digit) / 10) return 413;
+                *length = *length * 10 + digit;
+            }
+            while (*p == ' ' || *p == '\t') ++p;
+            if (p != end) return 400;
+        }
+        p = end + 2;
+    }
+}
+
 int gzla_server_run(gzla_qwen4_t *model, const char *model_id, const char *host, int port) {
+    g_stop = 0;
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_sigint;
@@ -938,7 +1036,11 @@ int gzla_server_run(gzla_qwen4_t *model, const char *model_id, const char *host,
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port = htons((uint16_t)port);
-    if (inet_pton(AF_INET, host, &addr.sin_addr) <= 0) addr.sin_addr.s_addr = INADDR_ANY;
+    if (!host || port < 1 || port > 65535 || inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
+        fprintf(stderr, "[serve] invalid IPv4 bind address or port\n");
+        close(sfd);
+        return -1;
+    }
 
     if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) < 0) { perror("bind"); close(sfd); return -1; }
     if (listen(sfd, 16) < 0) { perror("listen"); close(sfd); return -1; }
@@ -955,49 +1057,65 @@ int gzla_server_run(gzla_qwen4_t *model, const char *model_id, const char *host,
     char esc_model[512];
     json_escape(model_id, strlen(model_id), esc_model, sizeof(esc_model));
 
-    while (!g_stop) {
+    while (!g_stop && !model->kfd.faulted) {
         int cfd = accept(sfd, NULL, NULL);
         if (cfd < 0) {
             if (errno == EINTR) continue;
             break;
         }
+        struct timeval timeout = { .tv_sec = 15 };
+        if (setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ||
+            setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout))) {
+            perror("socket timeout");
+            close(cfd);
+            continue;
+        }
         size_t total = 0, hdr_end = 0, content_len = 0;
-        while (total + 1 < req_max) {
-            if (total + 1 >= req_cap) {
-                size_t ncap = req_cap * 2;
-                if (ncap > req_max) ncap = req_max;
-                char *nreq = (char *)realloc(req, ncap);
-                if (!nreq) break;
-                req = nreq;
-                req_cap = ncap;
-            }
-            ssize_t n = recv(cfd, req + total, req_cap - 1 - total, 0);
+        int status = 0;
+        double deadline = now_sec() + 60.0;
+        while (!g_stop && now_sec() < deadline) {
+            size_t want = hdr_end ? hdr_end + content_len : 65536u;
+            if (total >= want) { if (!hdr_end) status = 413; break; }
+            ssize_t n = recv(cfd, req + total, want - total, 0);
+            if (n < 0 && errno == EINTR && !g_stop) continue;
             if (n <= 0) break;
+            if (memchr(req + total, 0, (size_t)n)) { status = 400; break; }
+            size_t search = total > 3 ? total - 3 : 0;
             total += (size_t)n;
             req[total] = '\0';
             if (!hdr_end) {
-                char *sep = strstr(req, "\r\n\r\n");
+                char *sep = strstr(req + search, "\r\n\r\n");
                 if (sep) {
                     hdr_end = (size_t)(sep - req) + 4;
+                    status = gzla_server_body_length(req, req_max - hdr_end - 1, &content_len);
+                    if (status) break;
                     const char *exp100 = strcasestr(req, "Expect: 100-continue");
                     if (exp100 && exp100 < sep) {
                         const char *cont = "HTTP/1.1 100 Continue\r\n\r\n";
                         send_all(cfd, cont, strlen(cont));
                     }
-                    const char *cl = strcasestr(req, "Content-Length:");
-                    if (cl && cl < sep) {
-                        content_len = (size_t)strtoull(cl + 15, NULL, 10);
-                        size_t need = hdr_end + content_len + 1;
-                        if (need > req_cap && need <= req_max) {
-                            char *nreq = (char *)realloc(req, need);
-                            if (nreq) { req = nreq; req_cap = need; }
-                        }
+                    size_t need = hdr_end + content_len + 1;
+                    if (need > req_cap) {
+                        char *nreq = realloc(req, need);
+                        if (!nreq) { status = 500; break; }
+                        req = nreq;
+                        req_cap = need;
                     }
                 }
             }
             if (hdr_end && total >= hdr_end + content_len) break;
         }
-        if (total == 0) { close(cfd); continue; }
+        if (g_stop) { close(cfd); break; }
+        if (status || !hdr_end || total != hdr_end + content_len) {
+            if (status == 413)
+                send_error_json(cfd, 413, "Payload Too Large", "request too large", "invalid_request_error");
+            else if (status == 500)
+                send_error_json(cfd, 500, "Internal Server Error", "oom", "server_error");
+            else
+                send_error_json(cfd, 400, "Bad Request", "invalid or incomplete request", "invalid_request_error");
+            close(cfd);
+            continue;
+        }
 
         char method[16] = {0}, path[256] = {0};
         sscanf(req, "%15s %255s", method, path);
@@ -1005,7 +1123,9 @@ int gzla_server_run(gzla_qwen4_t *model, const char *model_id, const char *host,
         if (qmark) *qmark = '\0';
         const char *body = hdr_end ? (req + hdr_end) : "";
 
-        if (strcmp(method, "OPTIONS") == 0) {
+        if (!strcmp(method, "POST") && !valid_request_json(body)) {
+            send_error_json(cfd, 400, "Bad Request", "malformed JSON", "invalid_request_error");
+        } else if (strcmp(method, "OPTIONS") == 0) {
             const char *opt_resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n";
             send_all(cfd, opt_resp, strlen(opt_resp));
         } else if (strcmp(method, "GET") == 0 && strcmp(path, "/health") == 0) {
@@ -1030,5 +1150,5 @@ int gzla_server_run(gzla_qwen4_t *model, const char *model_id, const char *host,
     }
     free(req);
     close(sfd);
-    return 0;
+    return model->kfd.faulted ? -1 : 0;
 }

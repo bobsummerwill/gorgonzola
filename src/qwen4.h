@@ -11,7 +11,7 @@
 
 typedef struct {
     gzla_kfd_buf_t buf;
-    uint32_t       type; /* GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_F32, GGML_TYPE_Q6_K */
+    uint32_t       type; /* Device layout after native copy, Q4 repack or F32 conversion */
 } gzla_gpu_weight_t;
 
 typedef struct {

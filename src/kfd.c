@@ -60,6 +60,7 @@ int gzla_kfd_discover(gzla_kfd_topo_t *topo_out) {
         char key[128];
         unsigned long long val = 0;
         while (fscanf(pf, "%127s %llu", key, &val) == 2) {
+            if (val > UINT32_MAX) continue;
             if      (strcmp(key, "gfx_target_version") == 0) t.gfx_target_version = (uint32_t)val;
             else if (strcmp(key, "simd_count") == 0)         t.simd_count         = (uint32_t)val;
             else if (strcmp(key, "max_waves_per_simd") == 0) t.max_waves_per_simd = (uint32_t)val;
@@ -96,6 +97,7 @@ int gzla_kfd_discover(gzla_kfd_topo_t *topo_out) {
 
 static int kfd_alloc_raw(gzla_kfd_t *ctx, size_t size, size_t align, uint32_t flags, gzla_kfd_buf_t *out) {
     memset(out, 0, sizeof(*out));
+    if (!size || size > SIZE_MAX - align - 4095) return -EINVAL;
     size = align_up(size, 4096);
     if (align < 4096) align = 4096;
 
@@ -195,6 +197,7 @@ int gzla_kfd_alloc(gzla_kfd_t *ctx, size_t size, bool executable, bool uncached,
 
 int gzla_kfd_alloc_userptr(gzla_kfd_t *ctx, size_t size, gzla_kfd_buf_t *out) {
     memset(out, 0, sizeof(*out));
+    if (!size || size > SIZE_MAX - 4095) return -EINVAL;
     size = align_up(size, 4096);
 
     void *ptr = mmap(NULL, size, PROT_READ | PROT_WRITE,
@@ -252,11 +255,10 @@ int gzla_kfd_alloc_userptr(gzla_kfd_t *ctx, size_t size, gzla_kfd_buf_t *out) {
 
 void gzla_kfd_flush_cpu_cache(const void *ptr, size_t size) {
 #if defined(__x86_64__)
-    const uint8_t *p = (const uint8_t *)ptr;
-    for (size_t off = 0; off < size; off += 64) {
-        __builtin_ia32_clflush(p + off);
-    }
-    __builtin_ia32_sfence();
+    uintptr_t p = (uintptr_t)ptr & ~(uintptr_t)63u;
+    for (; p < (uintptr_t)ptr + size; p += 64u)
+        __builtin_ia32_clflush((const void *)p);
+    __builtin_ia32_mfence();
 #else
     (void)ptr; (void)size;
 #endif
@@ -264,17 +266,22 @@ void gzla_kfd_flush_cpu_cache(const void *ptr, size_t size) {
 
 void gzla_kfd_free(gzla_kfd_t *ctx, gzla_kfd_buf_t *buf) {
     if (!buf || !buf->ptr) return;
+    if (ctx->queue_created && (ctx->faulted || ctx->completed_idx != ctx->write_idx)) return;
     uint32_t dev_id = ctx->topo.gpu_id;
     struct kfd_ioctl_unmap_memory_from_gpu_args umap;
     memset(&umap, 0, sizeof(umap));
     umap.handle               = buf->handle;
     umap.device_ids_array_ptr = (uint64_t)(uintptr_t)&dev_id;
     umap.n_devices            = 1;
-    ioctl(ctx->kfd_fd, AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU, &umap);
+    if (ioctl(ctx->kfd_fd, AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU, &umap) < 0) {
+        perror("AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU");
+        return;
+    }
 
     munmap(buf->ptr, buf->size);
     struct kfd_ioctl_free_memory_of_gpu_args fr = { .handle = buf->handle };
-    ioctl(ctx->kfd_fd, AMDKFD_IOC_FREE_MEMORY_OF_GPU, &fr);
+    if (ioctl(ctx->kfd_fd, AMDKFD_IOC_FREE_MEMORY_OF_GPU, &fr) < 0)
+        perror("AMDKFD_IOC_FREE_MEMORY_OF_GPU");
     memset(buf, 0, sizeof(*buf));
 }
 
@@ -288,6 +295,15 @@ int gzla_kfd_open(gzla_kfd_t *ctx) {
         return -1;
     }
     ctx->arch = gzla_arch_from_gfx_version(ctx->topo.gfx_target_version);
+    uint32_t ctl_stack_size = ctx->topo.ctl_stack_size;
+    uint32_t cwsr_size = ctx->topo.cwsr_size;
+    /* kfd_queue_ctx_save_restore_size includes the control stack in cwsr_size. */
+    if (ctx->topo.gfx_target_version != 110501 || !ctl_stack_size ||
+        cwsr_size <= ctl_stack_size || ((ctl_stack_size | cwsr_size) & 4095u)) {
+        fprintf(stderr, "[kfd] Expected gfx1151 with valid CWSR topology (gfx=%u save=%u stack=%u)\n",
+                ctx->topo.gfx_target_version, cwsr_size, ctl_stack_size);
+        return -EINVAL;
+    }
 
     ctx->kfd_fd = open("/dev/kfd", O_RDWR | O_CLOEXEC);
     if (ctx->kfd_fd < 0) {
@@ -343,17 +359,23 @@ int gzla_kfd_open(gzla_kfd_t *ctx) {
     mp.alternate_policy        = KFD_IOC_CACHE_POLICY_COHERENT;
     mp.alternate_aperture_base = 0x200000ULL;
     mp.alternate_aperture_size = 0x7fffffe00000ULL;
-    ioctl(ctx->kfd_fd, AMDKFD_IOC_SET_MEMORY_POLICY, &mp);
+    if (ioctl(ctx->kfd_fd, AMDKFD_IOC_SET_MEMORY_POLICY, &mp) < 0)
+        perror("AMDKFD_IOC_SET_MEMORY_POLICY (using per-BO flags)");
 
     struct kfd_ioctl_runtime_enable_args re;
     memset(&re, 0, sizeof(re));
     re.mode_mask = KFD_RUNTIME_ENABLE_MODE_ENABLE_MASK;
-    ioctl(ctx->kfd_fd, AMDKFD_IOC_RUNTIME_ENABLE, &re);
+    if (ioctl(ctx->kfd_fd, AMDKFD_IOC_RUNTIME_ENABLE, &re) < 0) {
+        perror("AMDKFD_IOC_RUNTIME_ENABLE");
+        gzla_kfd_close(ctx);
+        return -1;
+    }
 
     struct kfd_ioctl_set_xnack_mode_args xn;
     memset(&xn, 0, sizeof(xn));
     xn.xnack_enabled = 0;
-    ioctl(ctx->kfd_fd, AMDKFD_IOC_SET_XNACK_MODE, &xn);
+    if (ioctl(ctx->kfd_fd, AMDKFD_IOC_SET_XNACK_MODE, &xn) < 0)
+        perror("AMDKFD_IOC_SET_XNACK_MODE (gfx1151 has no XNACK)");
 
     /* Allocate AQL ring buffer (256 KB = 4096 packets; plain coherent GTT on gfx11/MES) */
     ctx->ring_size  = 256 * 1024;
@@ -369,8 +391,11 @@ int gzla_kfd_open(gzla_kfd_t *ctx) {
         return -1;
     }
     memset(ctx->ring_buf.ptr, 0, ctx->ring_size);
+    gzla_aql_dispatch_pkt_t *ring = ctx->ring_buf.ptr;
+    for (uint32_t i = 0; i < ctx->ring_slots; ++i)
+        atomic_init(&ring[i].header_setup, GZLA_HSA_PKT_TYPE_INVALID);
 
-    /* 4 KB control page: wptr (+0x38), rptr (+0x80), signal (+0xC0) */
+    /* 4 KB control page: AMD queue followed by independent user signals. */
     uint32_t ctrl_flags = KFD_IOC_ALLOC_MEM_FLAGS_GTT
                         | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
                         | KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE
@@ -383,9 +408,17 @@ int gzla_kfd_open(gzla_kfd_t *ctx) {
     }
     memset(ctx->ctrl_buf.ptr, 0, ctx->ctrl_buf.size);
     uint8_t *cb       = (uint8_t *)ctx->ctrl_buf.ptr;
-    ctx->wptr         = (volatile uint64_t *)(cb + 0x38);
-    ctx->rptr         = (volatile uint64_t *)(cb + 0x80);
-    ctx->signal       = (gzla_amd_signal_t *)(cb + 0xC0);
+    gzla_amd_queue_t *q = ctx->ctrl_buf.ptr;
+    q->type = 1; /* HSA_QUEUE_TYPE_SINGLE */
+    q->features = 1; /* HSA_QUEUE_FEATURE_KERNEL_DISPATCH */
+    q->base_address = ctx->ring_buf.gpu_va;
+    q->size = ctx->ring_slots;
+    q->read_dispatch_id_field_base_byte_offset = offsetof(gzla_amd_queue_t, read_dispatch_id);
+    q->queue_properties = 1u << 1; /* IS_PTR64 */
+    q->queue_inactive_signal = 0;
+    ctx->wptr         = &q->write_dispatch_id;
+    ctx->rptr         = &q->read_dispatch_id;
+    ctx->signal       = (gzla_amd_signal_t *)(cb + GZLA_SIGNAL_OFFSET);
     ctx->signal->kind  = 1; /* AMD_SIGNAL_KIND_USER */
     ctx->signal->value = 0;
 
@@ -396,13 +429,22 @@ int gzla_kfd_open(gzla_kfd_t *ctx) {
     memset(ctx->kernarg_buf.ptr, 0, ctx->kernarg_buf.size);
     ctx->kernarg_base = ctx->kernarg_buf.ptr;
     ctx->kernarg_cap  = ctx->kernarg_buf.size;
+    if ((size_t)ctx->ring_slots * 256u > ctx->kernarg_cap) {
+        gzla_kfd_close(ctx);
+        return -EINVAL;
+    }
 
-    /* CWSR trap handler (TBA/TMA) required by amdkfd on gfx11 when cwsr_enable=1 */
+    /* Linux amdkfd/cwsr_trap_handler_gfx10.asm (also gfx11), L_NO_NEXT_TRAP:
+     * with cwsr_enable=1 a null second-level TBA can leave a wave HALTed on
+     * a non-trap exception. Terminate instead of stalling or running off the
+     * mapping. This is containment, not exception reporting or recovery. */
     if (kfd_alloc_raw(ctx, 8192, 4096, ring_flags, &ctx->trap_buf) != 0) {
         gzla_kfd_close(ctx);
         return -1;
     }
-    memset(ctx->trap_buf.ptr, 0, 8192);
+    for (size_t i = 0; i < ctx->trap_buf.size / 4; ++i)
+        ((uint32_t *)ctx->trap_buf.ptr)[i] = 0xbfb00000u; /* gfx11 s_endpgm */
+    gzla_kfd_flush_cpu_cache(ctx->trap_buf.ptr, ctx->trap_buf.size);
     struct kfd_ioctl_set_trap_handler_args th;
     memset(&th, 0, sizeof(th));
     th.tba_addr = ctx->trap_buf.gpu_va;
@@ -423,8 +465,6 @@ int gzla_kfd_open(gzla_kfd_t *ctx) {
         gzla_kfd_close(ctx);
         return -1;
     }
-    uint32_t ctl_stack_size = ctx->topo.ctl_stack_size ? ctx->topo.ctl_stack_size : (16 * 1024);
-    uint32_t cwsr_size      = ctx->topo.cwsr_size ? ctx->topo.cwsr_size : (32 * 1024 * 1024);
     /* Allocate 2 MB-aligned anonymous CWSR region (+ctl_stack +debug headroom) and register via SVM */
     size_t cwsr_svm_sz = align_up((size_t)cwsr_size + (size_t)ctl_stack_size + 24576, 4096);
     ctx->cwsr_raw_size = cwsr_svm_sz + 2 * 1024 * 1024;
@@ -475,12 +515,15 @@ int gzla_kfd_open(gzla_kfd_t *ctx) {
     cq.ctx_save_restore_size    = cwsr_size;
     cq.ctl_stack_size           = ctl_stack_size;
 
+    atomic_thread_fence(memory_order_seq_cst);
     if (ioctl(ctx->kfd_fd, AMDKFD_IOC_CREATE_QUEUE, &cq) < 0) {
         perror("AMDKFD_IOC_CREATE_QUEUE");
         gzla_kfd_close(ctx);
         return -1;
     }
     ctx->queue_id      = cq.queue_id;
+    q->id = cq.queue_id;
+    gzla_kfd_mark_cpu_write(ctx);
     ctx->queue_created = true;
 
     /* Map the hardware MMIO doorbell page directly from /dev/kfd */
@@ -501,17 +544,34 @@ int gzla_kfd_open(gzla_kfd_t *ctx) {
     return 0;
 }
 
+int gzla_kfd_fault(gzla_kfd_t *ctx, int err) {
+    if (!ctx->faulted) {
+        ctx->faulted = true;
+        ctx->last_error = err;
+        fprintf(stderr, "[kfd] queue disabled at packet %llu: %s\n",
+                (unsigned long long)ctx->write_idx, strerror(-err));
+    }
+    return ctx->last_error;
+}
+
+int gzla_kfd_destroy_queue(gzla_kfd_t *ctx) {
+    if (!ctx->queue_created) return 0;
+    struct kfd_ioctl_destroy_queue_args dq = { .queue_id = ctx->queue_id };
+    if (ioctl(ctx->kfd_fd, AMDKFD_IOC_DESTROY_QUEUE, &dq) < 0) {
+        int err = -errno;
+        perror("AMDKFD_IOC_DESTROY_QUEUE (retaining GPU mappings until exit)");
+        return gzla_kfd_fault(ctx, err);
+    }
+    ctx->queue_created = false;
+    ctx->queue_id = 0;
+    return 0;
+}
+
 void gzla_kfd_close(gzla_kfd_t *ctx) {
-    if (!ctx) return;
+    if (!ctx || gzla_kfd_destroy_queue(ctx) != 0) return;
     if (ctx->doorbell_map) {
         munmap(ctx->doorbell_map, ctx->doorbell_map_size);
         ctx->doorbell_map = NULL;
-    }
-    if (ctx->kfd_fd >= 0 && ctx->queue_created) {
-        struct kfd_ioctl_destroy_queue_args dq = { .queue_id = ctx->queue_id, .pad = 0 };
-        ioctl(ctx->kfd_fd, AMDKFD_IOC_DESTROY_QUEUE, &dq);
-        ctx->queue_created = false;
-        ctx->queue_id = 0;
     }
     if (ctx->cwsr_raw) {
         munmap(ctx->cwsr_raw, ctx->cwsr_raw_size);
@@ -542,53 +602,55 @@ int gzla_kfd_dispatch_ex(gzla_kfd_t *ctx,
                          const void *kernargs, size_t kernargs_size,
                          bool barrier, bool ring_doorbell,
                          gzla_amd_signal_t *sig) {
-    if (kernel_object == 0) {
-        fprintf(stderr, "[kfd] FATAL: refusing dispatch with kernel_object=0 (grid=%u,%u,%u wg=%u,%u,%u)\n",
-                grid_x, grid_y, grid_z, wg_x, wg_y, wg_z);
-        return -EINVAL;
-    }
-    if (kernargs_size > ctx->kernarg_cap) return -1;
-    if (private_segment_size > 0) {
-        fprintf(stderr, "[kfd] FATAL: refusing dispatch of kernel with private_segment_size=%u (no scratch backing)\n", private_segment_size);
-        return -1;
-    }
+    if (ctx->faulted) return ctx->last_error;
+    if (!kernel_object || private_segment_size || group_segment_size > 65536u ||
+        kernargs_size > 256u || (kernargs_size && !kernargs) ||
+        !ctx->queue_created || ctx->pending || (sig && !barrier) ||
+        ctx->ring_slots < 2 || (ctx->ring_slots & (ctx->ring_slots - 1)) ||
+        (size_t)ctx->ring_slots * 256u > ctx->kernarg_cap ||
+        !grid_x || !grid_y || !grid_z || !wg_x || !wg_y || !wg_z)
+        return gzla_kfd_fault(ctx, -EINVAL);
 
     uint64_t idx = ctx->write_idx;
-    /* Backpressure: never overwrite an unread AQL packet or its 256 B kernarg slice.
-     * Guard against rptr > idx (unsigned underflow). */
+    /* CP fetch isn't completion. Never recycle kernargs before a barrier drain. */
+    if (idx == UINT64_MAX || idx - ctx->completed_idx >= ctx->ring_slots)
+        return gzla_kfd_fault(ctx, -EIO);
     uint64_t r = atomic_load_explicit((_Atomic uint64_t *)ctx->rptr, memory_order_acquire);
-    if (idx >= r && (idx - r) >= ctx->ring_slots) {
+    if (r > idx || r < ctx->last_read) return gzla_kfd_fault(ctx, -EIO);
+    if (idx - r >= ctx->ring_slots - 1u) {
         uint64_t t0 = now_us();
         if (idx > 0) {
             atomic_thread_fence(memory_order_seq_cst);
             *ctx->doorbell = idx - 1;
         }
-        while (idx >= (r = atomic_load_explicit((_Atomic uint64_t *)ctx->rptr, memory_order_acquire)) &&
-               (idx - r) >= ctx->ring_slots) {
+        while (idx - r >= ctx->ring_slots - 1u) {
+            uint64_t prev = r;
+            r = atomic_load_explicit((_Atomic uint64_t *)ctx->rptr, memory_order_acquire);
+            if (r > idx || r < prev) return gzla_kfd_fault(ctx, -EIO);
             if ((now_us() - t0) > 30000000ULL) {
                 fprintf(stderr, "[kfd] AQL ring full timeout: write_idx=%llu wptr=%llu rptr=%llu slots=%u\n",
                         (unsigned long long)idx,
                         (unsigned long long)atomic_load_explicit((_Atomic uint64_t *)ctx->wptr, memory_order_acquire),
                         (unsigned long long)r,
                         ctx->ring_slots);
-                return -ETIMEDOUT;
+                return gzla_kfd_fault(ctx, -ETIMEDOUT);
             }
 #if defined(__x86_64__)
             __builtin_ia32_pause();
 #endif
         }
     }
-    ctx->write_idx = idx + 1;
+    ctx->last_read = r;
     uint32_t slot = (uint32_t)(idx & (ctx->ring_slots - 1));
     /* Rotate kernarg slice per slot (256 B stride, 1:1 with AQL ring) */
     size_t ka_off = (size_t)slot * 256u;
-    if (kernargs_size > 256u) ka_off = 0;
     void *ka_dst = (uint8_t *)ctx->kernarg_base + ka_off;
     if (kernargs && kernargs_size > 0) {
         memcpy(ka_dst, kernargs, kernargs_size);
     }
 
     if (sig) {
+        ctx->pending = sig;
         sig->kind = 1; /* AMD_SIGNAL_KIND_USER */
         atomic_store_explicit((_Atomic int64_t *)&sig->value, 1, memory_order_release);
     }
@@ -596,13 +658,12 @@ int gzla_kfd_dispatch_ex(gzla_kfd_t *ctx,
     gzla_aql_dispatch_pkt_t *ring = (gzla_aql_dispatch_pkt_t *)ctx->ring_buf.ptr;
     gzla_aql_dispatch_pkt_t *pkt  = &ring[slot];
     /* Invalidate header before rewriting a reused slot so CP never sees a torn packet */
-    atomic_store_explicit((_Atomic uint16_t *)&pkt->header, GZLA_HSA_PKT_TYPE_INVALID, memory_order_release);
+    atomic_store_explicit(&pkt->header_setup, GZLA_HSA_PKT_TYPE_INVALID, memory_order_seq_cst);
 
     uint16_t dims = 1;
     if (grid_z > 1 || wg_z > 1) dims = 3;
     else if (grid_y > 1 || wg_y > 1) dims = 2;
 
-    pkt->setup                = dims;
     pkt->workgroup_size_x     = wg_x;
     pkt->workgroup_size_y     = wg_y;
     pkt->workgroup_size_z     = wg_z;
@@ -622,8 +683,10 @@ int gzla_kfd_dispatch_ex(gzla_kfd_t *ctx,
      * and SYSTEM scope when signaling completion back to the host CPU. */
     uint16_t scope = sig ? GZLA_HSA_FENCE_SCOPE_SYSTEM : GZLA_HSA_FENCE_SCOPE_AGENT;
     uint16_t hdr = gzla_aql_header(GZLA_HSA_PKT_TYPE_KERNEL_DISPATCH, barrier,
-                                   scope, scope);
-    atomic_store_explicit((_Atomic uint16_t *)&pkt->header, hdr, memory_order_release);
+                                   ctx->need_sys_acq ? GZLA_HSA_FENCE_SCOPE_SYSTEM : scope, scope);
+    atomic_store_explicit(&pkt->header_setup, hdr | ((uint32_t)dims << 16), memory_order_release);
+    ctx->need_sys_acq = false;
+    ctx->write_idx = idx + 1;
 
     /* Advance write pointer; ring MMIO doorbell on batch boundaries or signal */
     atomic_store_explicit((_Atomic uint64_t *)ctx->wptr, idx + 1, memory_order_release);
@@ -647,16 +710,21 @@ int gzla_kfd_dispatch_async(gzla_kfd_t *ctx,
                                 kernargs, kernargs_size, true, false, sig);
 }
 
-int gzla_kfd_wait_signal(gzla_amd_signal_t *sig, uint64_t timeout_us) {
+int gzla_kfd_wait_signal(gzla_kfd_t *ctx, gzla_amd_signal_t *sig, uint64_t timeout_us) {
+    if (ctx->faulted) return ctx->last_error;
+    if (!sig || sig != ctx->pending) return gzla_kfd_fault(ctx, -EINVAL);
     uint64_t t0 = now_us();
     while (atomic_load_explicit((_Atomic int64_t *)&sig->value, memory_order_acquire) != 0) {
         if (timeout_us > 0 && (now_us() - t0) > timeout_us) {
-            return -ETIMEDOUT;
+            return gzla_kfd_fault(ctx, -ETIMEDOUT);
         }
 #if defined(__x86_64__)
         __builtin_ia32_pause();
 #endif
     }
+    ctx->completed_idx = ctx->write_idx;
+    ctx->pending = NULL;
+    gzla_kfd_mark_cpu_write(ctx); /* host regains ownership between batches */
     return 0;
 }
 
@@ -672,7 +740,7 @@ int gzla_kfd_dispatch_sync(gzla_kfd_t *ctx,
                                 private_segment_size,
                                 grid_x, grid_y, grid_z, wg_x, wg_y, wg_z,
                                 kernargs, kernargs_size, ctx->signal) != 0) {
-        return -1;
+        return ctx->last_error;
     }
-    return gzla_kfd_wait_signal(ctx->signal, timeout_us);
+    return gzla_kfd_wait_signal(ctx, ctx->signal, timeout_us);
 }

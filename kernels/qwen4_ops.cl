@@ -2,6 +2,7 @@
  * Gorgonzola native RDNA 3.5 (gfx1151, -nogpulib) kernels for Qwen4-35B-A3B.
  * Zero ROCm/HIP/Vulkan runtime dependencies.
  */
+#include "entry.h"
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 
 static __attribute__((always_inline)) float fast_exp(float x) {
@@ -131,7 +132,7 @@ static __attribute__((always_inline)) float dot_u32_u4_lds(unsigned int w, local
     return acc;
 }
 
-kernel void gemv_q4_scaled(global const unsigned char *restrict w_q4,
+GZLA_KERNEL void gemv_q4_scaled(global const unsigned char *restrict w_q4,
                            global const float4 *restrict x,
                            global float *restrict y,
                            unsigned int M,
@@ -194,7 +195,7 @@ kernel void gemv_q4_scaled(global const unsigned char *restrict w_q4,
 }
 
 /* 2. Q4_G32 GEMV for K=256 (L=8 lanes/row, 4 rows/wave32, 16 rows/WG, wg_x=128) */
-kernel void gemv_q4_k256(global const unsigned char *restrict w_q4,
+GZLA_KERNEL void gemv_q4_k256(global const unsigned char *restrict w_q4,
                          global const float4 *restrict x,
                          global float *restrict y,
                          unsigned int M) {
@@ -217,7 +218,7 @@ kernel void gemv_q4_k256(global const unsigned char *restrict w_q4,
 }
 
 /* 2b. Q4_G32 GEMV for K=512 (L=16 lanes/row, 2 rows/wave32, 8 rows/WG, wg_x=128) */
-kernel void gemv_q4_k512(global const unsigned char *restrict w_q4,
+GZLA_KERNEL void gemv_q4_k512(global const unsigned char *restrict w_q4,
                          global const float4 *restrict x,
                          global float *restrict y,
                          unsigned int M) {
@@ -240,7 +241,7 @@ kernel void gemv_q4_k512(global const unsigned char *restrict w_q4,
 }
 
 /* 3. High-BW Scaled Q4A_G32 (Q4_1) GEMV (K multiple of 1024, 2 rows/wave, 16 rows/WG, wg_x=256, LDS x cache) */
-kernel void gemv_q4a_scaled(global const unsigned char *restrict w_q4a,
+GZLA_KERNEL void gemv_q4a_scaled(global const unsigned char *restrict w_q4a,
                             global const float4 *restrict x,
                             global float *restrict y,
                             unsigned int M,
@@ -307,7 +308,7 @@ kernel void gemv_q4a_scaled(global const unsigned char *restrict w_q4a,
 }
 
 /* 4. Q4A_G32 (Q4_1) GEMV for K=512 (L=16 lanes/row, 2 rows/wave32, 8 rows/WG, wg_x=128) */
-kernel void gemv_q4a_k512(global const unsigned char *restrict w_q4a,
+GZLA_KERNEL void gemv_q4a_k512(global const unsigned char *restrict w_q4a,
                           global const float4 *restrict x,
                           global float *restrict y,
                           unsigned int M) {
@@ -333,7 +334,7 @@ kernel void gemv_q4a_k512(global const unsigned char *restrict w_q4a,
 }
 
 /* 1b. Small-M Q4_G32 GEMV (0 LDS, 0 barriers, 4 rows/WG, wg_x=128 -> x hot in L1/L2, saturates 40 CUs) */
-kernel void gemv_q4_smallm(global const unsigned char *restrict w_q4,
+GZLA_KERNEL void gemv_q4_smallm(global const unsigned char *restrict w_q4,
                            global const float4 *restrict x,
                            global float *restrict y,
                            unsigned int M,
@@ -363,7 +364,7 @@ kernel void gemv_q4_smallm(global const unsigned char *restrict w_q4,
 }
 
 /* 3b. Small-M Q4A_G32 (Q4_1) GEMV (0 LDS, 0 barriers, 4 rows/WG, wg_x=128) */
-kernel void gemv_q4a_smallm(global const unsigned char *restrict w_q4a,
+GZLA_KERNEL void gemv_q4a_smallm(global const unsigned char *restrict w_q4a,
                             global const float4 *restrict x,
                             global float *restrict y,
                             unsigned int M,
@@ -398,7 +399,7 @@ kernel void gemv_q4a_smallm(global const unsigned char *restrict w_q4a,
 }
 
 /* 5. High-BW F32 GEMV (0 LDS, 2 rows/wave, 8 rows/WG, wg_x=128 -> x hits L1/L2, 2x ILP) */
-kernel void gemv_f32(global const float4 *restrict w,
+GZLA_KERNEL void gemv_f32(global const float4 *restrict w,
                      global const float4 *restrict x,
                      global float *restrict y,
                      unsigned int M,
@@ -433,7 +434,7 @@ kernel void gemv_f32(global const float4 *restrict w,
 }
 
 /* 5b. Native GGUF Q8_0 GEMV (K multiple of 32, 4 rows/WG, wg_x=128, 0 LDS, 0 scratch) */
-kernel void gemv_q8_0(global const unsigned char *restrict w_q8,
+GZLA_KERNEL void gemv_q8_0(global const unsigned char *restrict w_q8,
                       global const float *restrict x,
                       global float *restrict y,
                       unsigned int M,
@@ -459,7 +460,7 @@ kernel void gemv_q8_0(global const unsigned char *restrict w_q8,
 }
 
 /* 6. Exact GGUF Q6_K GEMV (K multiple of 256, 4 rows/WG, wg_x=128) for LM head */
-kernel void gemv_q6k(global const unsigned char *restrict w_q6k,
+GZLA_KERNEL void gemv_q6k(global const unsigned char *restrict w_q6k,
                      global const float *restrict x,
                      global float *restrict y,
                      unsigned int M,
@@ -517,7 +518,7 @@ kernel void gemv_q6k(global const unsigned char *restrict w_q6k,
 }
 
 /* 6b. GPU Argmax Stage 1 (128 WGs x 256 threads -> 128 partial (val, idx) pairs in MALL) */
-kernel void argmax_stage1(global const float *restrict logits,
+GZLA_KERNEL void argmax_stage1(global const float *restrict logits,
                           global float *restrict part_val,
                           global unsigned int *restrict part_idx,
                           unsigned int N) {
@@ -553,7 +554,7 @@ kernel void argmax_stage1(global const float *restrict logits,
 }
 
 /* 6c. GPU Argmax Stage 2 (1 WG x 32 threads reduces 128 partials -> 1 token ID) */
-kernel void argmax_stage2(global const float *restrict part_val,
+GZLA_KERNEL void argmax_stage2(global const float *restrict part_val,
                           global const unsigned int *restrict part_idx,
                           global int *restrict out_tok,
                           unsigned int M) {
@@ -573,7 +574,7 @@ kernel void argmax_stage2(global const float *restrict part_val,
 }
 
 /* 7. MoE Router Softmax + Top-K + Renorm + Shared Expert Sigmoid Gate (1 WG, wg_x=32) */
-kernel void moe_topk_softmax(global const float *restrict router_logits,
+GZLA_KERNEL void moe_topk_softmax(global const float *restrict router_logits,
                              global const float *restrict sh_logit,
                              global unsigned int *restrict exp_ids,
                              global float *restrict exp_weights,
@@ -629,7 +630,7 @@ kernel void moe_topk_softmax(global const float *restrict router_logits,
 }
 
 /* 7b. FUSED Shared-Expert Gate Dot + Parallel Wave32 Register Top-K Softmax (0 LDS, 0 barriers, wg_x=32) */
-kernel void moe_topk_softmax_shexp(global const float *restrict router_logits,
+GZLA_KERNEL void moe_topk_softmax_shexp(global const float *restrict router_logits,
                                    global const float4 *restrict w_sh_gate,
                                    global const float4 *restrict x,
                                    global unsigned int *restrict exp_ids,
@@ -672,7 +673,11 @@ kernel void moe_topk_softmax_shexp(global const float *restrict router_logits,
     }
     float inv_sum = 1.0f / wave32_sum(lsum);
     #pragma unroll
-    for (unsigned int j = 0; j < 16u; j++) p[j] *= inv_sum;
+    for (unsigned int j = 0; j < 16u; j++) {
+        /* Padding must never win a tie with underflowed expert probabilities. */
+        float prob = p[j] * inv_sum;
+        p[j] = lane + j * 32u < n_exp ? (prob >= 0.0f ? prob : 0.0f) : -2.0f;
+    }
 
     /* Parallel wave32 top-K in registers (supports any top_k with 0 scratch) */
     float wsum = 0.0f;
@@ -710,7 +715,7 @@ kernel void moe_topk_softmax_shexp(global const float *restrict router_logits,
 }
 
 /* 7c. FUSED Shared-Expert Gate + Up + SwiGLU (Q4_G32, K multiple of 1024, 8 rows/WG, wg_x=256, LDS x cache) */
-kernel void sh_gate_up_swiglu_q4(global const unsigned char *restrict w_gate,
+GZLA_KERNEL void sh_gate_up_swiglu_q4(global const unsigned char *restrict w_gate,
                                  global const unsigned char *restrict w_up,
                                  global const float4 *restrict x,
                                  global float *restrict act_out,
@@ -769,7 +774,7 @@ kernel void sh_gate_up_swiglu_q4(global const unsigned char *restrict w_gate,
 
 /* 8. High-Occupancy FUSED 8-Expert MoE Gate + Up + SwiGLU (Q4_G32, K=2048, F=512, 0 LDS, 0 barriers, 8 rows/WG, wg_x=128)
  * Grid: grid_x = ((F+7)/8)*128, grid_y = top_k (8), wg_x = 128 (2 rows/wave -> 4x weight reuse per x load) */
-kernel void moe_gate_up_swiglu_q4(global const unsigned char *restrict w_gate_exps,
+GZLA_KERNEL void moe_gate_up_swiglu_q4(global const unsigned char *restrict w_gate_exps,
                                   global const unsigned char *restrict w_up_exps,
                                   global const float4 *restrict x,
                                   global const unsigned int *restrict exp_ids,
@@ -834,7 +839,7 @@ kernel void moe_gate_up_swiglu_q4(global const unsigned char *restrict w_gate_ex
 }
 
 /* 9. High-Occupancy FUSED 8-Expert MoE Down (Q4A_G32, K=512, 0 LDS -> 100% L1/L2 hit, 8 rows/WG, wg_x=128) */
-kernel void moe_down_reduce_q4a(global const unsigned char *restrict w_down_exps,
+GZLA_KERNEL void moe_down_reduce_q4a(global const unsigned char *restrict w_down_exps,
                                 global const float4 *restrict act_exps,
                                 global const unsigned int *restrict exp_ids,
                                 global const float *restrict exp_weights,
@@ -875,7 +880,7 @@ kernel void moe_down_reduce_q4a(global const unsigned char *restrict w_down_exps
 }
 
 /* 9b. High-Occupancy FUSED 8-Expert MoE Down (Q4_G32, K=512, 0 LDS -> 100% L1/L2 hit, 8 rows/WG, wg_x=128) */
-kernel void moe_down_reduce_q4(global const unsigned char *restrict w_down_exps,
+GZLA_KERNEL void moe_down_reduce_q4(global const unsigned char *restrict w_down_exps,
                                global const float4 *restrict act_exps,
                                global const unsigned int *restrict exp_ids,
                                global const float *restrict exp_weights,
@@ -918,7 +923,7 @@ kernel void moe_down_reduce_q4(global const unsigned char *restrict w_down_exps,
 }
 
 /* 10. Hyper-Connection 4-stream grouped RMSNorm (grid_x = 4*256, wg_x = 256 -> 8 waves/stream) */
-kernel void hc_rmsnorm_4(global const float *restrict x,
+GZLA_KERNEL void hc_rmsnorm_4(global const float *restrict x,
                          global const float *restrict weight,
                          global float *restrict out,
                          unsigned int D,
@@ -950,13 +955,13 @@ kernel void hc_rmsnorm_4(global const float *restrict x,
 }
 
 /* 11. In-place SiLU on low-rank HC vector (grid_x = N, wg_x = 256) */
-kernel void silu_inplace(global float *restrict x, unsigned int N) {
+GZLA_KERNEL void silu_inplace(global float *restrict x, unsigned int N) {
     unsigned int idx = __builtin_amdgcn_workgroup_id_x() * 256u + __builtin_amdgcn_workitem_id_x();
     if (idx < N) x[idx] = fast_silu(x[idx]);
 }
 
 /* 12. HC pre-gate + mean over 4 streams (grid_x = D, wg_x = 256) */
-kernel void hc_pre_gate_mean(global const float *restrict xn,
+GZLA_KERNEL void hc_pre_gate_mean(global const float *restrict xn,
                              global const float *restrict gate,
                              global float *restrict mixed,
                              unsigned int D) {
@@ -973,7 +978,7 @@ kernel void hc_pre_gate_mean(global const float *restrict xn,
 /* 12b. FUSED HC SiLU(lo[0..255]) + Up GEMV (Q4_G32 K=256, 4 streams) + Sigmoid Gate + Mean
  * Eliminates silu_inplace, b_hc_gate R/W, and hc_pre_gate_mean (162 dispatches/token).
  * Grid: grid_x = ((D + 31) / 32) * 256, wg_x = 256 (32 sub-waves of 8 lanes -> 32 cols/WG) */
-kernel void hc_up_gate_mean_q4_k256(global const unsigned char *restrict w_up,
+GZLA_KERNEL void hc_up_gate_mean_q4_k256(global const unsigned char *restrict w_up,
                                     global const float *restrict lo_in,
                                     global const float *restrict xn,
                                     global float *restrict mixed,
@@ -1013,7 +1018,7 @@ kernel void hc_up_gate_mean_q4_k256(global const unsigned char *restrict w_up,
 }
 
 /* 13. HC post-combine: res_hc[c][i] += block_out[i] * (2 * sigmoid(inject[c])) (grid_x = 4*D, wg_x = 256) */
-kernel void hc_post_combine(global float *restrict res_hc,
+GZLA_KERNEL void hc_post_combine(global float *restrict res_hc,
                             global const float *restrict block_out,
                             global const float *restrict inject,
                             unsigned int D) {
@@ -1027,7 +1032,7 @@ kernel void hc_post_combine(global float *restrict res_hc,
 
 /* 13b. FUSED HC post-combine + next grouped RMSNorm (grid_x = 4*256, wg_x = 256)
  * Updates res_hc[c][i] in-place AND writes xn_out[c][i] in one pass (eliminates 79 dispatches/token) */
-kernel void hc_post_combine_rmsnorm_4(global float *restrict res_hc,
+GZLA_KERNEL void hc_post_combine_rmsnorm_4(global float *restrict res_hc,
                                       global const float *restrict block_out,
                                       global const float *restrict inject,
                                       global const float *restrict norm_w,
@@ -1063,7 +1068,7 @@ kernel void hc_post_combine_rmsnorm_4(global float *restrict res_hc,
 }
 
 /* 14a. GDN causal depthwise conv1d (kern=4) + state update + SiLU (grid_x = 8192, wg_x = 256) */
-kernel void gdn_conv_silu(global const float *restrict qkv_in,
+GZLA_KERNEL void gdn_conv_silu(global const float *restrict qkv_in,
                           global float *restrict conv_state,
                           global const float *restrict conv_w,
                           global float *restrict conv_out,
@@ -1080,7 +1085,7 @@ kernel void gdn_conv_silu(global const float *restrict qkv_in,
 }
 
 /* 14b. GDN L2-norm per head on Q (16x128) and K (16x128) in-place (grid_x = 32*32, wg_x = 32) */
-kernel void gdn_l2_norm(global float *restrict qk,
+GZLA_KERNEL void gdn_l2_norm(global float *restrict qk,
                         unsigned int head_dim,
                         float eps) {
     unsigned int h    = __builtin_amdgcn_workgroup_id_x();
@@ -1099,7 +1104,7 @@ kernel void gdn_l2_norm(global float *restrict qk,
 }
 
 /* 14b2. FUSED GDN causal conv1d + SiLU + Q/K L2-norm (grid_x = 64*32, wg_x = 32, 1 head=128ch/WG) */
-kernel void gdn_conv_silu_l2(global const float *restrict qkv_in,
+GZLA_KERNEL void gdn_conv_silu_l2(global const float *restrict qkv_in,
                              global float *restrict conv_state,
                              global const float *restrict conv_w,
                              global float *restrict conv_out,
@@ -1138,7 +1143,7 @@ kernel void gdn_conv_silu_l2(global const float *restrict qkv_in,
 }
 
 /* 14c. GDN beta = sigmoid(ba[0..31]), g = softplus(ba[32..63] + dt) * ssm_a (1 WG, wg_x=32) */
-kernel void gdn_beta_gate(global const float *restrict ba,
+GZLA_KERNEL void gdn_beta_gate(global const float *restrict ba,
                           global const float *restrict ssm_dt,
                           global const float *restrict ssm_a,
                           global float *restrict beta_out,
@@ -1151,7 +1156,7 @@ kernel void gdn_beta_gate(global const float *restrict ba,
 }
 
 /* 15. Gated DeltaNet recurrence (32 V-heads x 128 rows = 4096 rows, 4 rows/WG, wg_x=128) */
-kernel void gdn_recurrence(global const float4 *restrict q,
+GZLA_KERNEL void gdn_recurrence(global const float4 *restrict q,
                            global const float4 *restrict k,
                            global const float *restrict v,
                            global const float *restrict beta,
@@ -1194,7 +1199,7 @@ kernel void gdn_recurrence(global const float4 *restrict q,
 }
 
 /* 15b. FUSED GDN beta/decay + recurrence (eliminates 30 gdn_beta_gate dispatches) */
-kernel void gdn_recurrence_fused(global const float4 *restrict q,
+GZLA_KERNEL void gdn_recurrence_fused(global const float4 *restrict q,
                                  global const float4 *restrict k,
                                  global const float *restrict v,
                                  global const float *restrict ba,
@@ -1238,7 +1243,7 @@ kernel void gdn_recurrence_fused(global const float4 *restrict q,
 }
 
 /* 16. GDN per-head gated RMSNorm: rmsnorm(out[h], ssm_norm) * sigmoid(z[h]) (grid_x=32*32, wg_x=32) */
-kernel void gdn_gated_rmsnorm(global const float *restrict attn_out,
+GZLA_KERNEL void gdn_gated_rmsnorm(global const float *restrict attn_out,
                               global const float *restrict z,
                               global const float *restrict ssm_norm,
                               global float *restrict final_out,
@@ -1264,7 +1269,7 @@ kernel void gdn_gated_rmsnorm(global const float *restrict attn_out,
 
 /* 17. Full-Attention QSA Q/K per-head RMSNorm + partial NeoX IMRoPE (n_rot=64) + KV cache write
  * Grid: grid_x = (n_head + n_kv_head) * 32, wg_x = 32 */
-kernel void qsa_qk_norm_rope_kv(global const float *restrict q_full,
+GZLA_KERNEL void qsa_qk_norm_rope_kv(global const float *restrict q_full,
                                 global const float *restrict k_in,
                                 global const float *restrict v_in,
                                 global const float *restrict q_norm,
@@ -1348,7 +1353,7 @@ kernel void qsa_qk_norm_rope_kv(global const float *restrict q_full,
 /* 18. Flash-Decoding 8-wave GQA online-softmax (H=16, KVH=2, HD=256) + sigmoid output gate
  * 8 waves/WG split seq_len across 128 waves (saturates all 80 SIMDs at long context!).
  * Grid: grid_x = n_head * 256, wg_x = 256 */
-kernel void qsa_gqa_attn_gated(global const float *restrict q,
+GZLA_KERNEL void qsa_gqa_attn_gated(global const float *restrict q,
                                global const float *restrict gate,
                                global const half *restrict k_cache,
                                global const half *restrict v_cache,
@@ -1425,7 +1430,7 @@ kernel void qsa_gqa_attn_gated(global const float *restrict q,
 }
 
 /* 19a. PLE grouped RMSNorm + signed-sqrt sigmoid gate + norm_conv (grid_x=4*32, wg_x=32) */
-kernel void ple_gate_norm(global const float *restrict key,
+GZLA_KERNEL void ple_gate_norm(global const float *restrict key,
                           global const float *restrict value,
                           global const float *restrict res_hc,
                           global const float *restrict norm_key,
@@ -1480,7 +1485,7 @@ kernel void ple_gate_norm(global const float *restrict key,
 }
 
 /* 19b. PLE dilated depthwise conv1d (kern=4, dil=3, hist=9) + SiLU + add to res_hc (grid_x=8192, wg_x=256) */
-kernel void ple_dilated_conv_add(global const float *restrict normed,
+GZLA_KERNEL void ple_dilated_conv_add(global const float *restrict normed,
                                  global const float *restrict gated,
                                  global float *restrict conv_state,
                                  global const float *restrict conv_w,
@@ -1503,7 +1508,7 @@ kernel void ple_dilated_conv_add(global const float *restrict normed,
  * ====================================================================== */
 
 /* 20a. F32 MoE Gate + Up + SwiGLU (for Q8_0-dequantized MTP experts, 8 rows/WG, wg_x=128, grid_y=top_k) */
-kernel void moe_gate_up_swiglu_f32(global const float4 *restrict w_gate_exps,
+GZLA_KERNEL void moe_gate_up_swiglu_f32(global const float4 *restrict w_gate_exps,
                                    global const float4 *restrict w_up_exps,
                                    global const float4 *restrict x,
                                    global const unsigned int *restrict exp_ids,
@@ -1551,7 +1556,7 @@ kernel void moe_gate_up_swiglu_f32(global const float4 *restrict w_gate_exps,
 }
 
 /* 20b. F32 MoE Down + Weighted Sum + Shared Expert Add (4 rows/WG, wg_x=128) */
-kernel void moe_down_reduce_f32(global const float4 *restrict w_down_exps,
+GZLA_KERNEL void moe_down_reduce_f32(global const float4 *restrict w_down_exps,
                                 global const float4 *restrict act_exps,
                                 global const unsigned int *restrict exp_ids,
                                 global const float *restrict exp_weights,
@@ -1589,7 +1594,7 @@ kernel void moe_down_reduce_f32(global const float4 *restrict w_down_exps,
 }
 
 /* 20c. MTP concat [e_norm(D), h_norm(D or mean-over-4-HC)] -> out_2d[2*D] (grid_x=D, wg_x=256) */
-kernel void mtp_concat_eh(global const float *restrict e_norm,
+GZLA_KERNEL void mtp_concat_eh(global const float *restrict e_norm,
                           global const float *restrict h_norm,
                           global float *restrict out_2d,
                           unsigned int D,
@@ -1607,7 +1612,7 @@ kernel void mtp_concat_eh(global const float *restrict e_norm,
 }
 
 /* 20d. Broadcast [D] -> [hc_count * D] (grid_x = hc_count * D, wg_x = 256) */
-kernel void mtp_broadcast_hc(global const float *restrict src_d,
+GZLA_KERNEL void mtp_broadcast_hc(global const float *restrict src_d,
                              global float *restrict dst_hc,
                              unsigned int D,
                              unsigned int hc_count) {
@@ -1617,7 +1622,7 @@ kernel void mtp_broadcast_hc(global const float *restrict src_d,
 }
 
 /* 20e. In-place vector add: dst[i] += src[i] (grid_x = N, wg_x = 256) */
-kernel void vec_add_inplace_f32(global float *restrict dst,
+GZLA_KERNEL void vec_add_inplace_f32(global float *restrict dst,
                                 global const float *restrict src,
                                 unsigned int N) {
     unsigned int idx = __builtin_amdgcn_workgroup_id_x() * 256u + __builtin_amdgcn_workitem_id_x();
@@ -1625,7 +1630,7 @@ kernel void vec_add_inplace_f32(global float *restrict dst,
 }
 
 /* 20f. Coalesced GPU float copy for GDN/PLE state rollback & hidden capture (grid_x = N, wg_x = 256) */
-kernel void buf_copy_f32(global float *restrict dst,
+GZLA_KERNEL void buf_copy_f32(global float *restrict dst,
                          global const float *restrict src,
                          unsigned int N) {
     unsigned int idx = __builtin_amdgcn_workgroup_id_x() * 256u + __builtin_amdgcn_workitem_id_x();
@@ -1651,7 +1656,7 @@ static __attribute__((always_inline)) void get_scale_min_k4_dev(unsigned int j,
 }
 
 /* 21a. Q8_0 MoE Gate + Up + SwiGLU (4 rows/WG, wg_x=128, grid_y=top_k) */
-kernel void moe_gate_up_swiglu_q8_0(global const unsigned char *restrict w_gate_exps,
+GZLA_KERNEL void moe_gate_up_swiglu_q8_0(global const unsigned char *restrict w_gate_exps,
                                     global const unsigned char *restrict w_up_exps,
                                     global const float *restrict x,
                                     global const unsigned int *restrict exp_ids,
@@ -1690,7 +1695,7 @@ kernel void moe_gate_up_swiglu_q8_0(global const unsigned char *restrict w_gate_
 }
 
 /* 21b. Q4_K MoE Gate + Up + SwiGLU (K multiple of 256, 4 rows/WG, wg_x=128, grid_y=top_k) */
-kernel void moe_gate_up_swiglu_q4k(global const unsigned char *restrict w_gate_exps,
+GZLA_KERNEL void moe_gate_up_swiglu_q4k(global const unsigned char *restrict w_gate_exps,
                                    global const unsigned char *restrict w_up_exps,
                                    global const float *restrict x,
                                    global const unsigned int *restrict exp_ids,
@@ -1746,7 +1751,7 @@ kernel void moe_gate_up_swiglu_q4k(global const unsigned char *restrict w_gate_e
 }
 
 /* 21c. Q5_K MoE Gate + Up + SwiGLU (K multiple of 256, 4 rows/WG, wg_x=128, grid_y=top_k) */
-kernel void moe_gate_up_swiglu_q5k(global const unsigned char *restrict w_gate_exps,
+GZLA_KERNEL void moe_gate_up_swiglu_q5k(global const unsigned char *restrict w_gate_exps,
                                    global const unsigned char *restrict w_up_exps,
                                    global const float *restrict x,
                                    global const unsigned int *restrict exp_ids,
@@ -1808,7 +1813,7 @@ kernel void moe_gate_up_swiglu_q5k(global const unsigned char *restrict w_gate_e
 }
 
 /* 21d. Q8_0 MoE Down + Weighted Sum + Shared Expert Add (4 rows/WG, wg_x=128) */
-kernel void moe_down_reduce_q8_0(global const unsigned char *restrict w_down_exps,
+GZLA_KERNEL void moe_down_reduce_q8_0(global const unsigned char *restrict w_down_exps,
                                  global const float *restrict act_exps,
                                  global const unsigned int *restrict exp_ids,
                                  global const float *restrict exp_weights,
@@ -1848,7 +1853,7 @@ kernel void moe_down_reduce_q8_0(global const unsigned char *restrict w_down_exp
 }
 
 /* 21e. Q5_1 MoE Down + Weighted Sum + Shared Expert Add (4 rows/WG, wg_x=128) */
-kernel void moe_down_reduce_q5_1(global const unsigned char *restrict w_down_exps,
+GZLA_KERNEL void moe_down_reduce_q5_1(global const unsigned char *restrict w_down_exps,
                                  global const float *restrict act_exps,
                                  global const unsigned int *restrict exp_ids,
                                  global const float *restrict exp_weights,

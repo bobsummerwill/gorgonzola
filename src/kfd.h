@@ -39,9 +39,11 @@ typedef struct {
 } gzla_kfd_buf_t;
 
 /* 64-byte HSA AQL Kernel Dispatch Packet (HSA Runtime Spec 1.2) */
-typedef struct __attribute__((packed, aligned(64))) {
-    uint16_t header;
-    uint16_t setup;
+typedef struct __attribute__((aligned(64))) {
+    union {
+        struct { uint16_t header, setup; };
+        _Atomic uint32_t header_setup;
+    };
     uint16_t workgroup_size_x;
     uint16_t workgroup_size_y;
     uint16_t workgroup_size_z;
@@ -74,7 +76,35 @@ typedef struct __attribute__((aligned(64))) {
 
 _Static_assert(sizeof(gzla_amd_signal_t) == 64, "AMD signal must be 64 bytes");
 
-#define GZLA_HSA_PKT_TYPE_INVALID         0u
+/* ROCr amd_hsa_queue.h, original (no async scratch reclaim) LP64 ABI. */
+typedef struct __attribute__((aligned(64))) {
+    uint32_t type, features;
+    uint64_t base_address, doorbell_signal;
+    uint32_t size, reserved;
+    uint64_t id;
+    uint32_t caps, reserved1[3];
+    volatile uint64_t write_dispatch_id;
+    uint32_t group_segment_aperture_base_hi, private_segment_aperture_base_hi;
+    uint32_t max_cu_id, max_wave_id;
+    uint64_t max_legacy_doorbell_dispatch_id_plus_1;
+    uint32_t legacy_doorbell_lock, reserved2[9];
+    volatile uint64_t read_dispatch_id;
+    uint32_t read_dispatch_id_field_base_byte_offset, compute_tmpring_size;
+    uint32_t scratch_resource_descriptor[4];
+    uint64_t scratch_backing_memory_location;
+    uint32_t reserved3[2], scratch_wave64_lane_byte_size, queue_properties, reserved4[2];
+    uint64_t queue_inactive_signal;
+    uint32_t reserved5[14];
+} gzla_amd_queue_t;
+
+#define GZLA_SIGNAL_OFFSET 0x200u
+_Static_assert(offsetof(gzla_amd_queue_t, write_dispatch_id) == 0x38, "AMD wptr");
+_Static_assert(offsetof(gzla_amd_queue_t, read_dispatch_id) == 0x80, "AMD rptr");
+_Static_assert(offsetof(gzla_amd_queue_t, queue_inactive_signal) == 0xc0, "AMD inactive signal");
+_Static_assert(sizeof(gzla_amd_queue_t) <= GZLA_SIGNAL_OFFSET && GZLA_SIGNAL_OFFSET % 64 == 0,
+               "completion signal must be separate and aligned");
+
+#define GZLA_HSA_PKT_TYPE_INVALID         1u
 #define GZLA_HSA_PKT_TYPE_KERNEL_DISPATCH 2u
 #define GZLA_HSA_FENCE_SCOPE_NONE         0u
 #define GZLA_HSA_FENCE_SCOPE_AGENT        1u
@@ -101,13 +131,17 @@ typedef struct {
 
     /* User-mode AQL queue state */
     bool             queue_created;
+    bool             faulted, need_sys_acq;
+    int              last_error;
     uint32_t         queue_id;
-    uint32_t         ring_size;        /* bytes (64 KB = 1024 packets) */
+    uint32_t         ring_size;        /* bytes */
     uint32_t         ring_slots;       /* ring_size / 64 */
     uint64_t         write_idx;
+    uint64_t         last_read, completed_idx;
+    gzla_amd_signal_t *pending;
     gzla_kfd_buf_t   ring_buf;
     gzla_kfd_buf_t   ctrl_buf;         /* 4 KB page: wptr, rptr, signal */
-    gzla_kfd_buf_t   kernarg_buf;      /* 64 KB kernarg scratch */
+    gzla_kfd_buf_t   kernarg_buf;      /* 256 bytes per slot */
     gzla_kfd_buf_t   eop_buf;
     void            *cwsr_raw;
     size_t           cwsr_raw_size;
@@ -128,6 +162,9 @@ int  gzla_kfd_discover(gzla_kfd_topo_t *topo_out);
 
 /* Open /dev/kfd, acquire VM, create AQL compute queue & map MMIO doorbell */
 int  gzla_kfd_open(gzla_kfd_t *ctx);
+int  gzla_kfd_destroy_queue(gzla_kfd_t *ctx);
+int  gzla_kfd_fault(gzla_kfd_t *ctx, int err);
+static inline void gzla_kfd_mark_cpu_write(gzla_kfd_t *ctx) { ctx->need_sys_acq = true; }
 void gzla_kfd_close(gzla_kfd_t *ctx);
 
 /* Unified memory allocation (CPU + GPU zero-copy SVM) */
@@ -151,7 +188,8 @@ int  gzla_kfd_dispatch_sync(gzla_kfd_t *ctx,
                             const void *kernargs, size_t kernargs_size,
                             uint64_t timeout_us);
 
-/* Async submit (returns signal ptr) + wait helper for pipelined chains */
+/* Submissions return zero or a sticky negative error. A signaled packet ends
+ * a batch: wait for it successfully before submitting more work. */
 int  gzla_kfd_dispatch_ex(gzla_kfd_t *ctx,
                           uint64_t kernel_object,
                           uint32_t group_segment_size,
@@ -169,6 +207,6 @@ int  gzla_kfd_dispatch_async(gzla_kfd_t *ctx,
                              uint16_t wg_x,   uint16_t wg_y,   uint16_t wg_z,
                              const void *kernargs, size_t kernargs_size,
                              gzla_amd_signal_t *sig);
-int  gzla_kfd_wait_signal(gzla_amd_signal_t *sig, uint64_t timeout_us);
+int  gzla_kfd_wait_signal(gzla_kfd_t *ctx, gzla_amd_signal_t *sig, uint64_t timeout_us);
 
 #endif /* GORGONZOLA_KFD_H */

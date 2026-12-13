@@ -1,4 +1,6 @@
 #include <assert.h>
+#include <elf.h>
+#include <errno.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -24,6 +26,11 @@ static void test_arch_profiles(void) {
 }
 
 static void test_aql_packet_layout(void) {
+    assert(GZLA_HSA_PKT_TYPE_INVALID == 1u);
+    assert(sizeof(gzla_amd_queue_t) == 256 && _Alignof(gzla_amd_queue_t) == 64);
+    assert(offsetof(gzla_amd_queue_t, queue_inactive_signal) == 0xc0);
+    assert(offsetof(gzla_amd_queue_t, read_dispatch_id_field_base_byte_offset) == 0x88);
+    assert(GZLA_SIGNAL_OFFSET >= sizeof(gzla_amd_queue_t) && GZLA_SIGNAL_OFFSET % 64 == 0);
     assert(sizeof(gzla_aql_dispatch_pkt_t) == 64);
     assert(sizeof(gzla_amd_signal_t) == 64);
     uint16_t h = gzla_aql_header(GZLA_HSA_PKT_TYPE_KERNEL_DISPATCH, true,
@@ -33,6 +40,169 @@ static void test_aql_packet_layout(void) {
     assert(((h >> 9) & 3u) == 2u);
     assert(((h >> 11) & 3u) == 2u);
     printf("  [PASS] test_aql_packet_layout\n");
+}
+
+static int submit(gzla_kfd_t *c, const void *args, size_t n, gzla_amd_signal_t *sig) {
+    return gzla_kfd_dispatch_async(c, 64, 0, 0, 32, 2, 1, 32, 1, 1, args, n, sig);
+}
+
+static void test_aql_faults(void) {
+    gzla_aql_dispatch_pkt_t ring[4] = {0};
+    gzla_amd_signal_t sig = {0};
+    uint64_t read = 0, write = 0, bell = 99;
+    uint8_t ka[1024] = {0}, arg = 42;
+    gzla_kfd_t fresh = { .queue_created = true, .ring_slots = 4, .ring_buf.ptr = ring,
+        .kernarg_base = ka, .kernarg_cap = sizeof(ka), .signal = &sig, .rptr = &read,
+        .wptr = &write, .doorbell = &bell };
+    gzla_kfd_t c = fresh;
+    assert(submit(&c, &arg, 257, NULL) == -EINVAL && c.faulted);
+    assert(submit(&c, &arg, 1, &sig) == -EINVAL);
+    assert(!write && bell == 99 && !ka[0] && !sig.value);
+    c = fresh;
+    assert(submit(&c, NULL, 1, NULL) == -EINVAL && c.faulted);
+    c = fresh;
+    read = 1;
+    assert(submit(&c, &arg, 1, NULL) == -EIO && c.last_error == -EIO);
+    read = 0;
+    assert(submit(&c, NULL, 0, NULL) == -EIO && !write);
+    c = fresh;
+    gzla_kfd_mark_cpu_write(&c);
+    assert(!submit(&c, &arg, 1, NULL) && !submit(&c, &arg, 1, NULL));
+    assert(ring[0].setup == 2 && (ring[0].header & 255) == 2);
+    assert(((ring[0].header >> 9) & 3) == GZLA_HSA_FENCE_SCOPE_SYSTEM);
+    assert(((ring[1].header >> 9) & 3) == GZLA_HSA_FENCE_SCOPE_AGENT);
+    assert(ka[0] == arg && ka[256] == arg);
+    assert(!submit(&c, NULL, 0, &sig) && sig.value == 1 && write == 3 && bell == 2);
+    assert(gzla_kfd_wait_signal(&c, &sig, 1) == -ETIMEDOUT);
+    sig.value = 0;
+    assert(submit(&c, NULL, 0, &sig) == -ETIMEDOUT && c.faulted && write == 3 && bell == 2);
+    assert(gzla_kfd_wait_signal(&c, &sig, 1) == -ETIMEDOUT);
+    c = fresh;
+    assert(!submit(&c, &arg, 1, &sig));
+    assert(((ring[0].header >> 11) & 3u) == GZLA_HSA_FENCE_SCOPE_SYSTEM);
+    sig.value = 0;
+    assert(!gzla_kfd_wait_signal(&c, &sig, 100));
+    assert(!submit(&c, &arg, 1, NULL));
+    assert(((ring[1].header >> 9) & 3u) == GZLA_HSA_FENCE_SCOPE_SYSTEM);
+    c = fresh;
+    for (unsigned i = 0; i < 4; ++i) {
+        assert(!submit(&c, &arg, 1, NULL));
+        read = i + 1;
+    }
+    assert(submit(&c, NULL, 0, NULL) == -EIO); /* fetched, not completed */
+    printf("  [PASS] test_aql_faults\n");
+}
+
+static void test_prefill_failure(void) {
+    /* Let gather complete, then fail the first non-final chunk at submission.
+     * The single-token tail must never touch its embedding or history. */
+    int32_t tokens[Q4_BATCH_MAX + 1] = {0}, history[Q4_BATCH_MAX + 1];
+    float embedding = 1, res[Q4_BATCH_MAX * 4], cs[Q4_BATCH_MAX], sn[Q4_BATCH_MAX];
+    gzla_gguf_tensor_t table = { .type = GGML_TYPE_F32, .data = &embedding };
+    gzla_qwen4_t m = {
+        .hp = { .n_embd = 1, .n_layer = 1, .hc_count = 4, .vocab_size = 1, .ple_layer = -1,
+                .n_rot = 2, .rope_freq_base = 10000 },
+        .t_tok_embd = &table, .tok_hist = history, .max_ctx = Q4_BATCH_MAX + 1,
+        .pb_res_hc.ptr = res, .pb_cos.ptr = cs, .pb_sin.ptr = sn
+    };
+    history[0] = history[Q4_BATCH_MAX] = -1;
+    assert(gzla_qwen4_forward_argmax(&m, -1) < 0);
+    tokens[Q4_BATCH_MAX] = 1;
+    assert(!gzla_qwen4_prefill(&m, tokens, m.max_ctx, true));
+    assert(history[0] == -1 && !m.kfd.faulted);
+    tokens[Q4_BATCH_MAX] = 0;
+    assert(!gzla_qwen4_prefill(&m, tokens, m.max_ctx, true));
+    assert(history[0] == 0 && history[Q4_BATCH_MAX] == -1 && !m.tok_pos);
+    assert(m.kfd.faulted && m.kfd.last_error == -EINVAL);
+    m.mtp.loaded = true;
+    m.mtp.n_draft = 1;
+    int32_t out[2] = {-1, -1};
+    assert(gzla_qwen4_mtp_step(&m, 0, out, NULL) == -EINVAL);
+    assert(out[0] == -1 && !m.mtp.kv_pos && !m.tok_pos);
+    printf("  [PASS] test_prefill_failure\n");
+}
+
+static void test_bad_hsaco(void) {
+    struct {
+        Elf64_Ehdr e;
+        Elf64_Phdr ph;
+        Elf64_Shdr sh[3];
+        Elf64_Sym sym;
+        char strings[8];
+        uint8_t kd[64];
+        uint8_t text[4];
+    } obj = {0};
+    uint8_t *elf = (uint8_t *)&obj;
+    Elf64_Ehdr *e = &obj.e;
+    memcpy(e->e_ident, ELFMAG, SELFMAG);
+    e->e_ident[EI_CLASS] = ELFCLASS64;
+    e->e_ident[EI_DATA] = ELFDATA2LSB;
+    e->e_ident[EI_OSABI] = 64;
+    e->e_ident[EI_ABIVERSION] = 4;
+    e->e_type = ET_DYN;
+    e->e_machine = EM_AMDGPU;
+    e->e_flags = 0x4a;
+    e->e_ehsize = sizeof(*e);
+    e->e_phoff = (uint8_t *)&obj.ph - elf;
+    e->e_phnum = 1;
+    e->e_phentsize = sizeof(obj.ph);
+    e->e_shoff = (uint8_t *)obj.sh - elf;
+    e->e_shnum = 3;
+    e->e_shentsize = sizeof(obj.sh[0]);
+    obj.ph = (Elf64_Phdr){ .p_type = PT_LOAD, .p_flags = PF_R | PF_X, .p_offset = obj.kd - elf,
+                           .p_vaddr = 192, .p_memsz = 68, .p_filesz = 68 };
+    obj.sh[1] = (Elf64_Shdr){ .sh_type = SHT_SYMTAB, .sh_offset = (uint8_t *)&obj.sym - elf,
+                              .sh_size = sizeof(obj.sym), .sh_entsize = sizeof(obj.sym), .sh_link = 2 };
+    obj.sh[2] = (Elf64_Shdr){ .sh_type = SHT_STRTAB, .sh_offset = (uint8_t *)obj.strings - elf,
+                              .sh_size = sizeof(obj.strings) };
+    obj.sym = (Elf64_Sym){ .st_value = 192, .st_name = 1, .st_shndx = 1 };
+    memcpy(obj.strings + 1, "foo.kd", 7);
+    obj.kd[16] = 64;
+    obj.kd[57] = 4;
+#define FIND_KD() gzla_hsaco_find_kd_offset(elf, sizeof(obj), "foo", NULL, NULL, NULL)
+    assert(FIND_KD() == 0);
+    obj.kd[4] = 1;
+    assert(FIND_KD() < 0);
+    obj.kd[4] = 0;
+    obj.ph.p_flags = PF_R;
+    assert(FIND_KD() == -5);
+    obj.ph.p_flags |= PF_X;
+    obj.sym.st_value = 128;
+    assert(FIND_KD() == -5);
+    obj.sym.st_value = 192;
+    obj.ph.p_filesz = 63;
+    assert(FIND_KD() == -5);
+    obj.ph.p_filesz = 69;
+    assert(FIND_KD() < 0);
+    obj.ph.p_filesz = 68;
+    obj.strings[7] = 'x';
+    assert(FIND_KD() < 0);
+    obj.strings[7] = 0;
+    e->e_phoff = UINT64_MAX - 7;
+    assert(FIND_KD() < 0);
+#undef FIND_KD
+    printf("  [PASS] test_bad_hsaco\n");
+}
+
+static void test_bad_requests(void) {
+    const char *bad[] = { "{\"messages\":[}", "{\"stop\":[}", "{\"messages\":[{\"content\":[}]}",
+                          "{\"x\":]}", "{\"x\":[1,]}", "{\"x\":\"\\u0\"}", "{\"x\":1e}", "{\"x\":true" };
+    char out[128];
+    gzla_stop_list_t stops;
+    for (unsigned i = 0; i < sizeof(bad) / sizeof(*bad); ++i) {
+        assert(!gzla_server_build_chatml_prompt(bad[i], out, sizeof(out)));
+        gzla_server_parse_stops(bad[i], &stops);
+        assert(stops.count == 0);
+        assert(!gzla_server_thinking_disabled(bad[i]));
+    }
+    size_t n;
+#define LENGTH(s) gzla_server_body_length("POST / HTTP/1.1\r\nContent-Length: " s "\r\n\r\n", 100, &n)
+    assert(LENGTH("100") == 0 && n == 100);
+    assert(LENGTH("101") == 413 && LENGTH("184467440737095516160") == 413);
+    assert(LENGTH("-1") == 400 && LENGTH("4x") == 400);
+    assert(LENGTH("1\r\nContent-Length: 1") == 400);
+#undef LENGTH
+    printf("  [PASS] test_bad_requests\n");
 }
 
 static void test_gzla_pack_unpack_gemv(void) {
@@ -749,10 +919,10 @@ static void test_mtp_qwen4exp_schema_compat_and_rollback(void) {
         fwrite(&nl, 8, 1, fp); fwrite(tnames[i], 1, nl, fp);
         fwrite(&nd, 4, 1, fp); fwrite(&ne0s[i], 8, 1, fp);
         fwrite(&ttypes[i], 4, 1, fp); fwrite(&off, 8, 1, fp);
-        off += 128;
+        off += (gzla_gguf_row_bytes(ttypes[i], ne0s[i]) + 31u) & ~(size_t)31u;
     }
-    uint8_t pad[2048]; memset(pad, 0, sizeof(pad));
-    fwrite(pad, 1, sizeof(pad), fp);
+    assert(fseek(fp, (long)off + 31, SEEK_CUR) == 0);
+    fputc(0, fp);
     fclose(fp);
 
     gzla_mtp_info_t info;
@@ -775,6 +945,9 @@ static void test_mtp_qwen4exp_schema_compat_and_rollback(void) {
     char err[256] = {0};
     assert(gzla_mtp_validate_compat(&base_hp, &mtp_hp, &info, err, sizeof(err)) == 0);
 
+    mtp_hp.n_head_kv = 0;
+    assert(gzla_mtp_validate_compat(&base_hp, &mtp_hp, &info, err, sizeof(err)) != 0);
+    mtp_hp = base_hp;
     mtp_hp.n_embd = 2560; /* e.g. Qwen3.8-FN MTP paired with Qwen4-35B-A3B base */
     assert(gzla_mtp_validate_compat(&base_hp, &mtp_hp, &info, err, sizeof(err)) != 0);
     assert(strstr(err, "embedding_length mismatch") != NULL);
@@ -871,6 +1044,60 @@ static void write_kv_u32(FILE *fp, const char *k, uint32_t val) {
     fwrite(&val, 4, 1, fp);
 }
 
+static void test_gguf_bounds(void) {
+    const char *path = "build/test_bounds.gguf";
+    struct { uint32_t rank, type; uint64_t k, rows, offset; } cases[] = {
+        {1, GGML_TYPE_F32, 32, 0, 0}, /* exact fit */
+        {0, GGML_TYPE_F32, 32, 0, 0},
+        {1, GGML_TYPE_F32, 33, 0, 0},
+        {1, GGML_TYPE_F32, 1, 0, UINT64_MAX - 31},
+        {2, GGML_TYPE_F32, UINT32_MAX, UINT32_MAX, 0},
+        {2, GGML_TYPE_Q4_0, 16, 2, 0},
+        {1, GGML_TYPE_Q4_K, 32, 0, 0},
+        {1, 23, 256, 0, 0}, /* IQ4_XS */
+        {1, 999, 32, 0, 0},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+        FILE *fp = fopen(path, "wb");
+        assert(fp);
+        uint32_t hdr[2] = {0x46554747, 3};
+        uint64_t counts[3] = {1, 0, 1};
+        fwrite(hdr, sizeof(hdr), 1, fp);
+        fwrite(counts, sizeof(counts), 1, fp);
+        fputc('x', fp);
+        fwrite(&cases[i].rank, 4, 1, fp);
+        if (cases[i].rank) fwrite(&cases[i].k, 8, 1, fp);
+        if (cases[i].rank == 2) fwrite(&cases[i].rows, 8, 1, fp);
+        fwrite(&cases[i].type, 4, 1, fp);
+        fwrite(&cases[i].offset, 8, 1, fp);
+        assert(fseek(fp, ((ftell(fp) + 31) & ~31L) + 127, SEEK_SET) == 0);
+        fputc(0, fp);
+        fclose(fp);
+        gzla_gguf_t g;
+        assert((gzla_gguf_open(path, &g) == 0) == (i == 0));
+        gzla_gguf_close(&g);
+    }
+    remove(path);
+    printf("  [PASS] test_gguf_bounds\n");
+}
+
+static void test_q4_layouts(void) {
+    uint32_t unsupported[] = { 0, 320, 640, 768, 2560 };
+    uint8_t src[1600] = {0}, dst[1920] = {1};
+    for (unsigned i = 0; i < sizeof(unsupported) / sizeof(*unsupported); ++i) {
+        uint32_t k = unsupported[i];
+        assert(!gzla_repack_q4_0_bytes(1, k) && !gzla_repack_q4_1_bytes(1, k));
+        gzla_repack_q4_0_to_g32(src, dst, 1, k);
+        gzla_repack_q4_1_to_g32a(src, dst, 1, k);
+        assert(dst[0] == 1);
+    }
+    assert(gzla_repack_q4_0_bytes(1, 256) == 160);
+    assert(gzla_repack_q4_1_bytes(1, 512) == 384);
+    assert(gzla_repack_q4_0_bytes(1, 2048) == 1280);
+    assert(!gzla_repack_q4_1_bytes(UINT64_MAX, 1024));
+    printf("  [PASS] test_q4_layouts\n");
+}
+
 static void test_flash_next_dequant_rows(void) {
     /* 1. IQ4_NL (32 weights, 18 bytes) */
     static const int8_t iq4nl_lut[16] = {
@@ -965,10 +1192,12 @@ static void test_flash_next_split_gguf_and_mtp_compat(void) {
     /* Shard 2: 2 F32 tensors */
     {
         FILE *fp = fopen(p2, "wb"); assert(fp != NULL);
-        uint64_t nt = 2, nkv = 1;
+        uint64_t nt = 2, nkv = 3;
         fwrite(&magic, 4, 1, fp); fwrite(&ver, 4, 1, fp);
         fwrite(&nt, 8, 1, fp); fwrite(&nkv, 8, 1, fp);
         write_kv_u32(fp, "split.no", 1);
+        write_kv_u32(fp, "split.count", 3);
+        write_kv_u32(fp, "split.tensors.count", 3);
         const char *t1 = "blk.0.ssm_a", *t2 = "blk.47.attn_q_norm.weight";
         uint64_t l1 = strlen(t1), l2 = strlen(t2), ne1 = 4, ne2 = 4, o1 = 0, o2 = 32;
         uint32_t nd = 1, ty = GGML_TYPE_F32;
@@ -986,10 +1215,12 @@ static void test_flash_next_split_gguf_and_mtp_compat(void) {
     /* Shard 3: 1 IQ4_NL PLE tensor */
     {
         FILE *fp = fopen(p3, "wb"); assert(fp != NULL);
-        uint64_t nt = 1, nkv = 1;
+        uint64_t nt = 1, nkv = 3;
         fwrite(&magic, 4, 1, fp); fwrite(&ver, 4, 1, fp);
         fwrite(&nt, 8, 1, fp); fwrite(&nkv, 8, 1, fp);
         write_kv_u32(fp, "split.no", 2);
+        write_kv_u32(fp, "split.count", 3);
+        write_kv_u32(fp, "split.tensors.count", 3);
         const char *t3 = "per_layer_token_embd.weight";
         uint64_t l3 = strlen(t3), ne3 = 32, o3 = 0;
         uint32_t nd = 1, ty = GGML_TYPE_IQ4_NL;
@@ -1046,13 +1277,15 @@ static void test_flash_next_split_gguf_and_mtp_compat(void) {
         uint64_t ne0[10] = { 2560, 10240, 5120, 10240, 10240, 10240, 2560, 6144, 2560, 2560 };
         uint64_t off = 0;
         for (int i = 0; i < 10; i++) {
-            uint64_t nl = strlen(tn[i]); uint32_t nd = 1;
+            uint64_t nl = strlen(tn[i]); uint32_t nd = i == 1 ? 2 : 1;
+            uint64_t dims[] = { i == 1 ? 2560 : ne0[i], 4 };
             fwrite(&nl, 8, 1, fp); fwrite(tn[i], 1, nl, fp);
-            fwrite(&nd, 4, 1, fp); fwrite(&ne0[i], 8, 1, fp);
+            fwrite(&nd, 4, 1, fp); fwrite(dims, 8, nd, fp);
             fwrite(&tt[i], 4, 1, fp); fwrite(&off, 8, 1, fp);
-            off += 128;
+            off += (gzla_gguf_row_bytes(tt[i], ne0[i]) + 31u) & ~(size_t)31u;
         }
-        uint8_t pad[2048] = {0}; fwrite(pad, 1, sizeof(pad), fp);
+        assert(fseek(fp, (long)off + 31, SEEK_CUR) == 0);
+        fputc(0, fp);
         fclose(fp);
     }
 
@@ -1074,6 +1307,25 @@ static void test_flash_next_split_gguf_and_mtp_compat(void) {
 
     gzla_gguf_close(&gmtp);
     gzla_gguf_close(&g);
+    /* Replace shard 3 with a duplicate of a tensor from shard 2. */
+    FILE *fp = fopen(p3, "wb");
+    assert(fp);
+    uint64_t counts[] = {1, 3};
+    fwrite(&magic, 4, 1, fp); fwrite(&ver, 4, 1, fp);
+    fwrite(counts, sizeof(counts), 1, fp);
+    write_kv_u32(fp, "split.no", 2);
+    write_kv_u32(fp, "split.count", 3);
+    write_kv_u32(fp, "split.tensors.count", 3);
+    const char dup[] = "blk.0.ssm_a";
+    uint64_t len = strlen(dup), k = 4, offset = 0;
+    uint32_t rank = 1, type = GGML_TYPE_F32;
+    fwrite(&len, 8, 1, fp); fwrite(dup, 1, len, fp);
+    fwrite(&rank, 4, 1, fp); fwrite(&k, 8, 1, fp);
+    fwrite(&type, 4, 1, fp); fwrite(&offset, 8, 1, fp);
+    assert(fseek(fp, 64, SEEK_CUR) == 0);
+    fputc(0, fp);
+    fclose(fp);
+    assert(gzla_gguf_open(p1, &g) != 0 && !g.n_shards && !g.tensors);
     remove(p1); remove(p2); remove(p3); remove(pmtp);
     printf("  [PASS] test_flash_next_split_gguf_and_mtp_compat (3-shard GGUF + D=2560 L=48 MTP)\n");
 }
@@ -1082,6 +1334,12 @@ int main(void) {
     printf("Running Gorgonzola C unit tests...\n");
     test_arch_profiles();
     test_aql_packet_layout();
+    test_aql_faults();
+    test_prefill_failure();
+    test_bad_hsaco();
+    test_bad_requests();
+    test_gguf_bounds();
+    test_q4_layouts();
     test_gzla_pack_unpack_gemv();
     test_server_reasoning_and_chatml();
     test_server_stops_and_tokenize();

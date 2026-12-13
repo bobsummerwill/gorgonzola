@@ -8,6 +8,7 @@
  *  - Padded LDS stride (72 halves = 144B, 16B aligned for ds_load_b128)
  *  - 2D Grid: wg_x = 128 (4 wave32s), grid_x = ceil(M/64)*128, grid_y = ceil(T/64)
  */
+#include "entry.h"
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 
 typedef half  half8  __attribute__((ext_vector_type(8)));
@@ -37,7 +38,7 @@ static __attribute__((always_inline)) half16 load_half16_vec(local const half *p
     return out;
 }
 
-kernel void gemm_q4_gzla(global const unsigned char *restrict w_q4,
+GZLA_KERNEL void gemm_q4_gzla(global const unsigned char *restrict w_q4,
                          global const float *restrict X,
                          global float *restrict Y,
                          unsigned int M,
