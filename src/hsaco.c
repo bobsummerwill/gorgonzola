@@ -1,5 +1,7 @@
 #include "hsaco.h"
+#include "abi_hash.h"
 #include <elf.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -72,7 +74,8 @@ int gzla_hsaco_find_kd_offset(const uint8_t *elf, size_t elf_size,
                               const char *kernel_name,
                               uint64_t *vaddr_out,
                               uint32_t *group_seg_out,
-                              uint32_t *priv_seg_out) {
+                              uint32_t *priv_seg_out,
+                              uint32_t *kernarg_size_out) {
     if (!valid_elf(elf, elf_size)) return -2;
     const Elf64_Ehdr *eh = (const Elf64_Ehdr *)elf;
     char kd_name[256];
@@ -102,13 +105,40 @@ int gzla_hsaco_find_kd_offset(const uint8_t *elf, size_t elf_size,
             if (vaddr_out) *vaddr_out = va;
             if (group_seg_out) *group_seg_out = group;
             if (priv_seg_out) *priv_seg_out = priv;
+            if (kernarg_size_out) *kernarg_size_out = args;
             return 0;
         }
     }
     return -4;
 }
 
-int gzla_hsaco_load(gzla_kfd_t *kfd, const char *path, gzla_hsaco_t *out) {
+/* valid_elf has checked the section, string and symbol tables. Check every
+ * definition (including .dynsym) against readable bytes in a load segment. */
+static bool matches_abi(const uint8_t *elf) {
+    const Elf64_Ehdr *eh = (const Elf64_Ehdr *)elf;
+    const Elf64_Shdr *sh = (const Elf64_Shdr *)(elf + eh->e_shoff);
+    bool found = false;
+    for (unsigned i = 0; i < eh->e_shnum; ++i) {
+        if (sh[i].sh_type != SHT_SYMTAB && sh[i].sh_type != SHT_DYNSYM) continue;
+        const char *names = (const char *)elf + sh[sh[i].sh_link].sh_offset;
+        const Elf64_Sym *syms = (const Elf64_Sym *)(elf + sh[i].sh_offset);
+        for (size_t j = 0; j < sh[i].sh_size / sizeof(*syms); ++j) {
+            const Elf64_Sym *sym = &syms[j];
+            if (strcmp(names + sym->st_name, "gzla_abi_hash")) continue;
+            uint64_t hash;
+            const uint8_t *p = file_backed(elf, sym->st_value, sizeof(hash), PF_R);
+            if (!p || sym->st_size != sizeof(hash) || !sym->st_shndx ||
+                sym->st_shndx >= eh->e_shnum || ELF64_ST_TYPE(sym->st_info) != STT_OBJECT)
+                return false;
+            memcpy(&hash, p, sizeof(hash));
+            if (hash != GZLA_ABI_HASH) return false;
+            found = true;
+        }
+    }
+    return found;
+}
+
+int gzla_hsaco_read(const char *path, gzla_hsaco_t *out) {
     memset(out, 0, sizeof(*out));
     FILE *f = fopen(path, "rb");
     if (!f) {
@@ -125,13 +155,30 @@ int gzla_hsaco_load(gzla_kfd_t *kfd, const char *path, gzla_hsaco_t *out) {
     if (fread(elf, 1, (size_t)sz, f) != (size_t)sz) { free(elf); fclose(f); return -1; }
     fclose(f);
 
-    const Elf64_Ehdr *eh = (const Elf64_Ehdr *)elf;
     if (!valid_elf(elf, (size_t)sz)) {
         fprintf(stderr, "[hsaco] %s invalid or incompatible gfx1151 ELF64\n", path);
         free(elf);
         return -2;
     }
 
+    if (!matches_abi(elf)) {
+        fprintf(stderr, "[hsaco] %s missing or mismatched ABI hash (expected %016lx)\n",
+                path, (unsigned long)GZLA_ABI_HASH);
+        free(elf);
+        return -EINVAL;
+    }
+    out->elf_copy = elf;
+    out->elf_size = (size_t)sz;
+    return 0;
+}
+
+int gzla_hsaco_load(gzla_kfd_t *kfd, const char *path, gzla_hsaco_t *out) {
+    gzla_hsaco_t file;
+    memset(out, 0, sizeof(*out));
+    int rc = gzla_hsaco_read(path, &file);
+    if (rc) return rc;
+    uint8_t *elf = file.elf_copy;
+    const Elf64_Ehdr *eh = (const Elf64_Ehdr *)elf;
     const Elf64_Phdr *phdrs = (const Elf64_Phdr *)(elf + eh->e_phoff);
     uint64_t min_va = UINT64_MAX, max_va = 0;
     for (uint16_t p = 0; p < eh->e_phnum; p++) {
@@ -167,7 +214,7 @@ int gzla_hsaco_load(gzla_kfd_t *kfd, const char *path, gzla_hsaco_t *out) {
     gzla_kfd_mark_cpu_write(kfd);
     out->min_vaddr = min_va;
     out->elf_copy  = elf;
-    out->elf_size  = (size_t)sz;
+    out->elf_size  = file.elf_size;
     return 0;
 }
 
@@ -177,7 +224,7 @@ int gzla_hsaco_get_kernel(const gzla_hsaco_t *mod, const char *kernel_name,
     uint64_t vaddr = 0;
     uint32_t gseg = 0, pseg = 0;
     int rc = gzla_hsaco_find_kd_offset(mod->elf_copy, mod->elf_size, kernel_name,
-                                       &vaddr, &gseg, &pseg);
+                                       &vaddr, &gseg, &pseg, &out->kernarg_size);
     if (rc != 0) return rc;
     out->kernel_object        = mod->code_buf.gpu_va + (vaddr - mod->min_vaddr);
     out->group_segment_size   = gseg;

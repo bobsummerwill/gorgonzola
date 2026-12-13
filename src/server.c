@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <math.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -27,13 +28,47 @@ static double now_sec(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
-static ssize_t send_all(int fd, const void *buf, size_t len) {
+typedef struct {
+    int fd;
+    bool peer_gone;
+    double send_wait_left;
+} connection_t;
+
+static bool disconnected(connection_t *conn) {
+    if (conn->peer_gone) return true;
+    char byte;
+    ssize_t n = recv(conn->fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+        conn->peer_gone = true;
+    if (n == 0) {
+        /* A client can shutdown(SHUT_WR) and still read the response. EOF
+         * alone is ambiguous, so only cancel on a hangup or socket error. */
+        struct pollfd p = { .fd = conn->fd };
+        if (poll(&p, 1, 0) > 0 && (p.revents & (POLLHUP | POLLERR | POLLNVAL)))
+            conn->peer_gone = true;
+    }
+    return conn->peer_gone;
+}
+
+static ssize_t send_all(connection_t *conn, const void *buf, size_t len) {
+    if (conn->peer_gone) return -1;
     const uint8_t *p = (const uint8_t *)buf;
     size_t sent = 0;
     while (sent < len && !g_stop) {
-        ssize_t n = send(fd, p + sent, len - sent, MSG_NOSIGNAL);
+        ssize_t n = send(conn->fd, p + sent, len - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
         if (n <= 0) {
             if (n < 0 && errno == EINTR && !g_stop) continue;
+            /* SO_SNDTIMEO restarts after partial writes. Charge only time
+             * blocked on output against one budget for the whole response. */
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && conn->send_wait_left > 0) {
+                struct pollfd out = { .fd = conn->fd, .events = POLLOUT };
+                double start = now_sec();
+                int rc = poll(&out, 1, (int)ceil(conn->send_wait_left * 1000));
+                int err = errno;
+                conn->send_wait_left -= now_sec() - start;
+                if ((rc > 0 && out.revents == POLLOUT) || (rc < 0 && err == EINTR)) continue;
+            }
+            conn->peer_gone = true;
             return -1;
         }
         sent += (size_t)n;
@@ -41,7 +76,7 @@ static ssize_t send_all(int fd, const void *buf, size_t len) {
     return sent == len ? (ssize_t)sent : -1;
 }
 
-static void send_json(int fd, int status, const char *status_text, const char *body) {
+static void send_json(connection_t *conn, int status, const char *status_text, const char *body) {
     size_t blen = strlen(body);
     char hdr[512];
     int hlen = snprintf(hdr, sizeof(hdr),
@@ -51,25 +86,25 @@ static void send_json(int fd, int status, const char *status_text, const char *b
         "Access-Control-Allow-Origin: *\r\n"
         "Connection: close\r\n\r\n",
         status, status_text, blen);
-    send_all(fd, hdr, (size_t)hlen);
-    send_all(fd, body, blen);
+    send_all(conn, hdr, (size_t)hlen);
+    send_all(conn, body, blen);
 }
 
-static void send_error_json(int fd, int status, const char *status_text, const char *msg, const char *type) {
+static void send_error_json(connection_t *conn, int status, const char *status_text, const char *msg, const char *type) {
     char body[512];
     snprintf(body, sizeof(body),
              "{\"error\":{\"message\":\"%s\",\"type\":\"%s\"}}", msg, type);
-    send_json(fd, status, status_text, body);
+    send_json(conn, status, status_text, body);
 }
 
-static void send_sse_headers(int fd) {
+static void send_sse_headers(connection_t *conn) {
     const char *hdr =
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: text/event-stream\r\n"
         "Cache-Control: no-cache\r\n"
         "Access-Control-Allow-Origin: *\r\n"
         "Connection: close\r\n\r\n";
-    send_all(fd, hdr, strlen(hdr));
+    send_all(conn, hdr, strlen(hdr));
 }
 
 /* Escape raw bytes as JSON string contents (no surrounding quotes) */
@@ -200,7 +235,8 @@ static const char *json_skip_str(const char *p) {
         ++p;
         if (*p == 'u') {
             uint32_t cp;
-            if (!parse_hex4(p + 1, &cp)) return NULL;
+            /* Decoded strings are consumed by NUL-terminated C APIs. */
+            if (!parse_hex4(p + 1, &cp) || !cp) return NULL;
             p += 4;
         } else if (!*p || !strchr("\"\\/bfnrt", *p)) return NULL;
     }
@@ -418,12 +454,17 @@ size_t gzla_server_build_chatml_prompt(const char *body, char *out, size_t cap) 
         role[0] = '\0';
         content[0] = '\0';
         const char *rp = json_find_key_obj(p, "role");
-        if (rp) json_parse_str(rp, role, sizeof(role));
+        if (rp && *rp == '"') {
+            const char *end = json_skip_value(rp);
+            if (!end || (size_t)(end - rp) > sizeof(role) + 1) { free(content); return 0; }
+            json_parse_str(rp, role, sizeof(role));
+        }
         const char *cp = json_find_key_obj(p, "content");
         if (cp) parse_message_content(cp, content, ccap);
-        if (role[0] && o + 64 < cap) {
+        if (role[0]) {
             int w = snprintf(out + o, cap - o, "<|im_start|>%s\n%s<|im_end|>\n", role, content);
-            if (w > 0) o += ((size_t)w < cap - o) ? (size_t)w : (cap - o - 1);
+            if (w < 0 || (size_t)w >= cap - o) { free(content); return 0; }
+            o += (size_t)w;
             n_msgs++;
         }
         p = obj_end;
@@ -433,11 +474,10 @@ size_t gzla_server_build_chatml_prompt(const char *body, char *out, size_t cap) 
     bool no_think = gzla_server_thinking_disabled(body);
     const char *asst = no_think ? "<|im_start|>assistant\n<think>\n\n</think>\n\n"
                                 : "<|im_start|>assistant\n";
-    if (o + strlen(asst) + 1 <= cap) {
-        int w = snprintf(out + o, cap - o, "%s", asst);
-        if (w > 0) o += ((size_t)w < cap - o) ? (size_t)w : (cap - o - 1);
-    }
-    return o;
+    size_t tail = strlen(asst);
+    if (tail >= cap - o) return 0;
+    memcpy(out + o, asst, tail + 1);
+    return o + tail;
 }
 
 /* Parse OpenAI "stop" field (either string or array of strings) */
@@ -558,7 +598,9 @@ static int cmp_cand_desc(const void *a, const void *b) {
     return (pb > pa) - (pb < pa);
 }
 
-static int32_t sample_logits(const float *logits, uint32_t n, float temp, float top_p) {
+int32_t gzla_server_sample_logits(const float *logits, uint32_t n, float temp, float top_p) {
+    if (!logits || !n || !isfinite(temp) || !isfinite(top_p)) return -EINVAL;
+    for (uint32_t i = 0; i < n; ++i) if (!isfinite(logits[i])) return -EIO;
     if (temp <= 1e-5f) {
         int32_t bi = 0; float bv = logits[0];
         for (uint32_t i = 1; i < n; i++) {
@@ -568,8 +610,8 @@ static int32_t sample_logits(const float *logits, uint32_t n, float temp, float 
     }
     /* Top-64 shortlist -> softmax -> nucleus top_p */
     cand_t top[64];
-    int k = 64;
-    for (int i = 0; i < k; i++) { top[i].id = 0; top[i].p = -1e30f; }
+    int k = n < 64 ? (int)n : 64;
+    for (int i = 0; i < k; i++) { top[i].id = 0; top[i].p = -INFINITY; }
     for (uint32_t i = 0; i < n; i++) {
         float v = logits[i];
         if (v > top[k - 1].p) {
@@ -602,30 +644,30 @@ static int32_t sample_logits(const float *logits, uint32_t n, float temp, float 
     return top[0].id;
 }
 
-static void handle_tokenize(int fd, gzla_qwen4_t *model, const char *body) {
+static void handle_tokenize(connection_t *conn, gzla_qwen4_t *model, const char *body) {
     size_t body_len = strlen(body);
     const char *cp = json_find_key_obj(body, "content");
     if (!cp) cp = json_find_key_obj(body, "text");
     if (!cp) cp = json_find_key_obj(body, "prompt");
     if (!cp || *cp != '"') {
-        send_error_json(fd, 400, "Bad Request", "missing content string", "invalid_request_error");
+        send_error_json(conn, 400, "Bad Request", "missing content string", "invalid_request_error");
         return;
     }
     size_t text_cap = body_len + 64;
     char *text = (char *)malloc(text_cap);
     if (!text) {
-        send_error_json(fd, 500, "Internal Server Error", "oom", "server_error");
+        send_error_json(conn, 500, "Internal Server Error", "oom", "server_error");
         return;
     }
     size_t text_len = 0;
     if (!json_parse_str_len(cp, text, text_cap, &text_len)) {
         free(text);
-        send_error_json(fd, 400, "Bad Request", "invalid content string", "invalid_request_error");
+        send_error_json(conn, 400, "Bad Request", "invalid content string", "invalid_request_error");
         return;
     }
     if (text_len == 0) {
         free(text);
-        send_json(fd, 200, "OK", "{\"tokens\":[]}");
+        send_json(conn, 200, "OK", "{\"tokens\":[]}");
         return;
     }
     /* Allow sizing prompts larger than max_ctx (e.g. deep-needle.py binary search) */
@@ -635,31 +677,33 @@ static void handle_tokenize(int fd, gzla_qwen4_t *model, const char *body) {
     int32_t *toks = (int32_t *)malloc(max_toks * sizeof(int32_t));
     if (!toks) {
         free(text);
-        send_error_json(fd, 500, "Internal Server Error", "oom", "server_error");
+        send_error_json(conn, 500, "Internal Server Error", "oom", "server_error");
         return;
     }
     int n_toks = gzla_gguf_encode_simple(&model->gguf, text, toks, (int)max_toks);
     free(text);
     if (n_toks <= 0) {
         free(toks);
-        send_error_json(fd, 400, "Bad Request", "unencodable text", "invalid_request_error");
+        send_error_json(conn, 400, "Bad Request",
+                        n_toks == -ENOSPC ? "token limit exceeded" : "unencodable text",
+                        "invalid_request_error");
         return;
     }
     char *resp = gzla_server_format_tokens_json(toks, n_toks);
     free(toks);
     if (!resp) {
-        send_error_json(fd, 500, "Internal Server Error", "oom", "server_error");
+        send_error_json(conn, 500, "Internal Server Error", "oom", "server_error");
         return;
     }
-    send_json(fd, 200, "OK", resp);
+    send_json(conn, 200, "OK", resp);
     free(resp);
 }
 
-static int send_sse_delta(int fd, long now_ts, const char *esc_model, bool is_chat,
+static int send_sse_delta(connection_t *conn, long now_ts, const char *esc_model, bool is_chat,
                           bool *sent_role, const char *text, size_t len) {
     if (len == 0) return 0;
     size_t ecap = len * 6u + 32u;
-    size_t ccap = ecap + 512u;
+    size_t ccap = ecap + strlen(esc_model) + 512u;
     char *esc = (char *)malloc(ecap);
     char *chunk = (char *)malloc(ccap);
     if (!esc || !chunk) { free(esc); free(chunk); return -1; }
@@ -683,37 +727,43 @@ static int send_sse_delta(int fd, long now_ts, const char *esc_model, bool is_ch
             "\"model\":\"%s\",\"choices\":[{\"index\":0,\"text\":\"%s\",\"finish_reason\":null}]}\n\n",
             now_ts, now_ts, esc_model, esc);
     }
-    int rc = (send_all(fd, chunk, strlen(chunk)) < 0) ? -1 : 0;
+    int rc = (send_all(conn, chunk, strlen(chunk)) < 0) ? -1 : 0;
     free(esc);
     free(chunk);
     return rc;
 }
 
-static void inference_failed(int fd, gzla_qwen4_t *model, bool streaming) {
-    if (!streaming) send_error_json(fd, 500, "Internal Server Error", "inference failed", "server_error");
+static void inference_failed(connection_t *conn, gzla_qwen4_t *model, bool streaming) {
+    if (streaming) {
+        static const char event[] =
+            "data: {\"error\":{\"message\":\"inference failed\",\"type\":\"server_error\"}}\n\n";
+        send_all(conn, event, sizeof(event) - 1);
+    } else {
+        send_error_json(conn, 500, "Internal Server Error", "inference failed", "server_error");
+    }
     gzla_kfd_fault(&model->kfd, -EIO);
     g_stop = 1;
 }
 
-static void handle_generate(int fd, gzla_qwen4_t *model, const char *model_id,
+static void handle_generate(connection_t *conn, gzla_qwen4_t *model, const char *model_id,
                             const char *body, bool is_chat) {
     size_t body_len = strlen(body);
     size_t prompt_cap = body_len + 4096;
     if (prompt_cap < 65536) prompt_cap = 65536;
     char *prompt = (char *)calloc(1, prompt_cap);
-    if (!prompt) { send_error_json(fd, 500, "Internal Server Error", "oom", "server_error"); return; }
+    if (!prompt) { send_error_json(conn, 500, "Internal Server Error", "oom", "server_error"); return; }
 
     if (is_chat) {
         if (gzla_server_build_chatml_prompt(body, prompt, prompt_cap) == 0) {
             free(prompt);
-            send_error_json(fd, 400, "Bad Request", "missing messages", "invalid_request_error");
+            send_error_json(conn, 400, "Bad Request", "missing or oversized messages", "invalid_request_error");
             return;
         }
     } else {
         const char *pp = json_find_key_obj(body, "prompt");
         if (!pp || !json_parse_str(pp, prompt, prompt_cap)) {
             free(prompt);
-            send_error_json(fd, 400, "Bad Request", "missing prompt", "invalid_request_error");
+            send_error_json(conn, 400, "Bad Request", "missing prompt", "invalid_request_error");
             return;
         }
     }
@@ -725,6 +775,11 @@ static void handle_generate(int fd, gzla_qwen4_t *model, const char *model_id,
     if ((uint32_t)max_tokens > model->max_ctx) max_tokens = (int)model->max_ctx;
     float temp  = (float)json_get_num(body, "temperature", 0.0);
     float top_p = (float)json_get_num(body, "top_p", 0.95);
+    if (!isfinite(temp) || !isfinite(top_p)) {
+        free(prompt);
+        send_error_json(conn, 400, "Bad Request", "invalid sampling parameters", "invalid_request_error");
+        return;
+    }
     if (top_p <= 0.0f || top_p > 1.0f) top_p = 0.95f;
     bool stream = json_get_bool(body, "stream", false);
     bool include_usage = false;
@@ -734,18 +789,18 @@ static void handle_generate(int fd, gzla_qwen4_t *model, const char *model_id,
     gzla_stop_list_t stops;
     gzla_server_parse_stops(body, &stops);
 
-    int32_t *toks = (int32_t *)malloc(((size_t)model->max_ctx + 1u) * sizeof(int32_t));
-    if (!toks) { free(prompt); send_error_json(fd, 500, "Internal Server Error", "oom", "server_error"); return; }
-    int n_prompt = gzla_gguf_encode_simple(&model->gguf, prompt, toks, (int)model->max_ctx + 1);
+    int32_t *toks = (int32_t *)malloc((size_t)model->max_ctx * sizeof(int32_t));
+    if (!toks) { free(prompt); send_error_json(conn, 500, "Internal Server Error", "oom", "server_error"); return; }
+    int n_prompt = gzla_gguf_encode_simple(&model->gguf, prompt, toks, (int)model->max_ctx);
     free(prompt);
-    if (n_prompt <= 0) {
+    if (n_prompt <= 0 && n_prompt != -ENOSPC) {
         free(toks);
-        send_error_json(fd, 400, "Bad Request", "empty prompt", "invalid_request_error");
+        send_error_json(conn, 400, "Bad Request", "empty or unencodable prompt", "invalid_request_error");
         return;
     }
-    if ((uint32_t)n_prompt > model->max_ctx) {
+    if (n_prompt == -ENOSPC) {
         free(toks);
-        send_error_json(fd, 400, "Bad Request", "prompt exceeds max_ctx", "invalid_request_error");
+        send_error_json(conn, 400, "Bad Request", "prompt exceeds max_ctx", "invalid_request_error");
         return;
     }
     /* Reserve space within max_ctx so decode never overflows KV cache */
@@ -762,17 +817,19 @@ static void handle_generate(int fd, gzla_qwen4_t *model, const char *model_id,
     const float *logits = NULL;
     for (uint32_t off = 0; off < (uint32_t)n_prompt && !g_stop;) {
         uint32_t chunk = (uint32_t)n_prompt - off;
-        if (chunk > Q4_BATCH_MAX) chunk = Q4_BATCH_MAX;
-        logits = gzla_qwen4_prefill(model, toks + off, chunk, off + chunk == (uint32_t)n_prompt);
-        if (model->kfd.faulted || model->tok_pos != off + chunk) break;
+        if (disconnected(conn)) { free(toks); return; }
+        uint32_t limit = model->prefill_limit ? model->prefill_limit : Q4_BATCH_MAX;
+        if (chunk > limit) chunk = limit;
+        if (gzla_qwen4_prefill(model, toks + off, chunk, off + chunk == (uint32_t)n_prompt,
+                               &logits) != 0) break;
         off += chunk;
     }
-    if (logits) next_tok = sample_logits(logits, model->hp.vocab_size, temp, top_p);
+    if (logits) next_tok = gzla_server_sample_logits(logits, model->hp.vocab_size, temp, top_p);
     double t_pf = now_sec() - t_pf0;
     free(toks);
     if (g_stop) return;
     if (!logits || model->kfd.faulted || next_tok < 0 || (uint32_t)next_tok >= model->hp.vocab_size) {
-        inference_failed(fd, model, false);
+        inference_failed(conn, model, false);
         return;
     }
 
@@ -782,14 +839,14 @@ static void handle_generate(int fd, gzla_qwen4_t *model, const char *model_id,
 
     size_t out_cap = 65536;
     char *out_buf = (char *)calloc(1, out_cap);
-    if (!out_buf) { send_error_json(fd, 500, "Internal Server Error", "oom", "server_error"); return; }
+    if (!out_buf) { send_error_json(conn, 500, "Internal Server Error", "oom", "server_error"); return; }
     size_t out_len = 0;
     char pending[GZLA_MAX_STOP_LEN + 512];
     size_t pend_len = 0;
     bool sent_role = false;
     const char *finish_reason = "length";
 
-    if (stream) send_sse_headers(fd);
+    if (stream) send_sse_headers(conn);
 
     double t_dec0 = now_sec();
     int n_gen = 0;
@@ -797,6 +854,7 @@ static void handle_generate(int fd, gzla_qwen4_t *model, const char *model_id,
     int32_t spec_buf[Q4_MTP_MAX_DRAFT + 1];
     int spec_pos = 0, spec_len = 0;
     for (int step = 0; step < max_tokens && !g_stop; step++) {
+        if (conn->peer_gone || (!stream && step % 8 == 0 && disconnected(conn))) break;
         if (next_tok == eos ||
             (im_end >= 0 && next_tok == im_end) ||
             (eot >= 0 && next_tok == eot)) {
@@ -808,14 +866,14 @@ static void handle_generate(int fd, gzla_qwen4_t *model, const char *model_id,
         n_gen++;
         if (stream) {
             if (stops.count == 0) {
-                if (send_sse_delta(fd, now_ts, esc_model, is_chat, &sent_role, piece, plen) < 0) break;
+                if (send_sse_delta(conn, now_ts, esc_model, is_chat, &sent_role, piece, plen) < 0) break;
             } else {
                 if (pend_len + plen >= sizeof(pending)) {
                     /* Flush safe prefix if pending buffer fills */
                     size_t hold = gzla_server_stop_holdback(pending, pend_len, &stops);
                     size_t emit = pend_len - hold;
                     if (emit > 0) {
-                        if (send_sse_delta(fd, now_ts, esc_model, is_chat, &sent_role, pending, emit) < 0) break;
+                        if (send_sse_delta(conn, now_ts, esc_model, is_chat, &sent_role, pending, emit) < 0) break;
                         memmove(pending, pending + emit, hold);
                         pend_len = hold;
                     }
@@ -827,7 +885,7 @@ static void handle_generate(int fd, gzla_qwen4_t *model, const char *model_id,
                 size_t match_pos = 0;
                 if (gzla_server_check_stop(pending, pend_len, &stops, &match_pos)) {
                     if (match_pos > 0) {
-                        send_sse_delta(fd, now_ts, esc_model, is_chat, &sent_role, pending, match_pos);
+                        send_sse_delta(conn, now_ts, esc_model, is_chat, &sent_role, pending, match_pos);
                     }
                     pend_len = 0;
                     finish_reason = "stop";
@@ -837,7 +895,7 @@ static void handle_generate(int fd, gzla_qwen4_t *model, const char *model_id,
                 size_t hold = gzla_server_stop_holdback(pending, pend_len, &stops);
                 size_t emit = pend_len - hold;
                 if (emit > 0) {
-                    if (send_sse_delta(fd, now_ts, esc_model, is_chat, &sent_role, pending, emit) < 0) break;
+                    if (send_sse_delta(conn, now_ts, esc_model, is_chat, &sent_role, pending, emit) < 0) break;
                     memmove(pending, pending + emit, hold);
                     pend_len = hold;
                 }
@@ -849,7 +907,7 @@ static void handle_generate(int fd, gzla_qwen4_t *model, const char *model_id,
                 char *nb = (char *)realloc(out_buf, ncap);
                 if (!nb) {
                     free(out_buf);
-                    send_error_json(fd, 500, "Internal Server Error", "oom", "server_error");
+                    send_error_json(conn, 500, "Internal Server Error", "oom", "server_error");
                     return;
                 }
                 out_buf = nb;
@@ -889,15 +947,15 @@ static void handle_generate(int fd, gzla_qwen4_t *model, const char *model_id,
             next_tok = gzla_qwen4_forward_argmax(model, next_tok);
         } else {
             const float *dlogits = gzla_qwen4_forward(model, next_tok, true);
-            next_tok = dlogits ? sample_logits(dlogits, model->hp.vocab_size, temp, top_p) : -1;
+            next_tok = dlogits ? gzla_server_sample_logits(dlogits, model->hp.vocab_size, temp, top_p) : -1;
         }
         if (model->kfd.faulted || next_tok < 0 || (uint32_t)next_tok >= model->hp.vocab_size) {
             free(out_buf);
-            inference_failed(fd, model, stream);
+            inference_failed(conn, model, stream);
             return;
         }
     }
-    if (g_stop) { free(out_buf); return; }
+    if (g_stop || conn->peer_gone) { free(out_buf); return; }
     (void)hit_stop;
     double t_dec = now_sec() - t_dec0;
     double pf_ms  = t_pf * 1000.0;
@@ -909,7 +967,7 @@ static void handle_generate(int fd, gzla_qwen4_t *model, const char *model_id,
 
     if (stream) {
         if (pend_len > 0) {
-            send_sse_delta(fd, now_ts, esc_model, is_chat, &sent_role, pending, pend_len);
+            send_sse_delta(conn, now_ts, esc_model, is_chat, &sent_role, pending, pend_len);
             pend_len = 0;
         }
         char fin[1024];
@@ -924,9 +982,9 @@ static void handle_generate(int fd, gzla_qwen4_t *model, const char *model_id,
                 "\"model\":\"%s\",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"%s\"}]}\n\n",
                 now_ts, now_ts, esc_model, finish_reason);
         }
-        send_all(fd, fin, strlen(fin));
+        send_all(conn, fin, strlen(fin));
         if (include_usage) {
-            char uchk[1024];
+            char uchk[1024 + sizeof(esc_model)];
             snprintf(uchk, sizeof(uchk),
                 "data: {\"id\":\"gzla-%ld\",\"object\":\"%s\",\"created\":%ld,\"model\":\"%s\","
                 "\"choices\":[],"
@@ -937,9 +995,9 @@ static void handle_generate(int fd, gzla_qwen4_t *model, const char *model_id,
                 n_prompt, n_gen, n_prompt + n_gen,
                 n_prompt, pf_ms, pf_ms_per_tok, pf_tps,
                 n_gen, dec_ms, dec_ms_per_tok, dec_tps);
-            send_all(fd, uchk, strlen(uchk));
+            send_all(conn, uchk, strlen(uchk));
         }
-        send_all(fd, "data: [DONE]\n\n", 14);
+        send_all(conn, "data: [DONE]\n\n", 14);
     } else {
         size_t ecap = out_len * 6u + 64u;
         size_t rcap = ecap + 2048u;
@@ -947,7 +1005,7 @@ static void handle_generate(int fd, gzla_qwen4_t *model, const char *model_id,
         char *resp = (char *)malloc(rcap);
         if (!esc || !resp) {
             free(esc); free(resp); free(out_buf);
-            send_error_json(fd, 500, "Internal Server Error", "oom", "server_error");
+            send_error_json(conn, 500, "Internal Server Error", "oom", "server_error");
             return;
         }
         json_escape(out_buf ? out_buf : "", out_len, esc, ecap);
@@ -974,7 +1032,7 @@ static void handle_generate(int fd, gzla_qwen4_t *model, const char *model_id,
                 n_prompt, pf_ms, pf_ms_per_tok, pf_tps,
                 n_gen, dec_ms, dec_ms_per_tok, dec_tps);
         }
-        send_json(fd, 200, "OK", resp);
+        send_json(conn, 200, "OK", resp);
         free(esc);
         free(resp);
     }
@@ -1057,15 +1115,27 @@ int gzla_server_run(gzla_qwen4_t *model, const char *model_id, const char *host,
     char esc_model[512];
     json_escape(model_id, strlen(model_id), esc_model, sizeof(esc_model));
 
+    int rc = 0;
     while (!g_stop && !model->kfd.faulted) {
         int cfd = accept(sfd, NULL, NULL);
         if (cfd < 0) {
-            if (errno == EINTR) continue;
+            switch (errno) {
+                case EINTR: case ECONNABORTED: case EPROTO: case ENETDOWN:
+                case ENOPROTOOPT: case EHOSTDOWN: case ENONET: case EHOSTUNREACH:
+                case EOPNOTSUPP: case ENETUNREACH: case EAGAIN: case ECONNRESET:
+                    continue;
+                case EMFILE: case ENFILE: case ENOBUFS: case ENOMEM:
+                    usleep(100000);
+                    continue;
+                default:
+                    perror("accept");
+                    rc = -1;
+            }
             break;
         }
+        connection_t conn = { .fd = cfd, .send_wait_left = 15.0 };
         struct timeval timeout = { .tv_sec = 15 };
-        if (setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ||
-            setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout))) {
+        if (setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout))) {
             perror("socket timeout");
             close(cfd);
             continue;
@@ -1092,7 +1162,7 @@ int gzla_server_run(gzla_qwen4_t *model, const char *model_id, const char *host,
                     const char *exp100 = strcasestr(req, "Expect: 100-continue");
                     if (exp100 && exp100 < sep) {
                         const char *cont = "HTTP/1.1 100 Continue\r\n\r\n";
-                        send_all(cfd, cont, strlen(cont));
+                        if (send_all(&conn, cont, strlen(cont)) < 0) break;
                     }
                     size_t need = hdr_end + content_len + 1;
                     if (need > req_cap) {
@@ -1106,13 +1176,14 @@ int gzla_server_run(gzla_qwen4_t *model, const char *model_id, const char *host,
             if (hdr_end && total >= hdr_end + content_len) break;
         }
         if (g_stop) { close(cfd); break; }
+        if (conn.peer_gone) { close(cfd); continue; }
         if (status || !hdr_end || total != hdr_end + content_len) {
             if (status == 413)
-                send_error_json(cfd, 413, "Payload Too Large", "request too large", "invalid_request_error");
+                send_error_json(&conn, 413, "Payload Too Large", "request too large", "invalid_request_error");
             else if (status == 500)
-                send_error_json(cfd, 500, "Internal Server Error", "oom", "server_error");
+                send_error_json(&conn, 500, "Internal Server Error", "oom", "server_error");
             else
-                send_error_json(cfd, 400, "Bad Request", "invalid or incomplete request", "invalid_request_error");
+                send_error_json(&conn, 400, "Bad Request", "invalid or incomplete request", "invalid_request_error");
             close(cfd);
             continue;
         }
@@ -1124,31 +1195,31 @@ int gzla_server_run(gzla_qwen4_t *model, const char *model_id, const char *host,
         const char *body = hdr_end ? (req + hdr_end) : "";
 
         if (!strcmp(method, "POST") && !valid_request_json(body)) {
-            send_error_json(cfd, 400, "Bad Request", "malformed JSON", "invalid_request_error");
+            send_error_json(&conn, 400, "Bad Request", "malformed JSON", "invalid_request_error");
         } else if (strcmp(method, "OPTIONS") == 0) {
             const char *opt_resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n";
-            send_all(cfd, opt_resp, strlen(opt_resp));
+            send_all(&conn, opt_resp, strlen(opt_resp));
         } else if (strcmp(method, "GET") == 0 && strcmp(path, "/health") == 0) {
-            send_json(cfd, 200, "OK", "{\"status\":\"ok\",\"engine\":\"gorgonzola\",\"backend\":\"dev-kfd-baremetal\"}");
+            send_json(&conn, 200, "OK", "{\"status\":\"ok\",\"engine\":\"gorgonzola\",\"backend\":\"dev-kfd-baremetal\"}");
         } else if (strcmp(method, "GET") == 0 && strcmp(path, "/v1/models") == 0) {
             char mresp[1024];
             snprintf(mresp, sizeof(mresp),
                 "{\"object\":\"list\",\"data\":[{\"id\":\"%s\",\"object\":\"model\",\"created\":0,\"owned_by\":\"gorgonzola\"}]}",
                 esc_model);
-            send_json(cfd, 200, "OK", mresp);
+            send_json(&conn, 200, "OK", mresp);
         } else if (strcmp(method, "POST") == 0 &&
                    (strcmp(path, "/tokenize") == 0 || strcmp(path, "/v1/tokenize") == 0)) {
-            handle_tokenize(cfd, model, body);
+            handle_tokenize(&conn, model, body);
         } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/chat/completions") == 0) {
-            handle_generate(cfd, model, model_id, body, true);
+            handle_generate(&conn, model, model_id, body, true);
         } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/completions") == 0) {
-            handle_generate(cfd, model, model_id, body, false);
+            handle_generate(&conn, model, model_id, body, false);
         } else {
-            send_error_json(cfd, 404, "Not Found", "not found", "invalid_request_error");
+            send_error_json(&conn, 404, "Not Found", "not found", "invalid_request_error");
         }
         close(cfd);
     }
     free(req);
     close(sfd);
-    return model->kfd.faulted ? -1 : 0;
+    return model->kfd.faulted ? -1 : rc;
 }

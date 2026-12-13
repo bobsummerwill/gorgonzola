@@ -19,3 +19,30 @@ jobs:
         run: |
           make clean all test TARGET=495
           ./build/gorgonzola info
+
+  sanitizers:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run host tests under ASan and UBSan
+        env:
+          ASAN_OPTIONS: detect_leaks=1
+          EXTRA_CFLAGS: -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all
+        run: make CC=${{ matrix.cc }} all test
+
+  kernels:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: conda-incubator/setup-miniconda@v3
+        with:
+          channels: conda-forge
+          activate-environment: amdgpu
+      - name: Compile gfx1151 kernels, check descriptors and run mock inference
+        shell: bash -el {0}
+        run: |
+          conda install -y "clang=23" "lld=23"
+          ROCM_LLVM_BIN="$CONDA_PREFIX/bin" make test-kernels

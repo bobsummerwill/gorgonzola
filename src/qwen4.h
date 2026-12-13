@@ -214,6 +214,7 @@ typedef struct {
     gzla_kernel_t k_gemv_f32;
     gzla_kernel_t k_gemv_q8_0;
     gzla_kernel_t k_gemv_q6k;
+    gzla_kernel_t k_check_finite;
     gzla_kernel_t k_argmax1;
     gzla_kernel_t k_argmax2;
     gzla_kernel_t k_moe_topk;
@@ -349,11 +350,13 @@ typedef struct {
     /* Token history for PLE n-gram hashing */
     int32_t *tok_hist;
     uint32_t tok_pos;
+    uint32_t prefill_limit; /* zero selects Q4_BATCH_MAX */
 
     /* Optional native MTP speculative decoding state */
     gzla_mtp_t mtp;
 } gzla_qwen4_t;
 
+int  gzla_qwen4_dry_run(const char *path, const char *draft, uint32_t max_ctx);
 int  gzla_qwen4_load(gzla_qwen4_t *m, const char *gguf_path, const char *kernel_dir, uint32_t max_ctx);
 void gzla_qwen4_free(gzla_qwen4_t *m);
 void gzla_qwen4_reset(gzla_qwen4_t *m);
@@ -386,7 +389,7 @@ int gzla_mtp_inspect_gguf(const char *mtp_gguf_path, gzla_mtp_info_t *info, bool
 int gzla_mtp_verify_greedy(const int32_t *draft_toks, const int32_t *target_argmax,
                            int n_draft, int32_t *out_toks, int *n_accepted_out);
 
-/* Exact lossless Leviathan-et-al. stochastic rejection-sampling verifier:
+/* Leviathan-et-al. stochastic rejection-sampling verifier (negative on invalid distributions):
  *   draft_toks[0..n_draft-1]: K proposed tokens
  *   draft_probs[0..n_draft-1]: pointer to draft probability distribution [vocab_size] at each step
  *   target_probs[0..n_draft]: pointer to target probability distribution [vocab_size] at each step
@@ -407,7 +410,9 @@ int gzla_mtp_verify_rejection(const int32_t *draft_toks,
 const float *gzla_qwen4_forward(gzla_qwen4_t *m, int32_t token_id, bool compute_logits);
 /* Run 1 token through all 40 layers + LM head + GPU argmax; returns next token_id (-1 on err) */
 int32_t gzla_qwen4_forward_argmax(gzla_qwen4_t *m, int32_t token_id);
-/* Batched WMMA prefill for N tokens; if compute_logits, returns logits for the last token */
-const float *gzla_qwen4_prefill(gzla_qwen4_t *m, const int32_t *tokens, uint32_t n_tokens, bool compute_logits);
+/* Zero on success, negative errno on failure. Only a successful final
+ * chunk with compute_logits set returns a non-NULL logits pointer. */
+int gzla_qwen4_prefill(gzla_qwen4_t *m, const int32_t *tokens, uint32_t n_tokens,
+                       bool compute_logits, const float **logits_out);
 
 #endif /* GORGONZOLA_QWEN4_H */

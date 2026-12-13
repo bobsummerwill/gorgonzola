@@ -4,9 +4,11 @@
 
 Zero Vulkan. Zero ROCm runtime (`libhsa-runtime64`). Zero HIP runtime. Zero `rocBLAS` / `hipBLASLt`.
 
-Gorgonzola talks directly to the Linux `amdkfd` kernel driver (`/dev/kfd`), maps a hardware user-mode AQL ring buffer and MMIO doorbell into userspace, loads raw AMDGPU ELF (`.hsaco`) kernels compiled with `clang --target=amdgcn-amd-amdhsa -mcpu=gfx1151 -nogpulib`, and dispatches kernels with **zero syscalls**.
+Gorgonzola talks directly to the Linux `amdkfd` kernel driver (`/dev/kfd`), maps a user-mode AQL ring and MMIO doorbell, and loads AMDGPU ELF (`.hsaco`) kernels compiled with `clang --target=amdgcn-amd-amdhsa -mcpu=gfx1151 -nogpulib`. Packet submission stays in userspace. Each drain also polls KFD for memory and hardware exceptions.
 
 ## Measured Hardware Results (`donkey`, Ryzen AI Max+ 395 / `gfx1151`, Linux 7.2.15)
+
+These historical measurements predate the per-drain exception poll and finite checks.
 
 Verified directly on `gfx1151` (`gpu_id=25886`, 40 CUs / 80 SIMDs, 128 GB unified LPDDR5X-8000, KFD ABI v1.23):
 
@@ -66,6 +68,9 @@ make all test
 # Compile native gfx1151 HSACO kernels (requires clang with AMDGPU backend + ld.lld)
 make kernels
 
+# Check base and optional draft GGUFs without opening KFD
+./build/gorgonzola --dry-run /path/to/base.gguf 270336 --mtp-model /path/to/draft.gguf
+
 # Run on Strix Halo (395) or Gorgon Halo (495) hardware
 ./build/gorgonzola verify
 ./build/gorgonzola bench
@@ -75,6 +80,22 @@ make kernels
 # Target Gorgon Halo (495) compile-time profile
 make clean all TARGET=495
 ```
+
+## Offline checks
+
+`make` generates `src/abi_hash.h` from the kernel sources and `kernels/entry.h`. Each module carries the same 64-bit SHA-256 prefix. Rebuild the host and kernels together after changing those files. The loader refuses missing or stale identities, and dispatch checks the supplied argument size against the compiled descriptor.
+
+`make kernels` checks each linked module for the expected identity, wave32, zero private memory, no dynamic stack, LDS up to 64 KiB and arguments up to 256 bytes. `make test-kernels` also loads synthetic GGUFs and the compiled descriptors into a CPU-backed mock queue. It exercises packet submission and HTTP responses without executing GPU instructions. The WMMA unit tests are CPU references.
+
+`--dry-run` validates the model schema and prints each tensor's storage path. Native weights can still need repacking. Dense Q5_0 and unsupported dense kernel layouts use F32, which costs extra memory. Embeddings are converted one row at a time. Unsupported expert combinations are refused. A malformed GGUF or unknown block format can stop parsing before an inventory is available. A successful report does not measure memory availability or GPU behavior.
+
+## Inference limits
+
+The engine logs each inference window from its first submission through signal completion. The initial deadline is 30 seconds for decode and MTP or 120 seconds for batched prefill, plus one microsecond per token times the ending context length. `GZLA_TIMEOUT_SCALE` multiplies the total (default 1). These are initial estimates for hardware calibration. A prefill window using more than 25% of its deadline halves the token limit for subsequent chunks. The reduced limit persists for the loaded model.
+
+A timeout, GPU exception, failed event poll or nonfinite result disables the queue. During teardown, `GZLA_QUEUE_GRACE_S` sets the sleeping wait for outstanding work before queue destruction (default 600 seconds). Both environment settings accept positive numbers up to 86400. Destruction failure keeps GPU mappings alive until process exit. Finite checks and KFD events cannot detect every partial write from a terminated wave.
+
+MTP starts its draft KV cache empty after prompt prefill. Draft positions use absolute RoPE positions, and missing prompt KV may lower acceptance. Greedy verification uses the base model's batched results. Prefill and verification use FP16 WMMA inputs where single-token decode uses F32, so rounding near a tie can change the selected token.
 
 ## License
 

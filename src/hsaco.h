@@ -11,13 +11,6 @@
  */
 
 typedef struct {
-    uint64_t kernel_object;          /* GPU VA of the 64-byte kernel_descriptor_t */
-    uint32_t group_segment_size;     /* Static LDS bytes from descriptor[0] */
-    uint32_t private_segment_size;   /* Static scratch bytes from descriptor[4] */
-    uint32_t kernarg_size;
-} gzla_kernel_t;
-
-typedef struct {
     gzla_kfd_buf_t code_buf;
     uint64_t       min_vaddr;
     uint8_t       *elf_copy;
@@ -29,7 +22,11 @@ int gzla_hsaco_find_kd_offset(const uint8_t *elf, size_t elf_size,
                               const char *kernel_name,
                               uint64_t *vaddr_out,
                               uint32_t *group_seg_out,
-                              uint32_t *priv_seg_out);
+                              uint32_t *priv_seg_out,
+                              uint32_t *kernarg_size_out);
+
+/* Read and validate the linked object and its ABI without touching the GPU. */
+int gzla_hsaco_read(const char *path, gzla_hsaco_t *out);
 
 /* Load a .hsaco file into executable GPU memory on KFD */
 int  gzla_hsaco_load(gzla_kfd_t *kfd, const char *path, gzla_hsaco_t *out);

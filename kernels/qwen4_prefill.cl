@@ -1248,7 +1248,7 @@ GZLA_KERNEL void moe_topk_softmax_shexp_batch(global const float *restrict route
                                          global float *restrict sh_gate_out,
                                          unsigned int n_expert,
                                          unsigned int top_k,
-                                         unsigned int K) {
+                                         unsigned int K, global unsigned int *fault) {
     unsigned int t    = __builtin_amdgcn_workgroup_id_y();
     unsigned int lane = __builtin_amdgcn_workitem_id_x();
 
@@ -1258,16 +1258,16 @@ GZLA_KERNEL void moe_topk_softmax_shexp_batch(global const float *restrict route
         float4 a = w_shexp[i], b = xt[i];
         d = fma(a.x, b.x, fma(a.y, b.y, fma(a.z, b.z, fma(a.w, b.w, d))));
     }
-    float sh_logit = wave32_sum(d);
+    float sh_logit = checked_f32(wave32_sum(d), fault);
     if (lane == 0u) sh_gate_out[t] = fast_sigmoid(sh_logit);
 
     global const float *rl = router_logits + (unsigned long)t * n_expert;
     float v[16];
-    float lmax = -1e30f;
+    float lmax = -__FLT_MAX__;
     #pragma unroll
     for (unsigned int j = 0; j < 16u; j++) {
         unsigned int idx = lane + j * 32u;
-        v[j] = (idx < n_expert) ? rl[idx] : -1e30f;
+        v[j] = (idx < n_expert) ? checked_f32(rl[idx], fault) : -__FLT_MAX__;
         if (v[j] > lmax) lmax = v[j];
     }
     /* wave32 max */
@@ -1288,7 +1288,7 @@ GZLA_KERNEL void moe_topk_softmax_shexp_batch(global const float *restrict route
     #pragma unroll
     for (unsigned int j = 0; j < 16u; j++) {
         float prob = v[j] * inv_sum;
-        v[j] = lane + j * 32u < n_expert ? (prob >= 0.0f ? prob : 0.0f) : -2.0f;
+        v[j] = lane + j * 32u < n_expert ? checked_f32(prob, fault) : -2.0f;
     }
 
     global unsigned int *eid_t = exp_ids + (unsigned long)t * top_k;

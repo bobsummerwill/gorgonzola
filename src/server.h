@@ -17,6 +17,8 @@ typedef struct {
     size_t max_len;
 } gzla_stop_list_t;
 
+int32_t gzla_server_sample_logits(const float *logits, uint32_t n, float temp, float top_p);
+
 /* Pure parsing & formatting helpers (exposed for unit testing) */
 int    gzla_server_body_length(const char *headers, size_t limit, size_t *length);
 bool   gzla_server_thinking_disabled(const char *body);

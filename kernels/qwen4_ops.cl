@@ -517,11 +517,21 @@ GZLA_KERNEL void gemv_q6k(global const unsigned char *restrict w_q6k,
     if (l == 0u) y[row] = total;
 }
 
+/* Signalled last in every inference window, after all producers. */
+GZLA_KERNEL void check_finite(global const float *hidden, global const float *logits,
+                             global unsigned int *fault, unsigned int n, unsigned int vocab) {
+    unsigned int i = __builtin_amdgcn_workgroup_id_x() * 256u + __builtin_amdgcn_workitem_id_x();
+    int bad = (i < n && !__builtin_isfinite(hidden[i])) ||
+              (i < vocab && !__builtin_isfinite(logits[i]));
+    if (__builtin_amdgcn_ballot_w32(bad) && !(i & 31u))
+        __atomic_fetch_or(fault, 1u, __ATOMIC_RELAXED);
+}
+
 /* 6b. GPU Argmax Stage 1 (128 WGs x 256 threads -> 128 partial (val, idx) pairs in MALL) */
 GZLA_KERNEL void argmax_stage1(global const float *restrict logits,
                           global float *restrict part_val,
                           global unsigned int *restrict part_idx,
-                          unsigned int N) {
+                          unsigned int N, global unsigned int *fault) {
     local float        s_val[8];
     local unsigned int s_idx[8];
     unsigned int wg      = __builtin_amdgcn_workgroup_id_x();
@@ -530,11 +540,11 @@ GZLA_KERNEL void argmax_stage1(global const float *restrict logits,
     unsigned int lane    = tid & 31u;
     unsigned int stride  = 128u * 256u; /* 32768 */
 
-    float best_v = -1e30f;
-    unsigned int best_i = 0u;
+    float best_v = -__FLT_MAX__;
+    unsigned int best_i = ~0u;
     for (unsigned int i = wg * 256u + tid; i < N; i += stride) {
-        float v = logits[i];
-        if (v > best_v) { best_v = v; best_i = i; }
+        float v = checked_f32(logits[i], fault);
+        if (v > best_v || (v == best_v && i < best_i)) { best_v = v; best_i = i; }
     }
     float wmax = wave32_max(best_v);
     unsigned int mask = (unsigned int)__builtin_amdgcn_ballot_w32(best_v == wmax);
@@ -557,12 +567,12 @@ GZLA_KERNEL void argmax_stage1(global const float *restrict logits,
 GZLA_KERNEL void argmax_stage2(global const float *restrict part_val,
                           global const unsigned int *restrict part_idx,
                           global int *restrict out_tok,
-                          unsigned int M) {
+                          unsigned int M, global unsigned int *fault) {
     unsigned int lane = __builtin_amdgcn_workitem_id_x();
-    float best_v = -1e30f;
-    unsigned int best_i = 0u;
+    float best_v = -__FLT_MAX__;
+    unsigned int best_i = ~0u;
     for (unsigned int i = lane; i < M; i += 32u) {
-        float v = part_val[i];
+        float v = checked_f32(part_val[i], fault);
         unsigned int idx = part_idx[i];
         if (v > best_v || (v == best_v && idx < best_i)) { best_v = v; best_i = idx; }
     }
@@ -580,14 +590,14 @@ GZLA_KERNEL void moe_topk_softmax(global const float *restrict router_logits,
                              global float *restrict exp_weights,
                              global float *restrict sh_gate_out,
                              unsigned int n_exp,
-                             unsigned int top_k) {
+                             unsigned int top_k, global unsigned int *fault) {
     unsigned int lane = __builtin_amdgcn_workitem_id_x() & 31u;
     local float probs[512];
 
     /* Max for numerical stability */
-    float lmax = -1e30f;
+    float lmax = -__FLT_MAX__;
     for (unsigned int i = lane; i < n_exp; i += 32u) {
-        float v = router_logits[i];
+        float v = checked_f32(router_logits[i], fault);
         if (v > lmax) lmax = v;
     }
     float gmax = wave32_max(lmax);
@@ -595,7 +605,7 @@ GZLA_KERNEL void moe_topk_softmax(global const float *restrict router_logits,
     /* Exp & sum */
     float lsum = 0.0f;
     for (unsigned int i = lane; i < n_exp; i += 32u) {
-        float e = fast_exp(router_logits[i] - gmax);
+        float e = fast_exp(checked_f32(router_logits[i], fault) - gmax);
         probs[i] = e;
         lsum += e;
     }
@@ -625,7 +635,7 @@ GZLA_KERNEL void moe_topk_softmax(global const float *restrict router_logits,
         for (unsigned int k = 0; k < top_k; k++) {
             exp_weights[k] *= inv_w;
         }
-        sh_gate_out[0] = fast_sigmoid(sh_logit[0]);
+        sh_gate_out[0] = fast_sigmoid(checked_f32(sh_logit[0], fault));
     }
 }
 
@@ -638,7 +648,7 @@ GZLA_KERNEL void moe_topk_softmax_shexp(global const float *restrict router_logi
                                    global float *restrict sh_gate_out,
                                    unsigned int n_exp,
                                    unsigned int top_k,
-                                   unsigned int K) {
+                                   unsigned int K, global unsigned int *fault) {
     unsigned int lane = __builtin_amdgcn_workitem_id_x() & 31u;
 
     /* Compute shared-expert gate logit inline (eliminates 1-wave GEMV dispatch) */
@@ -649,15 +659,15 @@ GZLA_KERNEL void moe_topk_softmax_shexp(global const float *restrict router_logi
         float4 xv = x[i];
         sh_acc = fma(wv.x, xv.x, fma(wv.y, xv.y, fma(wv.z, xv.z, fma(wv.w, xv.w, sh_acc))));
     }
-    float sh_logit = wave32_sum(sh_acc);
+    float sh_logit = checked_f32(wave32_sum(sh_acc), fault);
 
     /* Load up to 16 router logits/lane into registers (supports n_exp <= 512, 0 LDS, 0 scratch) */
     float p[16];
-    float lmax = -1e30f;
+    float lmax = -__FLT_MAX__;
     #pragma unroll
     for (unsigned int j = 0; j < 16u; j++) {
         unsigned int idx = lane + j * 32u;
-        float v = (idx < n_exp) ? router_logits[idx] : -1e30f;
+        float v = (idx < n_exp) ? checked_f32(router_logits[idx], fault) : -__FLT_MAX__;
         p[j] = v;
         if (v > lmax) lmax = v;
     }
@@ -676,7 +686,7 @@ GZLA_KERNEL void moe_topk_softmax_shexp(global const float *restrict router_logi
     for (unsigned int j = 0; j < 16u; j++) {
         /* Padding must never win a tie with underflowed expert probabilities. */
         float prob = p[j] * inv_sum;
-        p[j] = lane + j * 32u < n_exp ? (prob >= 0.0f ? prob : 0.0f) : -2.0f;
+        p[j] = lane + j * 32u < n_exp ? checked_f32(prob, fault) : -2.0f;
     }
 
     /* Parallel wave32 top-K in registers (supports any top_k with 0 scratch) */

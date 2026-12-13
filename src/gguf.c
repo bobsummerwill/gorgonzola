@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "gguf.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
@@ -622,6 +623,23 @@ void gzla_dequant_q8_0_row(const void *src, float *dst, uint32_t K) {
     }
 }
 
+/* Q5_0: FP16 scale, one high bit per value, then paired low nibbles.
+ * The 22-byte stride does not guarantee alignment for the high-bit word. */
+static void dequant_q5_0_row(const uint8_t *p, float *dst, uint32_t K) {
+    for (uint32_t b = 0; b < K / 32; ++b, p += 22, dst += 32) {
+        uint16_t scale;
+        uint32_t high;
+        memcpy(&scale, p, 2);
+        memcpy(&high, p + 2, 4);
+        float d = gzla_fp16_to_f32(scale);
+        for (unsigned i = 0; i < 32; ++i) {
+            int lo = (p[6 + i % 16] >> (4 * (i / 16))) & 15;
+            int hi = (high >> i) & 1;
+            dst[i] = (lo + 16 * hi - 16) * d;
+        }
+    }
+}
+
 void gzla_dequant_q5_1_row(const void *src, float *dst, uint32_t K) {
     const uint8_t *p = (const uint8_t *)src;
     uint32_t nb = K / 32;
@@ -777,6 +795,7 @@ int gzla_dequant_row(uint32_t type, const void *src, float *dst, uint32_t K) {
         case GGML_TYPE_BF16:   gzla_dequant_bf16((const uint16_t *)src, dst, K); return 0;
         case GGML_TYPE_Q4_0:   gzla_dequant_q4_0_row(src, dst, K); return 0;
         case GGML_TYPE_Q4_1:   gzla_dequant_q4_1_row(src, dst, K); return 0;
+        case GGML_TYPE_Q5_0:   dequant_q5_0_row(src, dst, K); return 0;
         case GGML_TYPE_Q5_1:   gzla_dequant_q5_1_row(src, dst, K); return 0;
         case GGML_TYPE_Q8_0:   gzla_dequant_q8_0_row(src, dst, K); return 0;
         case GGML_TYPE_Q4_K:   gzla_dequant_q4_k_row(src, dst, K); return 0;
@@ -1063,7 +1082,7 @@ int gzla_gguf_encode_simple(const gzla_gguf_t *g, const char *text, int32_t *out
         pos += best_len;
     }
     free(enc);
-    return ntok;
+    return pos == elen ? ntok : -ENOSPC;
 }
 
 int32_t gzla_gguf_find_token(const gzla_gguf_t *g, const char *piece) {

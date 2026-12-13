@@ -143,6 +143,7 @@ void   gzla_repack_q4_1_to_g32a(const void *src, uint8_t *dst, uint64_t n_rows, 
 size_t gzla_gguf_decode_token(const gzla_gguf_t *g, int32_t tok, char *out, size_t cap);
 
 /* Greedy longest-match / byte-fallback encoder for testing prompts */
+/* Returns the count, zero for empty/unencodable input, or -ENOSPC if truncated. */
 int    gzla_gguf_encode_simple(const gzla_gguf_t *g, const char *text, int32_t *out, int max_toks);
 /* Exact token string lookup (for special tokens like <|im_end|>) */
 int32_t gzla_gguf_find_token(const gzla_gguf_t *g, const char *piece);

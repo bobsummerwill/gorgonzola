@@ -1,7 +1,14 @@
+#define _GNU_SOURCE
 #include <assert.h>
 #include <elf.h>
 #include <errno.h>
 #include <math.h>
+#include <linux/kfd_ioctl.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#include "abi_hash.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,7 +50,7 @@ static void test_aql_packet_layout(void) {
 }
 
 static int submit(gzla_kfd_t *c, const void *args, size_t n, gzla_amd_signal_t *sig) {
-    return gzla_kfd_dispatch_async(c, 64, 0, 0, 32, 2, 1, 32, 1, 1, args, n, sig);
+    return gzla_kfd_dispatch_async(c, &(gzla_kernel_t){ .kernel_object = 64 }, 32, 2, 1, 32, 1, 1, args, n, sig);
 }
 
 static void test_aql_faults(void) {
@@ -55,6 +62,11 @@ static void test_aql_faults(void) {
         .kernarg_base = ka, .kernarg_cap = sizeof(ka), .signal = &sig, .rptr = &read,
         .wptr = &write, .doorbell = &bell };
     gzla_kfd_t c = fresh;
+    gzla_kernel_t k = { .kernel_object = 64, .kernarg_size = 2 };
+    assert(gzla_kfd_dispatch_async(&c, &k, 32, 1, 1, 32, 1, 1, &arg, 1, &sig) == -EINVAL);
+    assert(c.faulted && !c.write_idx && !write && bell == 99 && !ka[0] &&
+           !ring[0].header_setup && !ring[0].kernel_object && !sig.value);
+    c = fresh;
     assert(submit(&c, &arg, 257, NULL) == -EINVAL && c.faulted);
     assert(submit(&c, &arg, 1, &sig) == -EINVAL);
     assert(!write && bell == 99 && !ka[0] && !sig.value);
@@ -90,7 +102,123 @@ static void test_aql_faults(void) {
         read = i + 1;
     }
     assert(submit(&c, NULL, 0, NULL) == -EIO); /* fetched, not completed */
+    c = fresh;
+    c.write_idx = c.last_read = 2;
+    read = 1;
+    assert(submit(&c, NULL, 0, NULL) == -EIO); /* read pointer regressed */
+    c = fresh;
+    c.write_idx = write = 3;
+    c.window_timeout_us = 10;
+    read = 0;
+    assert(submit(&c, NULL, 0, NULL) == -ETIMEDOUT && write == 3 && bell == 2);
     printf("  [PASS] test_aql_faults\n");
+}
+
+/* No real ioctls in the host suite. Check the state at the ioctl boundary. */
+static gzla_amd_signal_t *late_signal;
+static unsigned destroys, polls, poll_result;
+
+int __wrap_ioctl(int fd, unsigned long op, ...) {
+    assert(fd == -1);
+    if (op == AMDKFD_IOC_DESTROY_QUEUE) {
+        assert(late_signal && !__atomic_load_n(&late_signal->value, __ATOMIC_ACQUIRE));
+        ++destroys;
+        return 0;
+    }
+    assert(op == AMDKFD_IOC_WAIT_EVENTS);
+    va_list ap;
+    va_start(ap, op);
+    struct kfd_ioctl_wait_events_args *wait = va_arg(ap, struct kfd_ioctl_wait_events_args *);
+    va_end(ap);
+    struct kfd_event_data *events = (void *)(uintptr_t)wait->events_ptr;
+    assert(!wait->timeout && !wait->wait_for_all && wait->num_events == 2);
+    assert(events[0].event_id == 17 && events[1].event_id == 24);
+    ++polls;
+    wait->wait_result = poll_result;
+    return 0;
+}
+
+static void *complete_late(void *arg) {
+    gzla_amd_signal_t *sig = arg;
+    usleep(20000);
+    __atomic_store_n(&sig->value, 0, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static void test_late_signal(void) {
+    assert(!setenv("GZLA_TIMEOUT_SCALE", "2", 1));
+    assert(gzla_kfd_deadline_us(1000, 8, 200) == 5200);
+    assert(!setenv("GZLA_TIMEOUT_SCALE", "nan", 1));
+    assert(gzla_kfd_deadline_us(1000, 1, 0) == 1000);
+    unsetenv("GZLA_TIMEOUT_SCALE");
+    assert(!setenv("GZLA_QUEUE_GRACE_S", "2", 1));
+    gzla_amd_signal_t sig = { .value = 1 };
+    uint64_t read = 1; /* Already fetched. Still must wait for completion. */
+    gzla_kfd_t c = { .kfd_fd = -1, .queue_created = true, .pending = &sig,
+                     .write_idx = 1, .rptr = &read };
+    assert(gzla_kfd_wait_signal(&c, &sig, 100) == -ETIMEDOUT && c.pending == &sig);
+    late_signal = &sig;
+    pthread_t worker;
+    assert(!pthread_create(&worker, NULL, complete_late, &sig));
+    assert(!gzla_kfd_destroy_queue(&c));
+    assert(!pthread_join(worker, NULL));
+    assert(destroys == 1 && !c.queue_created && !c.pending && c.faulted && c.completed_idx == 1);
+    late_signal = NULL;
+    unsetenv("GZLA_QUEUE_GRACE_S");
+    printf("  [PASS] test_late_signal\n");
+}
+
+static void test_drain_faults(void) {
+    gzla_amd_signal_t sig = {0};
+    uint32_t flag = 0;
+    gzla_kfd_t clean = { .kfd_fd = -1, .fault_flag = &flag, .pending = &sig,
+                         .exception_count = 2, .exception_ids = {17, 24} };
+    gzla_kfd_t c = clean;
+    poll_result = KFD_IOC_WAIT_RESULT_TIMEOUT;
+    assert(!gzla_kfd_wait_signal(&c, &sig, 1) && polls == 1);
+    c = clean;
+    flag = 1;
+    assert(gzla_kfd_wait_signal(&c, &sig, 1) == -EIO && c.faulted);
+    flag = 0;
+    assert(gzla_kfd_wait_signal(&c, &sig, 1) == -EIO && polls == 2);
+    c = clean;
+    poll_result = KFD_IOC_WAIT_RESULT_COMPLETE;
+    assert(gzla_kfd_wait_signal(&c, &sig, 1) == -EIO && c.faulted && polls == 3);
+    c = clean;
+    poll_result = KFD_IOC_WAIT_RESULT_FAIL;
+    assert(gzla_kfd_wait_signal(&c, &sig, 1) == -EIO && c.faulted && polls == 4);
+
+    float logits[] = {-2, 3, 3};
+    assert(gzla_server_sample_logits(logits, 3, 0, 1) == 1);
+    assert(gzla_server_sample_logits(logits, 3, 1, 0.01f) >= 0);
+    const float bad[] = {NAN, INFINITY, -INFINITY};
+    for (int i = 0; i < 3; ++i) {
+        logits[2] = bad[i];
+        assert(gzla_server_sample_logits(logits, 3, 0, 1) == -EIO);
+        assert(gzla_server_sample_logits(logits, 3, 1, 1) == -EIO);
+    }
+    printf("  [PASS] test_drain_faults\n");
+}
+
+static void test_q5_0_dequant(void) {
+    uint8_t packed[44] = {0};
+    float dst[64];
+    for (unsigned b = 0; b < 2; ++b) {
+        uint8_t *block = packed + 22 * b;
+        block[1] = b ? 0xc0 : 0x3c; /* -2 and +1 */
+        for (unsigned i = 0; i < 32; ++i) {
+            unsigned q = b ? 31 - i : i;
+            block[2 + i / 8] |= (q >> 4) << (i % 8);
+            block[6 + i % 16] |= (q & 15) << (4 * (i / 16));
+        }
+    }
+    assert(gzla_dequant_row(GGML_TYPE_Q5_0, packed, dst, 63) < 0);
+    assert(!gzla_dequant_row(GGML_TYPE_Q5_0, packed, dst, 64));
+    for (int i = 0; i < 32; ++i) {
+        assert(dst[i] == i - 16);
+        assert(dst[i + 32] == (15 - i) * -2);
+    }
+    printf("  [PASS] test_q5_0_dequant\n");
 }
 
 static void test_prefill_failure(void) {
@@ -108,10 +236,11 @@ static void test_prefill_failure(void) {
     history[0] = history[Q4_BATCH_MAX] = -1;
     assert(gzla_qwen4_forward_argmax(&m, -1) < 0);
     tokens[Q4_BATCH_MAX] = 1;
-    assert(!gzla_qwen4_prefill(&m, tokens, m.max_ctx, true));
+    const float *logits = &embedding;
+    assert(gzla_qwen4_prefill(&m, tokens, m.max_ctx, true, &logits) == -EINVAL && !logits);
     assert(history[0] == -1 && !m.kfd.faulted);
     tokens[Q4_BATCH_MAX] = 0;
-    assert(!gzla_qwen4_prefill(&m, tokens, m.max_ctx, true));
+    assert(gzla_qwen4_prefill(&m, tokens, m.max_ctx, false, &logits) == -EINVAL && !logits);
     assert(history[0] == 0 && history[Q4_BATCH_MAX] == -1 && !m.tok_pos);
     assert(m.kfd.faulted && m.kfd.last_error == -EINVAL);
     m.mtp.loaded = true;
@@ -128,7 +257,7 @@ static void test_bad_hsaco(void) {
         Elf64_Phdr ph;
         Elf64_Shdr sh[3];
         Elf64_Sym sym;
-        char strings[8];
+        char strings[32];
         uint8_t kd[64];
         uint8_t text[4];
     } obj = {0};
@@ -159,8 +288,36 @@ static void test_bad_hsaco(void) {
     memcpy(obj.strings + 1, "foo.kd", 7);
     obj.kd[16] = 64;
     obj.kd[57] = 4;
-#define FIND_KD() gzla_hsaco_find_kd_offset(elf, sizeof(obj), "foo", NULL, NULL, NULL)
+#define FIND_KD() gzla_hsaco_find_kd_offset(elf, sizeof(obj), "foo", NULL, NULL, NULL, NULL)
     assert(FIND_KD() == 0);
+    obj.kd[8] = 28;
+    gzla_hsaco_t mod = { .elf_copy = elf, .elf_size = sizeof(obj) };
+    gzla_kernel_t k;
+    assert(!gzla_hsaco_get_kernel(&mod, "foo", &k) && k.kernarg_size == 28);
+    /* A valid linked ELF with either no ABI symbol or a stale one must
+     * fail before any attempt to allocate a GPU mapping. */
+    char path[] = "build/test_abi_XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    gzla_kfd_t ctx = { .kfd_fd = -1 };
+    assert(write(fd, elf, sizeof(obj)) == sizeof(obj));
+    assert(gzla_hsaco_load(&ctx, path, &mod) == -EINVAL && !mod.elf_copy);
+    Elf64_Sym saved = obj.sym;
+    strcpy(obj.strings + 8, "gzla_abi_hash");
+    obj.sym = (Elf64_Sym){ .st_value = 224, .st_name = 8, .st_shndx = 1,
+                           .st_info = ELF64_ST_INFO(STB_GLOBAL, STT_OBJECT), .st_size = 8 };
+    uint64_t hash = GZLA_ABI_HASH ^ 1u;
+    memcpy(obj.kd + 32, &hash, 8);
+    assert(pwrite(fd, elf, sizeof(obj), 0) == sizeof(obj));
+    assert(gzla_hsaco_load(&ctx, path, &mod) == -EINVAL && !mod.elf_copy);
+    hash ^= 1u;
+    memcpy(obj.kd + 32, &hash, 8);
+    assert(pwrite(fd, elf, sizeof(obj), 0) == sizeof(obj));
+    assert(!gzla_hsaco_read(path, &mod));
+    free(mod.elf_copy);
+    close(fd);
+    unlink(path);
+    obj.sym = saved;
     obj.kd[4] = 1;
     assert(FIND_KD() < 0);
     obj.kd[4] = 0;
@@ -175,9 +332,9 @@ static void test_bad_hsaco(void) {
     obj.ph.p_filesz = 69;
     assert(FIND_KD() < 0);
     obj.ph.p_filesz = 68;
-    obj.strings[7] = 'x';
+    obj.strings[31] = 'x';
     assert(FIND_KD() < 0);
-    obj.strings[7] = 0;
+    obj.strings[31] = 0;
     e->e_phoff = UINT64_MAX - 7;
     assert(FIND_KD() < 0);
 #undef FIND_KD
@@ -202,6 +359,14 @@ static void test_bad_requests(void) {
     assert(LENGTH("-1") == 400 && LENGTH("4x") == 400);
     assert(LENGTH("1\r\nContent-Length: 1") == 400);
 #undef LENGTH
+    const char *body = "{\"messages\":[{\"role\":\"u\"},{\"role\":\"v\"}]}";
+    size_t prompt_len = gzla_server_build_chatml_prompt(body, out, sizeof(out));
+    assert(prompt_len && strstr(out, "<|im_start|>assistant\n"));
+    assert(gzla_server_build_chatml_prompt(body, out, prompt_len + 1) == prompt_len);
+    assert(!gzla_server_build_chatml_prompt(body, out, prompt_len));
+    assert(!gzla_server_build_chatml_prompt(body, out, 40));
+    assert(!gzla_server_build_chatml_prompt(
+        "{\"messages\":[{\"role\":\"u\",\"content\":\"a\\u0000b\"}]}", out, sizeof(out)));
     printf("  [PASS] test_bad_requests\n");
 }
 
@@ -360,6 +525,11 @@ static void test_server_stops_and_tokenize(void) {
     int n = gzla_gguf_encode_simple(&mock, "Hello world!", out_ids, 16);
     assert(n == 3 && out_ids[0] == 0 && out_ids[1] == 1 && out_ids[2] == 2);
 
+    assert(gzla_gguf_encode_simple(&mock, "Hello world!", out_ids, 3) == 3);
+    out_ids[2] = 99;
+    assert(gzla_gguf_encode_simple(&mock, "Hello world!", out_ids, 2) == -ENOSPC);
+    assert(out_ids[2] == 99);
+    assert(gzla_gguf_encode_simple(&mock, "!", out_ids, 0) == -ENOSPC);
     printf("  [PASS] test_server_stops_and_tokenize\n");
 }
 
@@ -395,7 +565,7 @@ static void test_q8_0_dequant(void) {
     printf("  [PASS] test_q8_0_dequant\n");
 }
 
-/* Bit-accurate CPU simulator of RDNA 3.5 Split-D WMMA FlashAttention-2 (qsa_gqa_attn_gated_batch) */
+/* CPU reference for RDNA 3.5 Split-D WMMA FlashAttention-2 (qsa_gqa_attn_gated_batch) */
 static float round_f16(float x) {
     return gzla_fp16_to_f32(f32_to_f16_simple(x));
 }
@@ -647,7 +817,7 @@ static void run_wmma_flash_attn_case(uint32_t pos0, uint32_t T, uint32_t H, uint
     free(Q); free(G); free(K); free(V); free(Oref); free(Osim);
 }
 
-static void test_wmma_flash_attn_reference(void) {
+static void test_wmma_flash_attn_cpu_reference(void) {
     run_wmma_flash_attn_case(0, 7, 16, 2);
     run_wmma_flash_attn_case(0, 16, 16, 2);
     run_wmma_flash_attn_case(0, 33, 16, 2);
@@ -655,11 +825,11 @@ static void test_wmma_flash_attn_reference(void) {
     /* Qwen3.8-Flash-Next GQA=12 (H=24, KVH=2, 2 tiled Q-groups per KV head) */
     run_wmma_flash_attn_case(0, 19, 24, 2);
     run_wmma_flash_attn_case(17, 13, 24, 2);
-    printf("  [PASS] test_wmma_flash_attn_reference (GQA=8 & Flash-Next GQA=12: cos > 0.9999)\n");
+    printf("  [PASS] test_wmma_flash_attn_cpu_reference (GQA=8 & Flash-Next GQA=12: cos > 0.9999)\n");
 }
 
-/* Bit-accurate CPU check of WMMA grouped MoE Q4_0 Gate+Up+SwiGLU & Q4_0/Q4_1 Down */
-static void test_wmma_moe_grouped_reference(void) {
+/* CPU reference for WMMA grouped MoE Q4_0 Gate+Up+SwiGLU & Q4_0/Q4_1 Down */
+static void test_wmma_moe_grouped_cpu_reference(void) {
     /* Test K=512 (L=16, n_sb=1) Q4_0 and Q4_1 repacking + WMMA tile indexing across 37 tokens */
     const uint32_t D = 64, F = 512, N_TOK = 37;
     const uint32_t nb = F / 32u;
@@ -781,7 +951,7 @@ static void test_wmma_moe_grouped_reference(void) {
     }
     free(raw_q4_0); free(raw_q4_1); free(g32); free(g32a);
     free(w0_ref); free(w1_ref); free(act); free(y0_sim); free(y1_sim);
-    printf("  [PASS] test_wmma_moe_grouped_reference (Q4_0 + Q4_1, 37 tokens: cos > 0.9999)\n");
+    printf("  [PASS] test_wmma_moe_grouped_cpu_reference (Q4_0 + Q4_1, 37 tokens: cos > 0.9999)\n");
 }
 
 static void test_mtp_verifiers_and_inspector(void) {
@@ -812,6 +982,8 @@ static void test_mtp_verifiers_and_inspector(void) {
     float u2[2] = { 0.99f, 0.99f };
     n_emit = gzla_mtp_verify_rejection(d2, dp_same, tp_same, 4, 2, u2, 0.55f, out, &n_acc);
     assert(n_acc == 2 && n_emit == 3 && out[0] == 2 && out[1] == 3 && out[2] == 2);
+    p0[0] = NAN;
+    assert(gzla_mtp_verify_rejection(d2, dp_same, tp_same, 4, 2, u2, 0.55f, out, &n_acc) == -EIO);
 
     /* 5. Stochastic rejection sampling: reject at step 0 -> sample from residual max(0, p_t - p_d) */
     float pd[4] = { 0.0f, 0.0f, 0.8f, 0.2f };
@@ -1335,6 +1507,8 @@ int main(void) {
     test_arch_profiles();
     test_aql_packet_layout();
     test_aql_faults();
+    test_late_signal();
+    test_drain_faults();
     test_prefill_failure();
     test_bad_hsaco();
     test_bad_requests();
@@ -1343,10 +1517,11 @@ int main(void) {
     test_gzla_pack_unpack_gemv();
     test_server_reasoning_and_chatml();
     test_server_stops_and_tokenize();
+    test_q5_0_dequant();
     test_q8_0_dequant();
     test_flash_next_dequant_rows();
-    test_wmma_flash_attn_reference();
-    test_wmma_moe_grouped_reference();
+    test_wmma_flash_attn_cpu_reference();
+    test_wmma_moe_grouped_cpu_reference();
     test_mtp_verifiers_and_inspector();
     test_mtp_qwen4exp_schema_compat_and_rollback();
     test_flash_next_split_gguf_and_mtp_compat();

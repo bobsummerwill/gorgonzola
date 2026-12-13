@@ -1,4 +1,5 @@
 build/
+src/abi_hash.h
 *.o
 *.hsaco
 *.gzla

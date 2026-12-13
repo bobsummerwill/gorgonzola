@@ -38,6 +38,13 @@ typedef struct {
     bool     is_userptr;   /* Backed by anonymous host pages (RDMA ibv_reg_mr safe) */
 } gzla_kfd_buf_t;
 
+typedef struct {
+    uint64_t kernel_object;          /* GPU VA of the 64-byte kernel_descriptor_t */
+    uint32_t group_segment_size;     /* Static LDS bytes from descriptor[0] */
+    uint32_t private_segment_size;   /* Static scratch bytes from descriptor[4] */
+    uint32_t kernarg_size;
+} gzla_kernel_t;
+
 /* 64-byte HSA AQL Kernel Dispatch Packet (HSA Runtime Spec 1.2) */
 typedef struct __attribute__((aligned(64))) {
     union {
@@ -138,6 +145,10 @@ typedef struct {
     uint32_t         ring_slots;       /* ring_size / 64 */
     uint64_t         write_idx;
     uint64_t         last_read, completed_idx;
+    uint64_t         window_start_us, window_elapsed_us, window_timeout_us;
+    uint32_t         window_tokens, window_ctx_end;
+    uint32_t         exception_ids[2], exception_count;
+    uint32_t        *fault_flag;       /* sticky GPU error in the uncached control page */
     gzla_amd_signal_t *pending;
     gzla_kfd_buf_t   ring_buf;
     gzla_kfd_buf_t   ctrl_buf;         /* 4 KB page: wptr, rptr, signal */
@@ -164,6 +175,8 @@ int  gzla_kfd_discover(gzla_kfd_topo_t *topo_out);
 int  gzla_kfd_open(gzla_kfd_t *ctx);
 int  gzla_kfd_destroy_queue(gzla_kfd_t *ctx);
 int  gzla_kfd_fault(gzla_kfd_t *ctx, int err);
+uint64_t gzla_kfd_deadline_us(uint64_t base_us, uint32_t tokens, uint32_t ctx_end);
+void gzla_kfd_set_window(gzla_kfd_t *ctx, uint64_t base_us, uint32_t tokens, uint32_t ctx_end);
 static inline void gzla_kfd_mark_cpu_write(gzla_kfd_t *ctx) { ctx->need_sys_acq = true; }
 void gzla_kfd_close(gzla_kfd_t *ctx);
 
@@ -178,11 +191,9 @@ void gzla_kfd_free(gzla_kfd_t *ctx, gzla_kfd_buf_t *buf);
  * reads hit full 220+ GB/s LPDDR5X/MALL bandwidth instead of ~90 GB/s CPU L3 snoops. */
 void gzla_kfd_flush_cpu_cache(const void *ptr, size_t size);
 
-/* Dispatch a kernel via AQL ring + MMIO doorbell (zero syscalls) and wait */
+/* Submit via AQL + MMIO and wait, including a nonblocking exception poll. */
 int  gzla_kfd_dispatch_sync(gzla_kfd_t *ctx,
-                            uint64_t kernel_object,
-                            uint32_t group_segment_size,
-                            uint32_t private_segment_size,
+                            const gzla_kernel_t *k,
                             uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
                             uint16_t wg_x,   uint16_t wg_y,   uint16_t wg_z,
                             const void *kernargs, size_t kernargs_size,
@@ -191,18 +202,14 @@ int  gzla_kfd_dispatch_sync(gzla_kfd_t *ctx,
 /* Submissions return zero or a sticky negative error. A signaled packet ends
  * a batch: wait for it successfully before submitting more work. */
 int  gzla_kfd_dispatch_ex(gzla_kfd_t *ctx,
-                          uint64_t kernel_object,
-                          uint32_t group_segment_size,
-                          uint32_t private_segment_size,
+                          const gzla_kernel_t *k,
                           uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
                           uint16_t wg_x,   uint16_t wg_y,   uint16_t wg_z,
                           const void *kernargs, size_t kernargs_size,
                           bool barrier, bool ring_doorbell,
                           gzla_amd_signal_t *sig);
 int  gzla_kfd_dispatch_async(gzla_kfd_t *ctx,
-                             uint64_t kernel_object,
-                             uint32_t group_segment_size,
-                             uint32_t private_segment_size,
+                             const gzla_kernel_t *k,
                              uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
                              uint16_t wg_x,   uint16_t wg_y,   uint16_t wg_z,
                              const void *kernargs, size_t kernargs_size,
