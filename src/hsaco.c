@@ -101,7 +101,9 @@ int gzla_hsaco_load(gzla_kfd_t *kfd, const char *path, gzla_hsaco_t *out) {
         return -3;
     }
 
-    size_t span = (size_t)(max_va - min_va);
+    /* Add a 4 KB trailing guard page so GFX11 SQC instruction prefetch past the last
+     * kernel in .text never faults on an unmapped page. */
+    size_t span = (size_t)(max_va - min_va) + 4096u;
     if (gzla_kfd_alloc(kfd, span, true, false, &out->code_buf) != 0) {
         free(elf);
         return -4;
@@ -112,6 +114,9 @@ int gzla_hsaco_load(gzla_kfd_t *kfd, const char *path, gzla_hsaco_t *out) {
         uint64_t off = phdrs[p].p_vaddr - min_va;
         memcpy((uint8_t *)out->code_buf.ptr + off, elf + phdrs[p].p_offset, phdrs[p].p_filesz);
     }
+    /* Flush non-coherent GTT code_buf from CPU L1/L2/L3 to DRAM so GPU CPF/SQC never
+     * reads stale/zero kernel descriptors or shader instructions. */
+    gzla_kfd_flush_cpu_cache(out->code_buf.ptr, out->code_buf.size);
 
     out->min_vaddr = min_va;
     out->elf_copy  = elf;

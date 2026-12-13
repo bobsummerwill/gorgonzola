@@ -458,9 +458,18 @@ void gzla_qwen4_reset(gzla_qwen4_t *m) {
     m->tok_pos = 0;
     for (uint32_t il = 0; il < m->hp.n_layer; il++) {
         gzla_qwen4_layer_t *L = &m->layers[il];
-        if (L->gdn_conv_state.ptr) memset(L->gdn_conv_state.ptr, 0, L->gdn_conv_state.size);
-        if (L->gdn_ssm_state.ptr)  memset(L->gdn_ssm_state.ptr,  0, L->gdn_ssm_state.size);
-        if (L->ple_conv_state.ptr) memset(L->ple_conv_state.ptr, 0, L->ple_conv_state.size);
+        if (L->gdn_conv_state.ptr) {
+            memset(L->gdn_conv_state.ptr, 0, L->gdn_conv_state.size);
+            gzla_kfd_flush_cpu_cache(L->gdn_conv_state.ptr, L->gdn_conv_state.size);
+        }
+        if (L->gdn_ssm_state.ptr) {
+            memset(L->gdn_ssm_state.ptr, 0, L->gdn_ssm_state.size);
+            gzla_kfd_flush_cpu_cache(L->gdn_ssm_state.ptr, L->gdn_ssm_state.size);
+        }
+        if (L->ple_conv_state.ptr) {
+            memset(L->ple_conv_state.ptr, 0, L->ple_conv_state.size);
+            gzla_kfd_flush_cpu_cache(L->ple_conv_state.ptr, L->ple_conv_state.size);
+        }
         /* k_cache/v_cache are only read up to tok_pos and always overwritten before read */
     }
     gzla_qwen4_mtp_reset(m);
@@ -582,6 +591,13 @@ static void dispatch_gemv_ex(gzla_qwen4_t *m, const gzla_gpu_weight_t *w,
         gzla_kfd_dispatch_ex(&m->kfd, m->k_gemv_f32.kernel_object,
                              m->k_gemv_f32.group_segment_size, m->k_gemv_f32.private_segment_size,
                              ((M + 7u) / 8u) * 128u, 1, 1, 128, 1, 1, &ka, sizeof(ka), barrier, false, NULL);
+    } else {
+        static bool warned = false;
+        if (!warned) {
+            fprintf(stderr, "[qwen4] WARNING: dispatch_gemv_ex unsupported weight type=%u (M=%u K=%u)\n",
+                    w->type, M, K);
+            warned = true;
+        }
     }
 }
 
@@ -1794,8 +1810,14 @@ static int load_mtp_prefixed(gzla_kfd_t *kfd, const gzla_gguf_t *g,
 void gzla_qwen4_mtp_reset(gzla_qwen4_t *m) {
     if (!m || !m->mtp.loaded) return;
     m->mtp.kv_pos = 0;
-    if (m->mtp.b_hidden_in.ptr) memset(m->mtp.b_hidden_in.ptr, 0, m->mtp.b_hidden_in.size);
-    if (m->mtp.b_hidden_hc.ptr) memset(m->mtp.b_hidden_hc.ptr, 0, m->mtp.b_hidden_hc.size);
+    if (m->mtp.b_hidden_in.ptr) {
+        memset(m->mtp.b_hidden_in.ptr, 0, m->mtp.b_hidden_in.size);
+        gzla_kfd_flush_cpu_cache(m->mtp.b_hidden_in.ptr, m->mtp.b_hidden_in.size);
+    }
+    if (m->mtp.b_hidden_hc.ptr) {
+        memset(m->mtp.b_hidden_hc.ptr, 0, m->mtp.b_hidden_hc.size);
+        gzla_kfd_flush_cpu_cache(m->mtp.b_hidden_hc.ptr, m->mtp.b_hidden_hc.size);
+    }
     memset(&m->mtp.stats, 0, sizeof(m->mtp.stats));
 }
 
