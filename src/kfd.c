@@ -355,8 +355,8 @@ int gzla_kfd_open(gzla_kfd_t *ctx) {
     xn.xnack_enabled = 0;
     ioctl(ctx->kfd_fd, AMDKFD_IOC_SET_XNACK_MODE, &xn);
 
-    /* Allocate AQL ring buffer (256 KB = 4096 packets; plain coherent GTT on gfx11/MES) */
-    ctx->ring_size  = 256 * 1024;
+    /* Allocate AQL ring buffer (512 KB = 8192 packets; plain coherent GTT on gfx11/MES) */
+    ctx->ring_size  = 512 * 1024;
     ctx->ring_slots = ctx->ring_size / sizeof(gzla_aql_dispatch_pkt_t);
     uint32_t ring_flags = KFD_IOC_ALLOC_MEM_FLAGS_GTT
                         | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
@@ -389,7 +389,7 @@ int gzla_kfd_open(gzla_kfd_t *ctx) {
     ctx->signal->kind  = 1; /* AMD_SIGNAL_KIND_USER */
     ctx->signal->value = 0;
 
-    if (kfd_alloc_raw(ctx, 1024 * 1024, 4096, ctrl_flags, &ctx->kernarg_buf) != 0) {
+    if (kfd_alloc_raw(ctx, (size_t)ctx->ring_slots * 256u, 4096, ctrl_flags, &ctx->kernarg_buf) != 0) {
         gzla_kfd_close(ctx);
         return -1;
     }
@@ -548,10 +548,32 @@ int gzla_kfd_dispatch_ex(gzla_kfd_t *ctx,
         return -1;
     }
 
-    uint64_t idx  = ctx->write_idx++;
+    uint64_t idx = ctx->write_idx;
+    /* Backpressure: never overwrite an unread AQL packet or its 256 B kernarg slice */
+    if ((idx - atomic_load_explicit((_Atomic uint64_t *)ctx->rptr, memory_order_acquire)) >= ctx->ring_slots) {
+        uint64_t t0 = now_us();
+        if (idx > 0) {
+            atomic_thread_fence(memory_order_seq_cst);
+            *ctx->doorbell = idx - 1;
+        }
+        while ((idx - atomic_load_explicit((_Atomic uint64_t *)ctx->rptr, memory_order_acquire)) >= ctx->ring_slots) {
+            if ((now_us() - t0) > 30000000ULL) {
+                fprintf(stderr, "[kfd] AQL ring full timeout: write_idx=%llu wptr=%llu rptr=%llu slots=%u\n",
+                        (unsigned long long)idx,
+                        (unsigned long long)atomic_load_explicit((_Atomic uint64_t *)ctx->wptr, memory_order_acquire),
+                        (unsigned long long)atomic_load_explicit((_Atomic uint64_t *)ctx->rptr, memory_order_acquire),
+                        ctx->ring_slots);
+                return -ETIMEDOUT;
+            }
+#if defined(__x86_64__)
+            __builtin_ia32_pause();
+#endif
+        }
+    }
+    ctx->write_idx = idx + 1;
     uint32_t slot = (uint32_t)(idx & (ctx->ring_slots - 1));
-    /* Rotate kernarg slice per slot (256 B stride, 1024 slices = 1:1 with AQL ring) */
-    size_t ka_off = (slot & (ctx->ring_slots - 1)) * 256u;
+    /* Rotate kernarg slice per slot (256 B stride, 1:1 with AQL ring) */
+    size_t ka_off = (size_t)slot * 256u;
     if (kernargs_size > 256u) ka_off = 0;
     void *ka_dst = (uint8_t *)ctx->kernarg_base + ka_off;
     if (kernargs && kernargs_size > 0) {

@@ -1053,10 +1053,12 @@ static const float *qwen4_forward_impl(gzla_qwen4_t *m, int32_t token_id, bool c
     }
     if (m->mtp.loaded && compute_logits) {
         if (m->mtp.b_hidden_hc.ptr && m->b_res_hc.ptr) {
+            gzla_kfd_flush_cpu_cache(m->b_res_hc.ptr, (size_t)HC_D * sizeof(float));
             memcpy(m->mtp.b_hidden_hc.ptr, m->b_res_hc.ptr, (size_t)HC_D * sizeof(float));
             gzla_kfd_flush_cpu_cache(m->mtp.b_hidden_hc.ptr, (size_t)HC_D * sizeof(float));
         }
         if (m->mtp.b_hidden_in.ptr && m->b_cur.ptr) {
+            gzla_kfd_flush_cpu_cache(m->b_cur.ptr, (size_t)D * sizeof(float));
             memcpy(m->mtp.b_hidden_in.ptr, m->b_cur.ptr, (size_t)D * sizeof(float));
             gzla_kfd_flush_cpu_cache(m->mtp.b_hidden_in.ptr, (size_t)D * sizeof(float));
         }
@@ -1113,6 +1115,13 @@ static void dispatch_gemm_ex(gzla_qwen4_t *m, const gzla_gpu_weight_t *w,
         gzla_kfd_dispatch_ex(&m->kfd, m->k_pf_gemm_f32.kernel_object,
                              m->k_pf_gemm_f32.group_segment_size, m->k_pf_gemm_f32.private_segment_size,
                              gx, gy, 1, 128, 1, 1, &ka, sizeof(ka), barrier, false, NULL);
+    } else {
+        static bool warned = false;
+        if (!warned) {
+            fprintf(stderr, "[qwen4] WARNING: dispatch_gemm_ex unsupported weight type=%u (M=%u K=%u T=%u)\n",
+                    w->type, M, K, T);
+            warned = true;
+        }
     }
 }
 
@@ -1433,10 +1442,12 @@ static const float *qwen4_prefill_chunk(gzla_qwen4_t *m, const int32_t *tokens, 
     if (m->mtp.loaded && compute_logits) {
         if (m->mtp.b_hidden_hc.ptr && m->pb_res_hc.ptr) {
             const float *last_hc = (const float *)m->pb_res_hc.ptr + (size_t)(T - 1u) * HC_D;
+            gzla_kfd_flush_cpu_cache(last_hc, (size_t)HC_D * sizeof(float));
             memcpy(m->mtp.b_hidden_hc.ptr, last_hc, (size_t)HC_D * sizeof(float));
             gzla_kfd_flush_cpu_cache(m->mtp.b_hidden_hc.ptr, (size_t)HC_D * sizeof(float));
         }
         if (m->mtp.b_hidden_in.ptr && m->b_cur.ptr) {
+            gzla_kfd_flush_cpu_cache(m->b_cur.ptr, (size_t)D * sizeof(float));
             memcpy(m->mtp.b_hidden_in.ptr, m->b_cur.ptr, (size_t)D * sizeof(float));
             gzla_kfd_flush_cpu_cache(m->mtp.b_hidden_in.ptr, (size_t)D * sizeof(float));
         }
@@ -2239,6 +2250,10 @@ static int qwen4_verify_chunk(gzla_qwen4_t *m, const int32_t *tokens, uint32_t T
     for (uint32_t t = 0; t < T; t++) {
         uint32_t pos = pos0 + t;
         int32_t tok = tokens[t];
+        if (tok < 0 || (uint32_t)tok >= m->hp.vocab_size) {
+            fprintf(stderr, "[mtp] invalid verify token[%u]=%d (vocab=%u)\n", t, tok, m->hp.vocab_size);
+            return -1;
+        }
         m->tok_hist[pos] = tok;
         float *rh_t = res_hc + (size_t)t * HC_D;
         gzla_dequant_row(m->t_tok_embd->type,
@@ -2423,10 +2438,44 @@ static int qwen4_verify_chunk(gzla_qwen4_t *m, const int32_t *tokens, uint32_t T
                                 m->k_pf_moe_comb.group_segment_size, m->k_pf_moe_comb.private_segment_size,
                                 ((D + 255u) / 256u) * 256u, T, 1, 256, 1, 1, &ka_mc, sizeof(ka_mc), NULL);
         dispatch_hc_combine_batch(m, down_inj_rows, T);
+
+        /* Drain AQL queue periodically (every 16 layers) so 48+ layer bursts never saturate MEC/ring */
+        if (((il + 1u) % 16u == 0u) && (il + 1u < m->hp.n_layer)) {
+            struct __attribute__((packed)) { uint64_t x; uint32_t N; uint32_t pad; } ka_sync = { m->b_cur.gpu_va, 0, 0 };
+            if (gzla_kfd_dispatch_async(&m->kfd, m->k_silu.kernel_object,
+                                        m->k_silu.group_segment_size, m->k_silu.private_segment_size,
+                                        32u, 1, 1, 32, 1, 1, &ka_sync, sizeof(ka_sync), m->kfd.signal) != 0 ||
+                gzla_kfd_wait_signal(m->kfd.signal, 30000000) != 0) {
+                fprintf(stderr, "[mtp] GPU verify chunk timed out at pos0=%u T=%u after layer %u (write_idx=%llu wptr=%llu rptr=%llu sig=%lld)!\n",
+                        pos0, T, il,
+                        (unsigned long long)m->kfd.write_idx,
+                        (unsigned long long)*m->kfd.wptr,
+                        (unsigned long long)*m->kfd.rptr,
+                        (long long)m->kfd.signal->value);
+                m->tok_pos = pos0;
+                return -1;
+            }
+        }
     }
 
     /* 3. Final head HC mix for all T positions -> T x (Q6_K LM head + GPU argmax) */
     dispatch_hc_mix_batch(m, &m->output_hc_norm, &m->output_hc_down, &m->output_hc_up, m->hp.hc_lowrank, T);
+    {
+        struct __attribute__((packed)) { uint64_t x; uint32_t N; uint32_t pad; } ka_sync = { m->b_cur.gpu_va, 0, 0 };
+        if (gzla_kfd_dispatch_async(&m->kfd, m->k_silu.kernel_object,
+                                    m->k_silu.group_segment_size, m->k_silu.private_segment_size,
+                                    32u, 1, 1, 32, 1, 1, &ka_sync, sizeof(ka_sync), m->kfd.signal) != 0 ||
+            gzla_kfd_wait_signal(m->kfd.signal, 30000000) != 0) {
+            fprintf(stderr, "[mtp] GPU verify chunk timed out at pos0=%u T=%u before LM head (write_idx=%llu wptr=%llu rptr=%llu sig=%lld)!\n",
+                    pos0, T,
+                    (unsigned long long)m->kfd.write_idx,
+                    (unsigned long long)*m->kfd.wptr,
+                    (unsigned long long)*m->kfd.rptr,
+                    (long long)m->kfd.signal->value);
+            m->tok_pos = pos0;
+            return -1;
+        }
+    }
     for (uint32_t t = 0; t < T; t++) {
         dispatch_lm_head(m, m->pb_cur.gpu_va + (uint64_t)t * D * 4u, m->b_logits.gpu_va, NULL);
         struct __attribute__((packed)) { uint64_t l, pv, pi; uint32_t N; uint32_t pad; } ka_a1 = {
@@ -2445,7 +2494,13 @@ static int qwen4_verify_chunk(gzla_qwen4_t *m, const int32_t *tokens, uint32_t T
                                 (t + 1u == T) ? m->kfd.signal : NULL);
     }
     if (gzla_kfd_wait_signal(m->kfd.signal, 30000000) != 0) {
-        fprintf(stderr, "[mtp] GPU verify chunk timed out at pos0=%u T=%u!\n", pos0, T);
+        fprintf(stderr, "[mtp] GPU verify chunk timed out at pos0=%u T=%u in LM head (write_idx=%llu wptr=%llu rptr=%llu sig=%lld)!\n",
+                pos0, T,
+                (unsigned long long)m->kfd.write_idx,
+                (unsigned long long)*m->kfd.wptr,
+                (unsigned long long)*m->kfd.rptr,
+                (long long)m->kfd.signal->value);
+        m->tok_pos = pos0;
         return -1;
     }
     const volatile int32_t *va = (const volatile int32_t *)m->mtp.b_verify_argmax.ptr;
@@ -2529,7 +2584,11 @@ int gzla_qwen4_mtp_step(gzla_qwen4_t *m, int32_t cur_tok, int32_t *out_toks, int
     for (int k = 0; k < actual_k; k++) verify_toks[k + 1] = draft_toks[k];
 
     uint32_t T = (uint32_t)actual_k + 1u;
-    if (qwen4_verify_chunk(m, verify_toks, T, target_argmax) != 0) return -1;
+    if (qwen4_verify_chunk(m, verify_toks, T, target_argmax) != 0) {
+        m->tok_pos    = saved_pos;
+        m->mtp.kv_pos = saved_mtp_pos;
+        return -1;
+    }
 
     /* 3. Exact greedy verification */
     int n_acc = 0;
@@ -2537,7 +2596,11 @@ int gzla_qwen4_mtp_step(gzla_qwen4_t *m, int32_t cur_tok, int32_t *out_toks, int
 
     /* 4. Rollback GDN/PLE recurrent state + tok_pos + MTP KV pos on partial acceptance */
     if (n_acc < actual_k) {
-        if (qwen4_mtp_rollback_gpu(m, (uint32_t)n_acc) != 0) return -1;
+        if (qwen4_mtp_rollback_gpu(m, (uint32_t)n_acc) != 0) {
+            m->tok_pos    = saved_pos;
+            m->mtp.kv_pos = saved_mtp_pos;
+            return -1;
+        }
         m->tok_pos    = saved_pos + (uint32_t)n_acc + 1u;
         m->mtp.kv_pos = saved_mtp_pos + (uint32_t)n_acc + 1u;
         m->mtp.stats.total_rollbacks++;
@@ -2548,11 +2611,13 @@ int gzla_qwen4_mtp_step(gzla_qwen4_t *m, int32_t cur_tok, int32_t *out_toks, int
     uint32_t HC_D = m->hp.hc_count * D;
     if (m->mtp.b_hidden_hc.ptr && m->pb_res_hc.ptr) {
         const float *src_hc = (const float *)m->pb_res_hc.ptr + (size_t)n_acc * HC_D;
+        gzla_kfd_flush_cpu_cache(src_hc, (size_t)HC_D * sizeof(float));
         memcpy(m->mtp.b_hidden_hc.ptr, src_hc, (size_t)HC_D * sizeof(float));
         gzla_kfd_flush_cpu_cache(m->mtp.b_hidden_hc.ptr, (size_t)HC_D * sizeof(float));
     }
     if (m->mtp.b_hidden_in.ptr && m->pb_cur.ptr) {
         const float *src_in = (const float *)m->pb_cur.ptr + (size_t)n_acc * D;
+        gzla_kfd_flush_cpu_cache(src_in, (size_t)D * sizeof(float));
         memcpy(m->mtp.b_hidden_in.ptr, src_in, (size_t)D * sizeof(float));
         gzla_kfd_flush_cpu_cache(m->mtp.b_hidden_in.ptr, (size_t)D * sizeof(float));
     }

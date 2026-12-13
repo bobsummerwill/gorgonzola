@@ -819,7 +819,12 @@ static void handle_generate(int fd, gzla_qwen4_t *model, const char *model_id,
             } else {
                 spec_len = gzla_qwen4_mtp_step(model, next_tok, spec_buf, NULL);
                 spec_pos = 0;
-                next_tok = (spec_len > 0) ? spec_buf[spec_pos++] : -1;
+                if (spec_len > 0) {
+                    next_tok = spec_buf[spec_pos++];
+                } else {
+                    fprintf(stderr, "[serve] MTP step failed at step=%d, ending generation\n", step);
+                    next_tok = -1;
+                }
             }
         } else if (temp <= 1e-5f) {
             next_tok = gzla_qwen4_forward_argmax(model, next_tok);
@@ -922,6 +927,7 @@ int gzla_server_run(gzla_qwen4_t *model, const char *model_id, const char *host,
     sa.sa_flags = 0; /* no SA_RESTART so SIGINT/SIGTERM interrupts accept() cleanly */
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
+    signal(SIGPIPE, SIG_IGN);
 
     int sfd = socket(AF_INET, SOCK_STREAM, 0);
     if (sfd < 0) { perror("socket"); return -1; }
