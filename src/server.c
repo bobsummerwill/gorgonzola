@@ -195,111 +195,123 @@ static bool parse_hex4(const char *p, uint32_t *out) {
     return true;
 }
 
-static size_t append_utf8(uint32_t cp, char *out, size_t o, size_t cap) {
-    if (cp < 0x80u) {
-        if (o + 1 < cap) out[o++] = (char)cp;
-    } else if (cp < 0x800u) {
-        if (o + 2 < cap) {
-            out[o++] = (char)(0xC0u | (cp >> 6));
-            out[o++] = (char)(0x80u | (cp & 0x3Fu));
+/* Count all decoded bytes even when skipping a value or scanning an unknown
+ * member name longer than the lookup buffer. Never match a prefix. */
+static const char *json_read_string(const char *p, char *out, size_t cap, size_t *len, bool member) {
+    if (!p || *p++ != '"') return NULL;
+    size_t n = 0;
+    while (*p != '"') {
+        char c = *p++;
+        if ((unsigned char)c < 32) return NULL;
+        if (c == '\\') {
+            c = *p++;
+            switch (c) {
+            case '"': case '\\': case '/': break;
+            case 'n': c = '\n'; break;
+            case 'r': c = '\r'; break;
+            case 't': c = '\t'; break;
+            case 'b': c = '\b'; break;
+            case 'f': c = '\f'; break;
+            case 'u': {
+                uint32_t cp;
+                /* Values feed NUL-terminated APIs. Keys use explicit lengths. */
+                if (!parse_hex4(p, &cp) || (!cp && !member)) return NULL;
+                p += 4;
+                if (cp >= 0xd800 && cp <= 0xdbff) {
+                    uint32_t lo;
+                    if (p[0] != '\\' || p[1] != 'u' || !parse_hex4(p + 2, &lo) ||
+                        lo < 0xdc00 || lo > 0xdfff) return NULL;
+                    p += 6;
+                    cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+                } else if (cp >= 0xdc00 && cp <= 0xdfff) return NULL;
+                if (cp < 0x80) {
+                    c = (char)cp;
+                    break;
+                }
+                size_t width = cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+                if (n + width <= cap) {
+                    for (size_t i = width - 1; i; --i) {
+                        out[n + i] = (char)(0x80 | (cp & 63));
+                        cp >>= 6;
+                    }
+                    out[n] = (char)((width == 2 ? 0xc0 : width == 3 ? 0xe0 : 0xf0) | cp);
+                }
+                n += width;
+                continue;
+            }
+            default: return NULL;
+            }
         }
-    } else if (cp < 0x10000u) {
-        if (o + 3 < cap) {
-            out[o++] = (char)(0xE0u | (cp >> 12));
-            out[o++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
-            out[o++] = (char)(0x80u | (cp & 0x3Fu));
-        }
-    } else if (cp <= 0x10FFFFu) {
-        if (o + 4 < cap) {
-            out[o++] = (char)(0xF0u | (cp >> 18));
-            out[o++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
-            out[o++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
-            out[o++] = (char)(0x80u | (cp & 0x3Fu));
-        }
+        if (n < cap) out[n] = c;
+        ++n;
     }
-    return o;
+    if (len) *len = n;
+    return p + 1;
 }
 
 static const char *json_parse_str_len(const char *p, char *out, size_t cap, size_t *out_len) {
-    if (!p || *p != '"' || !cap) return NULL;
-    p++;
-    size_t o = 0;
-    while (*p && *p != '"') {
-        if (o + 1 >= cap) return NULL;
-        if (*p == '\\' && p[1]) {
-            p++;
-            char c = *p++;
-            if (c == 'n')      out[o++] = '\n';
-            else if (c == 'r') out[o++] = '\r';
-            else if (c == 't') out[o++] = '\t';
-            else if (c == 'b') out[o++] = '\b';
-            else if (c == 'f') out[o++] = '\f';
-            else if (c == 'u' && p[0] && p[1] && p[2] && p[3]) {
-                uint32_t cp = 0;
-                if (parse_hex4(p, &cp)) {
-                    p += 4;
-                    /* Handle UTF-16 surrogate pair */
-                    if (cp >= 0xD800u && cp <= 0xDBFFu && p[0] == '\\' && p[1] == 'u' &&
-                        p[2] && p[3] && p[4] && p[5]) {
-                        uint32_t lo = 0;
-                        if (parse_hex4(p + 2, &lo) && lo >= 0xDC00u && lo <= 0xDFFFu) {
-                            p += 6;
-                            cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
-                        }
-                    }
-                    size_t end = append_utf8(cp, out, o, cap);
-                    if (end == o) return NULL;
-                    o = end;
-                } else {
-                    out[o++] = 'u';
-                }
-            } else {
-                out[o++] = c;
-            }
-        } else {
-            out[o++] = *p;
-            p++;
-        }
-    }
-    if (*p == '"') p++;
-    out[o] = '\0';
-    if (out_len) *out_len = o;
-    return p;
+    size_t len;
+    const char *end = json_read_string(p, out, cap, &len, false);
+    if (!end || len >= cap) return NULL;
+    out[len] = '\0';
+    if (out_len) *out_len = len;
+    return end;
 }
 
 static const char *json_parse_str(const char *p, char *out, size_t cap) {
     return json_parse_str_len(p, out, cap, NULL);
 }
 
-static const char *json_skip_str(const char *p) {
-    if (*p != '"') return NULL;
-    while (*++p != '"') {
-        if ((unsigned char)*p < 32) return NULL;
-        if (*p != '\\') continue;
-        ++p;
-        if (*p == 'u') {
-            uint32_t cp;
-            /* Decoded strings are consumed by NUL-terminated C APIs. */
-            if (!parse_hex4(p + 1, &cp) || !cp) return NULL;
-            p += 4;
-        } else if (!*p || !strchr("\"\\/bfnrt", *p)) return NULL;
+/* Use one set of recognized names for lookup and per-object duplicate checks. */
+typedef enum {
+    KEY_UNKNOWN, KEY_PROMPT, KEY_MESSAGES, KEY_ROLE, KEY_CONTENT, KEY_TEXT,
+    KEY_REASONING_EFFORT, KEY_CHAT_TEMPLATE_KWARGS, KEY_ENABLE_THINKING, KEY_THINKING,
+    KEY_MAX_TOKENS, KEY_MAX_COMPLETION_TOKENS, KEY_TEMPERATURE, KEY_TOP_P,
+    KEY_STREAM, KEY_STREAM_OPTIONS, KEY_INCLUDE_USAGE, KEY_STOP, KEY_COUNT
+} json_key_t;
+
+static const char *json_member(const char *p, json_key_t *key) {
+    static const char names[KEY_COUNT][32] = {
+        [KEY_PROMPT] = "prompt", [KEY_MESSAGES] = "messages", [KEY_ROLE] = "role",
+        [KEY_CONTENT] = "content", [KEY_TEXT] = "text", [KEY_REASONING_EFFORT] = "reasoning_effort",
+        [KEY_CHAT_TEMPLATE_KWARGS] = "chat_template_kwargs", [KEY_ENABLE_THINKING] = "enable_thinking",
+        [KEY_THINKING] = "thinking", [KEY_MAX_TOKENS] = "max_tokens",
+        [KEY_MAX_COMPLETION_TOKENS] = "max_completion_tokens", [KEY_TEMPERATURE] = "temperature",
+        [KEY_TOP_P] = "top_p", [KEY_STREAM] = "stream", [KEY_STREAM_OPTIONS] = "stream_options",
+        [KEY_INCLUDE_USAGE] = "include_usage", [KEY_STOP] = "stop",
+    };
+    char name[sizeof(names[0])];
+    size_t len;
+    p = json_read_string(p, name, sizeof(name), &len, true);
+    if (!p || *(p = json_skip_ws(p)) != ':') return NULL;
+    *key = KEY_UNKNOWN;
+    for (unsigned i = 1; i < KEY_COUNT; ++i) {
+        if (len == strlen(names[i]) && !memcmp(name, names[i], len)) {
+            *key = (json_key_t)i;
+            break;
+        }
     }
-    return p + 1;
+    return json_skip_ws(p + 1);
 }
 
 static const char *json_value(const char *p, unsigned depth) {
     if (depth > 64) return NULL;
     p = json_skip_ws(p);
-    if (*p == '"') return json_skip_str(p);
+    if (*p == '"') return json_read_string(p, NULL, 0, NULL, false);
     if (*p == '{' || *p == '[') {
         char close = *p == '{' ? '}' : ']';
         p = json_skip_ws(p + 1);
         if (*p == close) return p + 1;
+        _Static_assert(KEY_COUNT <= 32, "JSON member set exceeds bit mask");
+        uint32_t seen = 0;
         for (;;) {
             if (close == '}') {
-                p = json_skip_str(p);
-                if (!p || *(p = json_skip_ws(p)) != ':') return NULL;
-                ++p;
+                json_key_t key;
+                p = json_member(p, &key);
+                if (!p) return NULL;
+                uint32_t bit = key == KEY_UNKNOWN ? 0 : UINT32_C(1) << key;
+                if (seen & bit) return NULL;
+                seen |= bit;
             }
             const char *end = json_value(p, depth + 1);
             if (!end || end <= p) return NULL;
@@ -340,35 +352,22 @@ static bool valid_request_json(const char *body) {
     return end && !*json_skip_ws(end);
 }
 
-/* Find a direct (top-level) key inside the JSON object starting at `json`. */
-static const char *json_find_key_obj(const char *json, const char *key) {
-    if (!json || !key) return NULL;
-    const char *p = json_skip_ws(json);
-    if (*p != '{') return NULL;
-    p++;
-    size_t klen = strlen(key);
-    while (*p) {
-        p = json_skip_ws(p);
-        if (*p == '}' || !*p) break;
-        if (*p == ',') { p++; continue; }
-        if (*p != '"') break;
-        const char *kstart = p + 1;
-        const char *kend = json_skip_str(p);
-        if (!kend) return NULL;
-        size_t slen = (kend > kstart && kend[-1] == '"') ? (size_t)(kend - kstart - 1) : 0;
-        p = json_skip_ws(kend);
-        if (*p != ':') break;
-        p = json_skip_ws(p + 1);
-        if (slen == klen && memcmp(kstart, key, klen) == 0) {
-            return p;
-        }
+/* Find a direct member of an already validated JSON object. */
+static const char *json_find_key_obj(const char *json, json_key_t key) {
+    if (!json || *(json = json_skip_ws(json)) != '{') return NULL;
+    const char *p = json_skip_ws(json + 1);
+    while (*p != '}') {
+        json_key_t found;
+        p = json_member(p, &found);
+        if (!p || found == key) return p;
         p = json_skip_value(p);
-        if (!p) break;
+        if (!p || *(p = json_skip_ws(p)) != ',') break;
+        p = json_skip_ws(p + 1);
     }
     return NULL;
 }
 
-static bool json_get_bool(const char *json, const char *key, bool defv) {
+static bool json_get_bool(const char *json, json_key_t key, bool defv) {
     const char *p = json_find_key_obj(json, key);
     if (!p) return defv;
     if (strncmp(p, "true", 4) == 0) return true;
@@ -376,7 +375,7 @@ static bool json_get_bool(const char *json, const char *key, bool defv) {
     return defv;
 }
 
-static double json_get_num(const char *json, const char *key, double defv) {
+static double json_get_num(const char *json, json_key_t key, double defv) {
     const char *p = json_find_key_obj(json, key);
     if (!p) return defv;
     char *end = NULL;
@@ -409,31 +408,31 @@ static int parse_reasoning_effort_val(const char *p) {
  * Inspects top-level reasoning_effort, chat_template_kwargs.{reasoning_effort,enable_thinking,thinking},
  * and top-level enable_thinking. */
 bool gzla_server_thinking_disabled(const char *body) {
-    if (!body) return false;
+    if (!valid_request_json(body)) return false;
 
-    const char *re = json_find_key_obj(body, "reasoning_effort");
+    const char *re = json_find_key_obj(body, KEY_REASONING_EFFORT);
     int top_re = parse_reasoning_effort_val(re);
     if (top_re >= 0) return top_re == 1;
 
-    const char *ctk = json_find_key_obj(body, "chat_template_kwargs");
+    const char *ctk = json_find_key_obj(body, KEY_CHAT_TEMPLATE_KWARGS);
     if (ctk && *ctk == '{') {
-        const char *ctk_re = json_find_key_obj(ctk, "reasoning_effort");
+        const char *ctk_re = json_find_key_obj(ctk, KEY_REASONING_EFFORT);
         int v = parse_reasoning_effort_val(ctk_re);
         if (v >= 0) return v == 1;
 
-        const char *et = json_find_key_obj(ctk, "enable_thinking");
+        const char *et = json_find_key_obj(ctk, KEY_ENABLE_THINKING);
         if (et) {
             if (strncmp(et, "false", 5) == 0) return true;
             if (strncmp(et, "true", 4) == 0) return false;
         }
-        const char *th = json_find_key_obj(ctk, "thinking");
+        const char *th = json_find_key_obj(ctk, KEY_THINKING);
         if (th) {
             if (strncmp(th, "false", 5) == 0) return true;
             if (strncmp(th, "true", 4) == 0) return false;
         }
     }
 
-    const char *top_et = json_find_key_obj(body, "enable_thinking");
+    const char *top_et = json_find_key_obj(body, KEY_ENABLE_THINKING);
     if (top_et) {
         if (strncmp(top_et, "false", 5) == 0) return true;
         if (strncmp(top_et, "true", 4) == 0) return false;
@@ -458,7 +457,7 @@ static size_t parse_message_content(const char *cp, char *out, size_t cap) {
             if (!*p || *p == ']') break;
             if (*p == ',') { p++; continue; }
             if (*p == '{') {
-                const char *tp = json_find_key_obj(p, "text");
+                const char *tp = json_find_key_obj(p, KEY_TEXT);
                 if (tp && *tp == '"' && o + 1 < cap) {
                     size_t plen = 0;
                     json_parse_str_len(tp, out + o, cap - o, &plen);
@@ -479,7 +478,7 @@ static size_t parse_message_content(const char *cp, char *out, size_t cap) {
 size_t gzla_server_build_chatml_prompt(const char *body, char *out, size_t cap) {
     if (!valid_request_json(body) || !out || cap == 0) return 0;
     out[0] = '\0';
-    const char *p = json_find_key_obj(body, "messages");
+    const char *p = json_find_key_obj(body, KEY_MESSAGES);
     if (!p || *p != '[') return 0;
     p++;
     size_t o = 0;
@@ -497,13 +496,13 @@ size_t gzla_server_build_chatml_prompt(const char *body, char *out, size_t cap) 
         if (*p != '{') { p = obj_end; continue; }
         role[0] = '\0';
         content[0] = '\0';
-        const char *rp = json_find_key_obj(p, "role");
+        const char *rp = json_find_key_obj(p, KEY_ROLE);
         if (rp && *rp == '"') {
             const char *end = json_skip_value(rp);
             if (!end || (size_t)(end - rp) > sizeof(role) + 1) { free(content); return 0; }
             json_parse_str(rp, role, sizeof(role));
         }
-        const char *cp = json_find_key_obj(p, "content");
+        const char *cp = json_find_key_obj(p, KEY_CONTENT);
         if (cp) parse_message_content(cp, content, ccap);
         if (role[0]) {
             int w = snprintf(out + o, cap - o, "<|im_start|>%s\n%s<|im_end|>\n", role, content);
@@ -528,7 +527,7 @@ size_t gzla_server_build_chatml_prompt(const char *body, char *out, size_t cap) 
 bool gzla_server_parse_stops(const char *body, gzla_stop_list_t *stops) {
     memset(stops, 0, sizeof(*stops));
     if (!valid_request_json(body)) return false;
-    const char *p = json_find_key_obj(body, "stop");
+    const char *p = json_find_key_obj(body, KEY_STOP);
     if (!p || !strncmp(p, "null", 4)) return true;
     bool list = *p == '[';
     if (list) p = json_skip_ws(p + 1);
@@ -677,9 +676,9 @@ int32_t gzla_server_sample_logits(const float *logits, uint32_t n, float temp, f
 
 static void handle_tokenize(connection_t *conn, gzla_qwen4_t *model, const char *body) {
     size_t body_len = strlen(body);
-    const char *cp = json_find_key_obj(body, "content");
-    if (!cp) cp = json_find_key_obj(body, "text");
-    if (!cp) cp = json_find_key_obj(body, "prompt");
+    const char *cp = json_find_key_obj(body, KEY_CONTENT);
+    if (!cp) cp = json_find_key_obj(body, KEY_TEXT);
+    if (!cp) cp = json_find_key_obj(body, KEY_PROMPT);
     if (!cp || *cp != '"') {
         send_error_json(conn, 400, "Bad Request", "missing content string", "invalid_request_error");
         return;
@@ -793,7 +792,7 @@ static void handle_generate(connection_t *conn, gzla_qwen4_t *model, const char 
             return;
         }
     } else {
-        const char *pp = json_find_key_obj(body, "prompt");
+        const char *pp = json_find_key_obj(body, KEY_PROMPT);
         if (!pp || !json_parse_str(pp, prompt, prompt_cap)) {
             free(prompt);
             send_error_json(conn, 400, "Bad Request", "missing prompt", "invalid_request_error");
@@ -801,23 +800,23 @@ static void handle_generate(connection_t *conn, gzla_qwen4_t *model, const char 
         }
     }
 
-    double requested = json_get_num(body, "max_tokens", -1);
-    if (requested < 0) requested = json_get_num(body, "max_completion_tokens", 256);
+    double requested = json_get_num(body, KEY_MAX_TOKENS, -1);
+    if (requested < 0) requested = json_get_num(body, KEY_MAX_COMPLETION_TOKENS, 256);
     int max_tokens = (int)fmin(model->max_ctx, fmax(0, requested));
     if (max_tokens <= 0) max_tokens = 256;
     if ((uint32_t)max_tokens > model->max_ctx) max_tokens = (int)model->max_ctx;
-    float temp  = (float)json_get_num(body, "temperature", 0.0);
-    float top_p = (float)json_get_num(body, "top_p", 0.95);
+    float temp  = (float)json_get_num(body, KEY_TEMPERATURE, 0.0);
+    float top_p = (float)json_get_num(body, KEY_TOP_P, 0.95);
     if (!isfinite(temp) || !isfinite(top_p)) {
         free(prompt);
         send_error_json(conn, 400, "Bad Request", "invalid sampling parameters", "invalid_request_error");
         return;
     }
     if (top_p <= 0.0f || top_p > 1.0f) top_p = 0.95f;
-    bool stream = json_get_bool(body, "stream", false);
+    bool stream = json_get_bool(body, KEY_STREAM, false);
     bool include_usage = false;
-    const char *so = json_find_key_obj(body, "stream_options");
-    if (so && *so == '{') include_usage = json_get_bool(so, "include_usage", false);
+    const char *so = json_find_key_obj(body, KEY_STREAM_OPTIONS);
+    if (so && *so == '{') include_usage = json_get_bool(so, KEY_INCLUDE_USAGE, false);
 
     gzla_stop_list_t stops;
     if (!gzla_server_parse_stops(body, &stops)) {

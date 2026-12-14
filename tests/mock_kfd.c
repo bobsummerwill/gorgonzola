@@ -52,6 +52,7 @@ int __wrap_gzla_kfd_destroy_queue(gzla_kfd_t *c) {
 
 void __wrap_gzla_kfd_close(gzla_kfd_t *c) {
     assert(!c->queue_created);
+    if (getenv("TEST_FORBID_SUBMIT")) assert(!c->write_idx && !wptr);
     printf("[mock] largest window %u/%u packets\n", max_window, SLOTS);
 }
 

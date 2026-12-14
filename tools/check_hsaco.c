@@ -53,7 +53,7 @@ int main(int argc, char **argv) {
         total += n;
     }
     if (!total) return 1;
-    printf("[PASS] %d modules, %d kernels, wave32 private=0 dynamic_stack=0 exact RSRC2/LDS/kernarg ABI=%016lx\n",
+    printf("[PASS] %d modules, %d kernels, wave32 private=0 dynamic_stack=0 exact RSRC1/RSRC2/RSRC3/LDS/kernarg ABI=%016lx\n",
            argc - 1, total, (unsigned long)GZLA_ABI_HASH);
     return 0;
 }

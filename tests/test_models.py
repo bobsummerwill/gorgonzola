@@ -9,13 +9,17 @@ from pathlib import Path
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
+from kernel_elf import kernel_descriptors
+
 EXE = "./build/mock_gorgonzola"
 ENV = {k: v for k, v in os.environ.items() if not k.startswith(("GZLA_", "TEST_"))}
-F32, Q4, Q5, Q5_1, Q8, Q4_K = 0, 2, 6, 7, 8, 12
-BLOCK = {F32: (1, 4), Q4: (32, 18), Q5: (32, 22), Q5_1: (32, 24),
+F32, Q4, Q5, Q5_1, Q8, Q4_K, BF16 = 0, 2, 6, 7, 8, 12, 30
+BLOCK = {F32: (1, 4), BF16: (1, 2), Q4: (32, 18), Q5: (32, 22), Q5_1: (32, 24),
          Q8: (32, 34), Q4_K: (256, 144)}
 
 
@@ -26,7 +30,8 @@ def string(text):
 
 def fixture(path, d=64, f=64, gate=Q8, down=Q8, layers=1, draft=False,
             vocab=("a", "b"), extra_kv=(), extra_tensors=(), arch="qwen4exp",
-            draft_index=1, tail_kv=(), markers=False, flat=False, **overrides):
+            draft_index=1, tail_kv=(), markers=False, flat=False, hc=True, hnorm=None,
+            flash_draft=False, draft_globals=False, indexer=None, **overrides):
     """Use sparse zero weights. Large dimensions are for schema checks only."""
     meta = {
         "block_count": layers, "embedding_length": d, "attention.head_count": 1,
@@ -53,44 +58,67 @@ def fixture(path, d=64, f=64, gate=Q8, down=Q8, layers=1, draft=False,
         size += math.prod(shape) // block * stride
         size = (size + 31) & ~31
 
+    rank = meta["hyper_connection.low_rank"]
+    experts = meta["expert_count"]
+    q = meta["attention.head_count"] * 256
+    kv_width = meta["attention.head_count_kv"] * 256
+    dense = Q8 if flash_draft else F32
     if draft:
+        if draft_globals:
+            add("token_embd.weight", d, len(vocab), kind=Q8)
+            add("output.weight", d, len(vocab), kind=Q8)
         prefix = f"blk.{draft_index}." + ("" if flat else "nextn.")
         add(prefix + "eh_proj.weight", 2 * d, d, kind=Q8)
         add(prefix + "enorm.weight", d)
-        add(prefix + "hnorm.weight", d)
+        add(prefix + "hnorm.weight", *(hnorm or (d,)))
+        if flash_draft:
+            add(prefix + "hc_head_norm.weight", 4 * d)
+            add(prefix + "hc_head_down.weight", 4 * d, rank, kind=Q8)
+            add(prefix + "hc_head_up.weight", rank, 4 * d, kind=Q8)
     else:
         add("token_embd.weight", d, len(vocab))
         add("output.weight", d, len(vocab), kind=Q5)
         add("output_hc_norm.weight", d, 4)
-        add("output_hc_down.weight", d * 4, 64)
-        add("output_hc_up.weight", 64, d * 4)
+        add("output_hc_down.weight", d * 4, rank)
+        add("output_hc_up.weight", rank, d * 4)
     for i in range(layers):
         p = f"blk.{draft_index if draft else i}."
         for part in ("attn", "ffn"):
+            if not hc:
+                add(p + f"{part}_norm.weight", d)
+                continue
             add(p + f"hc_{part}_norm.weight", d, 4)
-            add(p + f"hc_{part}_down_inject.weight", 4 * d, 68)
-            add(p + f"hc_{part}_up.weight", 64, 4 * d)
-        if (i + 1) % meta["full_attention_interval"]:
-            add(p + "attn_qkv_gate.weight", d, 512)
-            add(p + "ssm_beta_alpha.weight", d, 2)
-            add(p + "ssm_conv1d.weight", 4, 384)
-            add(p + "ssm_dt.bias", 1)
-            add(p + "ssm_a", 1)
+            if flash_draft:
+                add(p + f"hc_{part}_down.weight", 4 * d, rank, kind=Q8)
+                add(p + f"hc_{part}_inject.weight", 4 * d, 4, kind=Q8)
+            else:
+                add(p + f"hc_{part}_down_inject.weight", 4 * d, rank + 4)
+            add(p + f"hc_{part}_up.weight", rank, 4 * d, kind=dense)
+        if not draft and (i + 1) % meta["full_attention_interval"]:
+            v = meta["ssm.time_step_rank"]
+            conv = 128 * v + 256 * meta["ssm.group_count"]
+            add(p + "attn_qkv_gate.weight", d, conv + 128 * v)
+            add(p + "ssm_beta_alpha.weight", d, 2 * v)
+            add(p + "ssm_conv1d.weight", 4, conv)
+            add(p + "ssm_dt.bias", v)
+            add(p + "ssm_a", v)
             add(p + "ssm_norm.weight", 128)
-            add(p + "ssm_out.weight", 128, d)
+            add(p + "ssm_out.weight", 128 * v, d)
         else:
             for part in "qkv":
-                add(p + f"attn_{part}.weight", d, 512 if part == "q" else 256)
-            add(p + "attn_output.weight", 256, d)
+                add(p + f"attn_{part}.weight", d, 2 * q if part == "q" else kv_width, kind=dense)
+            add(p + "attn_output.weight", q, d, kind=dense)
             add(p + "attn_q_norm.weight", 256)
             add(p + "attn_k_norm.weight", 256)
-        add(p + "ffn_gate_inp.weight", d, 2)
+            for key, (kind, shape) in (indexer or {}).items():
+                add(p + "indexer." + key, *shape, kind=kind)
+        add(p + "ffn_gate_inp.weight", d, experts)
         add(p + "ffn_gate_inp_shexp.weight", d)
         for part in ("gate", "up"):
-            add(p + f"ffn_{part}_shexp.weight", d, f, kind=Q4)
-            add(p + f"ffn_{part}_exps.weight", d, f, 2, kind=gate)
-        add(p + "ffn_down_shexp.weight", f, d)
-        add(p + "ffn_down_exps.weight", f, d, 2, kind=down)
+            add(p + f"ffn_{part}_shexp.weight", d, f, kind=Q8 if flash_draft else Q4)
+            add(p + f"ffn_{part}_exps.weight", d, f, experts, kind=gate)
+        add(p + "ffn_down_shexp.weight", f, d, kind=dense)
+        add(p + "ffn_down_exps.weight", f, d, experts, kind=down)
 
     for tensor in extra_tensors:
         add(*tensor)
@@ -106,12 +134,39 @@ def fixture(path, d=64, f=64, gate=Q8, down=Q8, layers=1, draft=False,
     return path
 
 
-def run(*args, status=0, **env):
-    proc = subprocess.run([EXE, *args], env=ENV | env, text=True, timeout=30,
+def run(*args, status=0, exe=EXE, **env):
+    proc = subprocess.run([exe, *args], env=ENV | env, text=True, timeout=30,
                           capture_output=True)
     output = proc.stderr + proc.stdout
     assert proc.returncode == status and "Sanitizer" not in output and "runtime error:" not in output, output
     return output
+
+
+def test_resource_words(tmp, model):
+    source = Path("build/kernels")
+    directory = tmp / "kernels"
+    directory.mkdir()
+    for module in ("qwen4_ops.hsaco", "swiglu_f32.hsaco"):
+        (directory / module).symlink_to((source / module).resolve())
+    path = directory / "qwen4_prefill.hsaco"
+    original = (source / path.name).read_bytes()
+    descriptors = kernel_descriptors(original)
+    path.write_bytes(original)
+    run(path, exe="./build/check_hsaco")
+    run("run", model, "aa", "2", directory)
+    # Includes the 192 -> 184 VGPR case, FP16 overflow mode and shared VGPRs.
+    for name, bits in [("qsa_gqa_attn_gated_batch", range(64)),
+                       ("qsa_qk_norm_rope_kv_batch", [32 + 26])]:
+        offset, _ = descriptors[name]
+        for bit in bits:
+            data = bytearray(original)
+            data[offset + 44 + bit // 8] ^= 1 << (bit % 8)
+            path.write_bytes(data)
+            check = run(path, exe="./build/check_hsaco", status=1)
+            assert f"bad descriptor {name}.kd" in check, check
+            out = run("run", model, "aa", "2", directory, status=1, TEST_FORBID_SUBMIT="1")
+            assert f"missing kernel {name}" in out and "[mock] largest window 0/" in out, out
+    print("[PASS] all RSRC1/RSRC3 bit flips rejected by checker and loader with zero packets")
 
 
 def test_schema(tmp):
@@ -132,6 +187,39 @@ def test_schema(tmp):
         assert "refused" in run("serve", path, "--dry-run", status=1, TEST_FORBID_QUEUE="1")
     assert "invalid IPv4" in run("serve", path, "8080", "bad", status=1, TEST_FORBID_QUEUE="1")
     print("[PASS] dry-run tensor layouts, hyperparameters and MTP pairing")
+
+
+def indexer_weights(d):
+    return {"k_norm.weight": (F32, (128,)), "k_proj.weight": (BF16, (d, 128)),
+            "q_norm.weight": (F32, (128,)), "q_proj.weight": (BF16, (d, 512))}
+
+
+def test_flash_draft(tmp):
+    # Use the full Flash-Next dimensions for sparse admission tests, then run
+    # both inventories with reduced dimensions through the mock queue.
+    full = {"attention.head_count": 24, "attention.head_count_kv": 2, "expert_count": 512,
+            "expert_used_count": 10, "hyper_connection.low_rank": 320,
+            "ssm.group_count": 16, "ssm.time_step_rank": 48, "full_attention_interval": 4}
+    for d, f, hp in [(2560, 640, full), (64, 64, {})]:
+        indexer = indexer_weights(d)
+        base = fixture(tmp / "flash.gguf", d, f, Q4_K if hp else Q8, Q5_1 if hp else Q8,
+                       layers=48, indexer=indexer, **hp)
+        for globals_, count in [(False, 32), (True, 34)]:
+            draft = fixture(tmp / "flash-mtp.gguf", d, f, draft=True, draft_index=48, block_count=49,
+                            flash_draft=True, draft_globals=globals_, hnorm=(4 * d,), indexer=indexer,
+                            vocab=("a", "b") if globals_ else None, **hp)
+            args = ("--mtp-model", draft, "--mtp-steps", "3")
+            out = run("--dry-run", base, "270336", *args, TEST_FORBID_QUEUE="1")
+            assert f"{draft} ({count} tensors)" in out and "[dry-run] compatible" in out, out
+            assert out.count("  blk.48.") == 32
+            for key, (kind, shape) in indexer.items():
+                dims = ",".join(map(str, (*shape, 0, 0)[:3]))
+                dtype = "BF16" if kind == BF16 else "F32"
+                assert f"blk.48.indexer.{key} {dtype} [{dims}] unused (dense attention)" in out
+            if not hp:
+                out = run("run", base, "aaa", "8", *args)
+                assert "prefix=blk.48. hc=1 hc_head=1 hnorm_hc=1" in out and "[mtp] stats:" in out, out
+    print("[PASS] paired Flash-Next 32/34-tensor drafts, full-size dry-run and reduced mock load")
 
 
 def test_metadata(tmp):
@@ -233,6 +321,31 @@ def test_metadata(tmp):
     for flat in (False, True):
         fixture(draft, draft=True, draft_index=0, flat=flat)
         run("--dry-run", path, "--mtp-model", draft, TEST_FORBID_QUEUE="1")
+    for hc, hnorm in [(False, (64,)), (True, (256,)), (True, (64, 4))]:
+        fixture(draft, draft=True, hc=hc, hnorm=hnorm)
+        out = run("run", path, "aa", "8", "--mtp-model", draft, "--mtp-steps", "3")
+        assert f"hc={int(hc)} hc_head=0 hnorm_hc={int(hc)}" in out and "[mtp] stats:" in out
+    for bad in [dict(hc=False, hnorm=(256,)), dict(hc=False, hnorm=(64, 4)),
+                dict(extra_tensors=[("blk.1.attn_norm.weight", 1)]),
+                dict(extra_tensors=[("blk.1.ffn_norm.weight", 64)]),
+                dict(hc=False, extra_tensors=[("blk.1.hc_attn_norm.weight", 256)]),
+                dict(hc=False, extra_tensors=[("blk.1.nextn.hc_head_norm.weight", 256)])]:
+        fixture(draft, draft=True, **bad)
+        reject("--mtp-model", draft, "--mtp-steps", "3")
+    print("[PASS] ordinary and HC draft topology and hidden norms checked before queue creation")
+    indexer = indexer_weights(64)
+    for key, (kind, shape) in indexer.items():
+        for invalid in [(BF16 if kind == F32 else F32, shape), (kind, (*shape, 1)),
+                        (kind, (*shape[:-1], shape[-1] + 1))]:
+            fixture(draft, draft=True, indexer=indexer | {key: invalid})
+            reject("--mtp-model", draft)
+    for invalid in [{"q_proj.weight": (BF16, (128, 512))}, {"v_norm.weight": (F32, (128,))}]:
+        fixture(draft, draft=True, indexer=invalid)
+        reject("--mtp-model", draft)
+        fixture(path, indexer=invalid)
+        reject()
+        fixture(path)
+    print("[PASS] indexer names, types, ranks and dimensions checked before queue creation")
     for bad in [dict(arch="wrongexp"), dict(draft_index=2),
                 dict(draft_index=0, extra_tensors=[("blk.0.eh_proj.weight", 128, 64)]),
                 dict(extra_tensors=[("blk.1.hc_attn_down.weight", 256, 64)]),
@@ -424,6 +537,62 @@ def test_output_bytes(tmp):
     print("[PASS] long tokens and embedded NUL in CLI/JSON/SSE, stop limits before prefill")
 
 
+def test_json_members(model):
+    # Keep spellings and duplicates intact on the wire.
+    def request(client, stream, fields, status=200):
+        body = (r'{"pr\u006fmpt":"aa","max_tok\u0065ns":3,"str\u0065am":' +
+                json.dumps(stream) + ',' + fields + '}')
+        client.request("POST", "/v1/completions", body.encode())
+        response = client.getresponse()
+        data = response.read()
+        client.close()
+        assert response.status == status, (body, data)
+        if status == 400:
+            assert json.loads(data)["error"]["type"] == "invalid_request_error", data
+            return
+        if stream:
+            events = data.split(b"\n\n")
+            assert events[-2:] == [b"data: [DONE]", b""], events
+            chunks = [json.loads(event[6:]) for event in events[:-2]]
+            assert chunks[-1]["usage"]["prompt_tokens"] == 2, chunks
+            choices = [chunk["choices"][0] for chunk in chunks[:-1]]
+        else:
+            choices = json.loads(data)["choices"]
+        return "".join(c["text"] for c in choices), choices[-1]["finish_reason"]
+
+    literal, escaped = "stop", r"st\u006fp"
+    options = r'"stream_\u006fptions":{"include_\u0075sage":true},'
+    with server(model) as client:
+        for stream in (False, True):
+            for value, expected in [("a", ("", "stop")), ("x" * 251 + "😀", ("aaa", "length")),
+                                    (["x"] * 15 + ["a"], ("", "stop"))]:
+                for key in (literal, escaped, r"\u0073\u0074\u006F\u0070"):
+                    fields = options + f'"{key}":' + json.dumps(value)
+                    assert request(client, stream, fields) == expected, fields
+            # Unknown names must never alias a recognized prefix. Names in a
+            # different object also have their own duplicate set.
+            fields = (options + r'"stop\u0000":"a","stop\uD83D\uDE00":"a","\"\\\/\b\f\n\r\t":0,'
+                      + '"stop' + 'x' * 512 + r'":"a","other":{"stop":"a"},"stop":"b"')
+            assert request(client, stream, fields) == ("aaa", "length")
+
+    with server(model, TEST_FORBID_SUBMIT="1") as client:
+        for stream in (False, True):
+            for key in (literal, escaped):
+                for value in ("a", "x" * 256, "x" * 252 + "😀", ["x"] * 16 + ["a"]):
+                    field = f'"{key}":' + json.dumps(value)
+                    if value != "a":
+                        request(client, stream, field, 400)
+                    for first in (literal, escaped):
+                        request(client, stream, f'"{first}":"b",' + field, 400)
+            for fields in [r'"prompt":"b"', r'"max_tokens":1', r'"stream":false',
+                           r'"stream_options":{"include_usage":true,"include_\u0075sage":false}',
+                           r'"messages":[{"role":"user","r\u006fle":"other"}]',
+                           r'"chat_template_kwargs":{"thinking":false,"think\u0069ng":true}',
+                           r'"st\uD800op":1', r'"st\uDC00op":1', r'"st\uD800\u006fP":1']:
+                request(client, stream, fields, 400)
+    print("[PASS] JSON/SSE decoded keys, nested members, stop limits and duplicates before prefill")
+
+
 def test_canary():
     for mode, value in (("control", "1"), ("active", "0xffffffff"),
                         ("inactive", "0xfffffffe"), ("empty", "0")):
@@ -459,16 +628,19 @@ def main():
         tmp = Path(directory)
         test_canary()
         test_schema(tmp)
+        test_flash_draft(tmp)
         test_draft_history(tmp)
         test_output_bytes(tmp)
         test_metadata(tmp)
         small = fixture(tmp / "small.gguf")
+        test_resource_words(tmp, small)
         test_steps(small)
         out = run("run", small, "aa", "2", status=1, TEST_BAD_ARGMAX="1")
         assert "queue disabled" in out and "inference failed at decode step 1" in out, out
         print("[PASS] out-of-vocabulary forward_argmax result faults the queue")
         test_cancel(small)
         test_half_close(small)
+        test_json_members(small)
         test_utf8(tmp)
         base = fixture(tmp / "base.gguf", layers=48)
         draft = fixture(tmp / "draft.gguf", draft=True, draft_index=48)

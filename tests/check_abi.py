@@ -2,10 +2,15 @@
 from collections import Counter
 from pathlib import Path
 import re
+import struct
 import subprocess
+import sys
 import tempfile
 
 import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
+from kernel_elf import kernel_descriptors
 
 
 def run(*args):
@@ -13,21 +18,30 @@ def run(*args):
 
 
 def metadata():
-    # check_hsaco has independently checked these values against the ELF bytes.
-    manifest = {name: (int(size), int(lds), int(rsrc2, 16))
-                for name, size, lds, rsrc2 in re.findall(
-                    r'\{"(\w+)", (\d+), (\d+), 0, 0x0408, (0x\w+)\}',
+    manifest = {name: tuple(int(v, 0) for v in values)
+                for name, *values in re.findall(
+                    r'\{"(\w+)", (\d+), (\d+), 0, 0x0408, (0x\w+), (0x\w+), (0x\w+)\}',
                     Path("src/kernel_abi_manifest.h").read_text())}
     kernels = {}
     kinds = Counter()
     for path in sorted(Path("build/kernels").glob("*.hsaco")):
+        elf = path.read_bytes()
+        descriptors = kernel_descriptors(elf)
         notes = run("llvm-readobj", "--notes", path).split("AMDGPU Metadata: ---")[1]
         meta = yaml.safe_load(notes.split("...")[0])
         assert meta["amdhsa.target"].endswith("gfx1151")
+        assert set(descriptors) == {k[".name"] for k in meta["amdhsa.kernels"]}, path
         for entry in meta["amdhsa.kernels"]:
             name = entry[".name"]
             assert name not in kernels and entry[".symbol"] == name + ".kd"
-            size, lds, rsrc2 = manifest[name]
+            size, lds, rsrc1, rsrc2, rsrc3 = manifest[name]
+            offset, code_bytes = descriptors[name]
+            assert struct.unpack_from("<III", elf, offset + 44) == (rsrc3, rsrc1, rsrc2), name
+            # LLVM can reserve extra VGPRs for occupancy. The manifest binds
+            # the exact allocation, while metadata counts registers used.
+            assert entry[".workgroup_processor_mode"] == 1 and rsrc1 & ~63 == 0xe0af0000, name
+            assert 0 < entry[".vgpr_count"] <= 8 * ((rsrc1 & 63) + 1) <= 256, name
+            assert code_bytes > 0 and rsrc3 == min(63, (code_bytes + 127) // 128) << 4, name
             assert entry[".kernarg_segment_size"] == size <= 256
             assert entry[".group_segment_fixed_size"] == lds <= 65536
             assert entry[".wavefront_size"] == 32 and not entry[".uses_dynamic_stack"]
@@ -45,9 +59,10 @@ def metadata():
                 kinds[kind] += 1
             assert signature[-1][0] + signature[-1][1] == size
             kernels[name] = (size, signature)
-            print(f"{name:40} LDS={lds:5} KA={size:3} RSRC2={rsrc2:#05x}")
+            print(f"{name:40} LDS={lds:5} KA={size:3} "
+                  f"RSRC1={rsrc1:#010x} RSRC2={rsrc2:#05x} RSRC3={rsrc3:#05x}")
     assert kernels.keys() == manifest.keys()
-    registers = Counter(hex(v[2]) for v in manifest.values())
+    registers = Counter(hex(v[3]) for v in manifest.values())
     print(f"[PASS] {len(kernels)} LLVM signatures, {dict(kinds)}, RSRC2 {dict(registers)}, zero spills")
     return kernels
 

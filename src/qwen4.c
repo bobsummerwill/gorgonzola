@@ -275,6 +275,16 @@ static const char *block_suffix(const char *name, uint32_t *index) {
     return end + 1;
 }
 
+/* Both base and draft use dense attention. Validate optional Flash-Next
+ * indexer weights in the inventory, but leave them in the GGUF mapping. */
+static bool valid_indexer(const gzla_gguf_tensor_t *t, const char *suffix, uint32_t D) {
+    if (!strcmp(suffix, "indexer.k_norm.weight") || !strcmp(suffix, "indexer.q_norm.weight"))
+        return t->type == GGML_TYPE_F32 && t->ndims == 1 && t->ne[0] == 128;
+    if (t->type != GGML_TYPE_BF16 || t->ndims != 2 || t->ne[0] != D) return false;
+    return (!strcmp(suffix, "indexer.k_proj.weight") && t->ne[1] == 128) ||
+           (!strcmp(suffix, "indexer.q_proj.weight") && t->ne[1] == 512);
+}
+
 static bool base_inventory(const gzla_gguf_t *g) {
     /* Draft blocks are supported in a separate file only. validate_layer
      * below requires all indices [0,L) and this pass excludes extras. */
@@ -287,6 +297,8 @@ static bool base_inventory(const gzla_gguf_t *g) {
         uint32_t index;
         const char *suffix = block_suffix(name, &index);
         if (!suffix || index >= g->hp.n_layer || !strncmp(suffix, "nextn.", 6)) return false;
+        if (!strncmp(suffix, "indexer.", 8) &&
+            !valid_indexer(&g->tensors[i], suffix, g->hp.n_embd)) return false;
         if (strstr(name, ".ple_") &&
             ((int32_t)index != g->hp.ple_layer ||
              (strcmp(suffix, "ple_key.weight") && strcmp(suffix, "ple_value.weight") &&
@@ -1660,6 +1672,8 @@ static bool draft_prefix(const gzla_gguf_t *g, gzla_mtp_info_t *info) {
         uint32_t index;
         const char *suffix = block_suffix(blk, &index);
         if (!suffix || (prefixed && index)) return false;
+        /* Determine the topology before checking keys in arbitrary file order. */
+        if (!strncmp(suffix, "hc_", 3)) info->has_hc = true;
         size_t n = (size_t)(suffix - name);
         if (info->blk_prefix[0]) {
             if (strlen(info->blk_prefix) != n || memcmp(info->blk_prefix, name, n)) return false;
@@ -1674,7 +1688,7 @@ static bool draft_prefix(const gzla_gguf_t *g, gzla_mtp_info_t *info) {
     return info->blk_prefix[0] != 0;
 }
 
-static bool draft_tensor(const gzla_gguf_tensor_t *t, gzla_mtp_info_t *info, bool flat) {
+static bool draft_tensor(const gzla_gguf_tensor_t *t, gzla_mtp_info_t *info, bool flat, uint32_t D) {
     const char *name = t->name;
     if (!strcmp(name, "token_embd.weight") || !strcmp(name, "output.weight")) return true;
     size_t n = strlen(info->blk_prefix);
@@ -1696,9 +1710,11 @@ static bool draft_tensor(const gzla_gguf_tensor_t *t, gzla_mtp_info_t *info, boo
         strcpy(info->final_norm_name, name);
     } else {
         if (!in_block) return false;
+        if (!strncmp(s, "indexer.", 8)) return valid_indexer(t, s, D);
+        if (!strcmp(s, "attn_norm.weight") || !strcmp(s, "ffn_norm.weight")) return !info->has_hc;
         static const char *const allowed[] = {
             "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
-            "attn_q_norm.weight", "attn_k_norm.weight", "attn_norm.weight", "ffn_norm.weight",
+            "attn_q_norm.weight", "attn_k_norm.weight",
             "ffn_gate_inp.weight", "ffn_gate_inp_shexp.weight", "ffn_gate_shexp.weight",
             "ffn_up_shexp.weight", "ffn_down_shexp.weight", "ffn_gate_exps.weight",
             "ffn_up_exps.weight", "ffn_down_exps.weight",
@@ -1711,8 +1727,10 @@ static bool draft_tensor(const gzla_gguf_tensor_t *t, gzla_mtp_info_t *info, boo
         size_t j = 0;
         while (j < sizeof(allowed) / sizeof(*allowed) && strcmp(s, allowed[j])) ++j;
         if (j == sizeof(allowed) / sizeof(*allowed)) return false;
-        if (!strncmp(s, "nextn.", 6)) info->has_hc_head = true;
-        if (!strncmp(s, "hc_", 3)) info->has_hc = true;
+        if (!strncmp(s, "nextn.hc_head_", 14)) {
+            if (!info->has_hc) return false;
+            info->has_hc_head = true;
+        }
         if (!strcmp(s, "attn_q.weight")) info->has_attn = true;
         if (!strcmp(s, "ffn_gate_exps.weight")) info->has_moe = true;
         return true;
@@ -1746,7 +1764,7 @@ static int inspect_draft(const gzla_gguf_t *g, const char *mtp_gguf_path,
         else info->n_other++;
 
         const char *nm = t->name;
-        if (!draft_tensor(t, info, flat)) {
+        if (!draft_tensor(t, info, flat, g->hp.n_embd)) {
             fprintf(stderr, "[mtp] unexpected draft tensor %s\n", nm);
             return -EINVAL;
         }
@@ -2071,7 +2089,7 @@ static int validate_draft(gzla_qwen4_t *m, const char *mtp_gguf_path) {
         MISMATCH("rope.dimension_count", n_rot) || MISMATCH("rope.freq_base", rope_freq_base) ||
         MISMATCH("attention.layer_norm_rms_epsilon", rms_norm_eps) ||
         MISMATCH("expert_shared_feed_forward_length", n_ff_shexp) ||
-        (info->has_hc_head && !info->has_hc) || (info->has_hc && info->has_final_norm) ||
+        (mtp->hnorm_is_hc && !info->has_hc) || (info->has_hc && info->has_final_norm) ||
         !norm_shape(g, "", info->enorm_name, D, 1) ||
         !norm_shape(g, "", info->hnorm_name, D, mtp->hnorm_is_hc ? m->hp.hc_count : 1) ||
         !shape(g, "", info->eh_proj_name, 2 * D, D, 0) ||
@@ -2119,6 +2137,8 @@ static bool report_weights(const gzla_gguf_t *g, const char *path) {
         if (error) {
             printf("refused (%s)\n", error);
             ok = false;
+        } else if (strstr(t->name, ".indexer.")) {
+            printf("unused (dense attention)\n");
         } else {
             printf("%s%s\n", type == t->type ? "native" : "F32-dequant",
                    strstr(t->name, "token_embd.weight") ? " (CPU rows)" : "");

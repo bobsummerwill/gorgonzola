@@ -392,6 +392,9 @@ static void test_bad_hsaco(void) {
     memcpy(obj.strings + 1, "check_finite.kd\0check_finite\0bar", 33);
     obj.kd[56] = 8;
     obj.kd[16] = 64;
+    const uint32_t rsrc1 = 0xe0af0000u;
+    memcpy(obj.kd + 48, &rsrc1, 4);
+    obj.kd[44] = 0x30;
     obj.kd[52] = 0x84;
     obj.kd[8] = 32;
     obj.kd[57] = 4;
@@ -417,6 +420,14 @@ static void test_bad_hsaco(void) {
     obj.kd[56] = 9;
     assert(FIND_KD() == -6);
     obj.kd[56] = 8;
+    /* Every bit in RSRC3, RSRC1 and RSRC2 is bound, including reserved bits. */
+    for (unsigned byte = 44; byte < 56; ++byte) {
+        for (unsigned bit = 0; bit < 8; ++bit) {
+            obj.kd[byte] ^= 1u << bit;
+            assert(FIND_KD() == -6);
+            obj.kd[byte] ^= 1u << bit;
+        }
+    }
     const uint32_t invalid[] = {0x04, 0x80, 0x88, 0x85, 0x184, 0x80000084u};
     for (size_t i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i) {
         memcpy(obj.kd + 52, &invalid[i], 4);
@@ -592,6 +603,15 @@ static void test_server_reasoning_and_chatml(void) {
     const char *req_parts = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hello \"},{\"type\":\"text\",\"text\":\"world\"}]}],\"reasoning_effort\":\"none\"}";
     assert(gzla_server_build_chatml_prompt(req_parts, out, sizeof(out)) > 0);
     assert(strcmp(out, "<|im_start|>user\nhello world<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n") == 0);
+    const char *escaped = "{\"mess\\u0061ges\":[{\"r\\u006fle\":\"user\",\"c\\u006fntent\":["
+                          "{\"te\\u0078t\":\"hello \"},{\"text\":\"world\"}]}],"
+                          "\"chat_template_\\u006bwargs\":{\"enable_\\u0074hinking\":false}}";
+    assert(gzla_server_thinking_disabled(escaped));
+    assert(gzla_server_build_chatml_prompt(escaped, out, sizeof(out)) > 0);
+    assert(strcmp(out, "<|im_start|>user\nhello world<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n") == 0);
+    assert(!gzla_server_build_chatml_prompt(
+        "{\"messages\":[{\"role\":\"user\",\"content\":[{\"text\":\"x\",\"te\\u0078t\":\"y\"}]}]}",
+        out, sizeof(out)));
 
     printf("  [PASS] test_server_reasoning_and_chatml\n");
 }
@@ -602,6 +622,9 @@ static void test_server_stops_and_tokenize(void) {
     /* Single string stop */
     gzla_server_parse_stops("{\"stop\":\"\\n\\n\"}", &stops);
     assert(stops.count == 1 && stops.lens[0] == 2 && memcmp(stops.seqs[0], "\n\n", 2) == 0);
+    assert(gzla_server_parse_stops("{\"st\\u006fp\":\"\\uD83D\\uDE00\"}", &stops));
+    assert(stops.count == 1 && stops.lens[0] == 4 && !memcmp(stops.seqs[0], "\xf0\x9f\x98\x80", 4));
+    assert(!gzla_server_parse_stops("{\"stop\":\"x\",\"st\\u006Fp\":null}", &stops));
 
     /* Array of stops + earliest match */
     gzla_server_parse_stops("{\"stop\":[\"###\",\"\\nUser:\",\"END\"]}", &stops);
@@ -1523,6 +1546,86 @@ static void test_flash_next_dequant_rows(void) {
     printf("  [PASS] test_flash_next_dequant_rows (IQ4_NL, Q5_1, Q4_K, Q5_K)\n");
 }
 
+/* Sparse Flash-Next draft with the full layer dimensions. Ordinary drafts
+ * keep the four-lane hidden norm here to exercise the invalid pairing. */
+static void write_flash_draft(const char *path, bool globals, bool hc, const char *extra) {
+    const struct {
+        const char *name;
+        uint32_t type;
+        uint64_t dims[3];
+    } weights[] = {
+        {globals ? "token_embd.weight" : NULL, GGML_TYPE_Q8_0, {2560, 2}},
+        {globals ? "output.weight" : NULL, GGML_TYPE_Q8_0, {2560, 2}},
+        {extra, GGML_TYPE_F32, {1}},
+        {"blk.48.nextn.enorm.weight", GGML_TYPE_F32, {2560}},
+        {"blk.48.nextn.hnorm.weight", GGML_TYPE_F32, {10240}},
+        {"blk.48.nextn.eh_proj.weight", GGML_TYPE_Q8_0, {5120, 2560}},
+        {"blk.48.attn_q.weight", GGML_TYPE_Q8_0, {2560, 12288}},
+        {"blk.48.attn_k.weight", GGML_TYPE_Q8_0, {2560, 512}},
+        {"blk.48.attn_v.weight", GGML_TYPE_Q8_0, {2560, 512}},
+        {"blk.48.attn_output.weight", GGML_TYPE_Q8_0, {6144, 2560}},
+        {"blk.48.attn_q_norm.weight", GGML_TYPE_F32, {256}},
+        {"blk.48.attn_k_norm.weight", GGML_TYPE_F32, {256}},
+        {"blk.48.ffn_gate_inp.weight", GGML_TYPE_F32, {2560, 512}},
+        {"blk.48.ffn_gate_inp_shexp.weight", GGML_TYPE_F32, {2560}},
+        {"blk.48.ffn_gate_shexp.weight", GGML_TYPE_Q8_0, {2560, 640}},
+        {"blk.48.ffn_up_shexp.weight", GGML_TYPE_Q8_0, {2560, 640}},
+        {"blk.48.ffn_down_shexp.weight", GGML_TYPE_Q8_0, {640, 2560}},
+        {"blk.48.ffn_gate_exps.weight", GGML_TYPE_Q8_0, {2560, 640, 512}},
+        {"blk.48.ffn_up_exps.weight", GGML_TYPE_Q8_0, {2560, 640, 512}},
+        {"blk.48.ffn_down_exps.weight", GGML_TYPE_Q8_0, {640, 2560, 512}},
+        {"blk.48.indexer.k_norm.weight", GGML_TYPE_F32, {128}},
+        {"blk.48.indexer.k_proj.weight", GGML_TYPE_BF16, {2560, 128}},
+        {"blk.48.indexer.q_norm.weight", GGML_TYPE_F32, {128}},
+        {"blk.48.indexer.q_proj.weight", GGML_TYPE_BF16, {2560, 512}},
+        {hc ? NULL : "blk.48.attn_norm.weight", GGML_TYPE_F32, {2560}},
+        {hc ? NULL : "blk.48.ffn_norm.weight", GGML_TYPE_F32, {2560}},
+        {hc ? "blk.48.nextn.hc_head_norm.weight" : NULL, GGML_TYPE_F32, {10240}},
+        {hc ? "blk.48.nextn.hc_head_down.weight" : NULL, GGML_TYPE_Q8_0, {10240, 320}},
+        {hc ? "blk.48.nextn.hc_head_up.weight" : NULL, GGML_TYPE_Q8_0, {320, 10240}},
+        {hc ? "blk.48.hc_attn_norm.weight" : NULL, GGML_TYPE_F32, {10240}},
+        {hc ? "blk.48.hc_attn_down.weight" : NULL, GGML_TYPE_Q8_0, {10240, 320}},
+        {hc ? "blk.48.hc_attn_inject.weight" : NULL, GGML_TYPE_Q8_0, {10240, 4}},
+        {hc ? "blk.48.hc_attn_up.weight" : NULL, GGML_TYPE_Q8_0, {320, 10240}},
+        {hc ? "blk.48.hc_ffn_norm.weight" : NULL, GGML_TYPE_F32, {10240}},
+        {hc ? "blk.48.hc_ffn_down.weight" : NULL, GGML_TYPE_Q8_0, {10240, 320}},
+        {hc ? "blk.48.hc_ffn_inject.weight" : NULL, GGML_TYPE_Q8_0, {10240, 4}},
+        {hc ? "blk.48.hc_ffn_up.weight" : NULL, GGML_TYPE_Q8_0, {320, 10240}},
+    };
+    FILE *fp = fopen(path, "wb");
+    assert(fp);
+    uint32_t header[] = {0x46554747, 3};
+    uint64_t counts[] = {0, 9};
+    for (size_t i = 0; i < sizeof(weights) / sizeof(*weights); ++i)
+        counts[0] += weights[i].name != NULL;
+    fwrite(header, sizeof(header), 1, fp);
+    fwrite(counts, sizeof(counts), 1, fp);
+    write_kv_str(fp, "general.architecture", "qwen4exp");
+    write_kv_u32(fp, "qwen4exp.block_count", 49);
+    write_kv_u32(fp, "qwen4exp.embedding_length", 2560);
+    write_kv_u32(fp, "qwen4exp.attention.head_count", 24);
+    write_kv_u32(fp, "qwen4exp.attention.head_count_kv", 2);
+    write_kv_u32(fp, "qwen4exp.attention.key_length", 256);
+    write_kv_u32(fp, "qwen4exp.expert_count", 512);
+    write_kv_u32(fp, "qwen4exp.expert_used_count", 10);
+    write_kv_u32(fp, "qwen4exp.expert_feed_forward_length", 640);
+    uint64_t off = 0;
+    for (size_t i = 0; i < sizeof(weights) / sizeof(*weights); ++i) {
+        if (!weights[i].name) continue;
+        const uint64_t *dims = weights[i].dims;
+        uint32_t nd = dims[2] ? 3 : dims[1] ? 2 : 1;
+        uint64_t len = strlen(weights[i].name);
+        fwrite(&len, 8, 1, fp); fwrite(weights[i].name, 1, len, fp);
+        fwrite(&nd, 4, 1, fp); fwrite(dims, 8, nd, fp);
+        fwrite(&weights[i].type, 4, 1, fp); fwrite(&off, 8, 1, fp);
+        uint64_t bytes = gzla_gguf_row_bytes(weights[i].type, dims[0]);
+        for (uint32_t j = 1; j < nd; ++j) bytes *= dims[j];
+        off += (bytes + 31u) & ~UINT64_C(31);
+    }
+    assert(!fseek(fp, ((ftell(fp) + 31) & ~31L) + (long)off - 1, SEEK_SET));
+    assert(fputc(0, fp) == 0 && !fclose(fp));
+}
+
 static void test_flash_next_split_gguf_and_mtp_compat(void) {
     /* 1. Synthetic 3-shard split GGUF matching Qwen3.8-Flash-Next (D=2560, L=48, H=24, E=512, topK=10) */
     const char *p1 = "test_flash_next-00001-of-00003.gguf";
@@ -1619,63 +1722,40 @@ static void test_flash_next_split_gguf_and_mtp_compat(void) {
     assert(gzla_dequant_row(tc->type, tc->data, iq_out, 32) == 0);
     assert(fabsf(iq_out[0] - 1.0f) < 1e-5f && fabsf(iq_out[31] - 1.0f) < 1e-5f);
 
-    /* 2. Synthetic D=2560 MTP GGUF (matching camel's blk.48.nextn.* Q8_0 MTP) */
+    /* 2. Pair both shared and standalone exact block inventories. */
     const char *pmtp = "test_flash_next_mtp_d2560.gguf";
-    {
-        FILE *fp = fopen(pmtp, "wb"); assert(fp != NULL);
-        uint64_t nt = 10, nkv = 9;
-        fwrite(&magic, 4, 1, fp); fwrite(&ver, 4, 1, fp);
-        fwrite(&nt, 8, 1, fp); fwrite(&nkv, 8, 1, fp);
-        write_kv_str(fp, "general.architecture", "qwen4exp");
-        write_kv_u32(fp, "qwen4exp.block_count", 49);
-        write_kv_u32(fp, "qwen4exp.embedding_length", 2560);
-        write_kv_u32(fp, "qwen4exp.attention.head_count", 24);
-        write_kv_u32(fp, "qwen4exp.attention.head_count_kv", 2);
-        write_kv_u32(fp, "qwen4exp.attention.key_length", 256);
-        write_kv_u32(fp, "qwen4exp.expert_count", 512);
-        write_kv_u32(fp, "qwen4exp.expert_used_count", 10);
-        write_kv_u32(fp, "qwen4exp.expert_feed_forward_length", 640);
-        const char *tn[10] = {
-            "blk.48.nextn.enorm.weight", "blk.48.nextn.hnorm.weight", "blk.48.nextn.eh_proj.weight",
-            "blk.48.nextn.hc_head_norm.weight", "blk.48.hc_attn_down.weight", "blk.48.hc_attn_inject.weight",
-            "blk.48.attn_q.weight", "blk.48.attn_output.weight", "blk.48.ffn_gate_inp.weight", "blk.48.ffn_gate_exps.weight"
-        };
-        uint32_t tt[10] = {
-            GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_Q8_0, GGML_TYPE_F32, GGML_TYPE_Q8_0,
-            GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_F32, GGML_TYPE_Q8_0
-        };
-        uint64_t ne0[10] = { 2560, 10240, 5120, 10240, 10240, 10240, 2560, 6144, 2560, 2560 };
-        uint64_t off = 0;
-        for (int i = 0; i < 10; i++) {
-            uint64_t nl = strlen(tn[i]); uint32_t nd = i == 1 ? 2 : 1;
-            uint64_t dims[] = { i == 1 ? 2560 : ne0[i], 4 };
-            fwrite(&nl, 8, 1, fp); fwrite(tn[i], 1, nl, fp);
-            fwrite(&nd, 4, 1, fp); fwrite(dims, 8, nd, fp);
-            fwrite(&tt[i], 4, 1, fp); fwrite(&off, 8, 1, fp);
-            off += (gzla_gguf_row_bytes(tt[i], ne0[i]) + 31u) & ~(size_t)31u;
-        }
-        assert(fseek(fp, (long)off + 31, SEEK_CUR) == 0);
-        fputc(0, fp);
-        fclose(fp);
-    }
-
     gzla_mtp_info_t minfo;
-    assert(gzla_mtp_inspect_gguf(pmtp, &minfo, false) == 0);
-    assert(minfo.schema == GZLA_MTP_SCHEMA_BLK_NEXT && minfo.blk_idx == 48);
-    assert(minfo.hnorm_is_hc && minfo.has_hc && minfo.has_hc_head);
-    gzla_gguf_t gmtp;
-    assert(gzla_gguf_open(pmtp, &gmtp) == 0);
-    char err[256] = {0};
-    assert(gzla_mtp_validate_compat(&g.hp, &gmtp.hp, &minfo, err, sizeof(err)) == 0);
+    for (unsigned globals = 0; globals <= 1; ++globals) {
+        write_flash_draft(pmtp, globals, true, NULL);
+        assert(gzla_mtp_inspect_gguf(pmtp, &minfo, false) == 0);
+        assert(minfo.schema == GZLA_MTP_SCHEMA_BLK_NEXT && minfo.blk_idx == 48);
+        assert(minfo.hnorm_is_hc && minfo.has_hc && minfo.has_hc_head);
+        assert(minfo.n_tensors == 32 + 2 * globals && minfo.n_f16_bf16 == 2);
+        gzla_gguf_t gmtp;
+        assert(gzla_gguf_open_draft(pmtp, &gmtp) == 0);
+        char err[256] = {0};
+        assert(gzla_mtp_validate_compat(&g.hp, &gmtp.hp, &minfo, err, sizeof(err)) == 0);
 
-    /* Must reject pairing D=2560 MTP with D=2048 Qwen4-35B-A3B base */
-    gzla_qwen4_hparams_t hp35b = g.hp;
-    hp35b.n_layer = 40; hp35b.n_embd = 2048; hp35b.n_head = 16;
-    hp35b.n_expert = 256; hp35b.n_expert_used = 8; hp35b.n_ff_exp = 512;
-    assert(gzla_mtp_validate_compat(&hp35b, &gmtp.hp, &minfo, err, sizeof(err)) != 0);
-    assert(strstr(err, "embedding_length mismatch") != NULL);
-
-    gzla_gguf_close(&gmtp);
+        gzla_qwen4_hparams_t hp35b = g.hp;
+        hp35b.n_layer = 40; hp35b.n_embd = 2048; hp35b.n_head = 16;
+        hp35b.n_expert = 256; hp35b.n_expert_used = 8; hp35b.n_ff_exp = 512;
+        assert(gzla_mtp_validate_compat(&hp35b, &gmtp.hp, &minfo, err, sizeof(err)) != 0);
+        assert(strstr(err, "embedding_length mismatch") != NULL);
+        gzla_gguf_close(&gmtp);
+    }
+    /* Place conflicting keys before the block weights to test order independence. */
+    write_flash_draft(pmtp, false, true, "blk.48.attn_norm.weight");
+    assert(gzla_mtp_inspect_gguf(pmtp, &minfo, false) != 0);
+    write_flash_draft(pmtp, false, true, "blk.48.ffn_norm.weight");
+    assert(gzla_mtp_inspect_gguf(pmtp, &minfo, false) != 0);
+    write_flash_draft(pmtp, false, false, "blk.48.nextn.hc_head_norm.weight");
+    assert(gzla_mtp_inspect_gguf(pmtp, &minfo, false) != 0);
+    write_flash_draft(pmtp, false, false, "blk.48.hc_attn_up.weight");
+    assert(gzla_mtp_inspect_gguf(pmtp, &minfo, false) != 0);
+    write_flash_draft(pmtp, false, false, NULL);
+    gzla_qwen4_t model = {.hp = g.hp, .kfd.kfd_fd = -1};
+    assert(gzla_qwen4_mtp_load(&model, pmtp, 3) == -EINVAL);
+    assert(!model.mtp.info.has_hc && model.mtp.hnorm_is_hc && !model.mtp.loaded);
     gzla_gguf_close(&g);
     /* Replace shard 3 with a duplicate of a tensor from shard 2. */
     FILE *fp = fopen(p3, "wb");
