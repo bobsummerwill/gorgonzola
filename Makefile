@@ -30,14 +30,15 @@ build/gorgonzola: build $(SRCS) $(HDRS) src/main.c
 	$(CC) $(CFLAGS) $(SRCS) src/main.c -o $@ $(LDFLAGS)
 
 UNIT_SRCS := $(filter-out src/engine.c,$(SRCS)) tests/test_unit.c tests/test_selection.c
-build/test_unit: build $(UNIT_SRCS) $(HDRS) kernels/entry.h kernels/selection.h
+build/test_unit: build $(UNIT_SRCS) $(HDRS) kernels/entry.h kernels/selection.h kernels/attention.h
 	$(CC) $(CFLAGS) $(UNIT_SRCS) -o $@ -Wl,--wrap=ioctl $(LDFLAGS)
 
 build/check_hsaco: build src/arch.c src/kfd.c src/hsaco.c $(HDRS) tools/check_hsaco.c
 	$(CC) $(CFLAGS) src/arch.c src/kfd.c src/hsaco.c tools/check_hsaco.c -o $@ $(LDFLAGS)
 
-kernels: build/check_hsaco
+kernels: build src/abi_hash.h
 	GORGONZOLA_MCPU=$(MCPU) bash kernels/build_kernels.sh build/kernels
+	$(MAKE) build/check_hsaco
 	./build/check_hsaco build/kernels/*.hsaco
 
 test: build/test_unit
@@ -49,7 +50,8 @@ build/mock_gorgonzola: build $(SRCS) $(HDRS) src/main.c tests/mock_kfd.c
 	$(CC) $(CFLAGS) $(SRCS) src/main.c tests/mock_kfd.c -o $@ \
 	    $(foreach name,$(MOCK_KFD),-Wl,--wrap=gzla_kfd_$(name)) $(LDFLAGS)
 
-test-kernels: kernels build/mock_gorgonzola
+test-kernels: kernels
+	$(MAKE) build/mock_gorgonzola
 	python3 tests/test_models.py
 
 clean:

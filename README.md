@@ -65,7 +65,7 @@ Verified directly on `gfx1151` (`gpu_id=25886`, 40 CUs / 80 SIMDs, 128 GB unifie
 make all test
 ./build/gorgonzola info
 
-# Compile native gfx1151 HSACO kernels (requires clang with AMDGPU backend + ld.lld)
+# Compile gfx1151 kernels and regenerate the host ABI manifest (AMDGPU Clang 23, LLD, Python 3)
 make kernels
 
 # Check base and optional draft GGUFs without opening KFD
@@ -83,21 +83,42 @@ make clean all TARGET=495
 
 ## Offline checks
 
-`make` generates `src/abi_hash.h` from the kernel sources and headers. Each module carries the same 64-bit SHA-256 prefix. Rebuild the host and kernels together after changing those files. The loader checks each descriptor against its named entry point and requires the wave32 kernarg pointer in `s[0:1]`. Dispatch accepts the compiled argument size or that size rounded up to an 8-byte boundary for host struct padding.
+Each module carries the same 64-bit SHA-256 prefix from the kernel sources and headers in `src/abi_hash.h`. After a kernel edit, run `make kernels` before rebuilding the host with `make all test`. Review and commit the regenerated `src/kernel_abi_manifest.h`. A host-only checkout uses that manifest and rejects a stale source hash at compile time.
 
-`make kernels` checks each linked module for the expected identity, wave32, zero private memory, no dynamic stack, LDS up to 64 KiB and arguments up to 256 bytes. `make test-kernels` also loads synthetic GGUFs and the compiled descriptors into a CPU-backed mock queue. It exercises packet submission and HTTP responses without executing GPU instructions. The WMMA unit tests are CPU references.
+The build derives each kernel's ABI from fresh Clang assembly. The host and `check_hsaco` verify the linked descriptor against its named entry point, exact argument size, static LDS size, zero private memory, properties `0x0408` (wave32, kernarg pointer, no dynamic stack) and every bit of `COMPUTE_PGM_RSRC2`. The supported values are `0x84` and `0x184` for two user SGPRs, group X and optional Y. Dispatch copies only the payload and permits four bytes of host tail padding to reach an eight-byte boundary. Verify independent artifact digests before deployment because the descriptor checks do not authenticate shader instructions.
 
-`--dry-run` validates the model schema and prints each tensor's storage path. Native weights can still need repacking. Dense Q5_0 and unsupported dense kernel layouts use F32, which costs extra memory. Embeddings are converted one row at a time. Unsupported expert combinations are refused. A malformed GGUF or unknown block format can stop parsing before an inventory is available. A successful report does not measure memory availability or GPU behavior.
+`make test-kernels` runs the offline checker and CPU-backed queue, model and HTTP tests. With `llvm-readobj`, `llvm-objcopy`, PyYAML, GCC and Clang on PATH, `python3 tests/check_abi.py` verifies the trap bytes, compares every dispatch layout and argument kind with linked LLVM metadata and runs the attention bodies with host implementations of wave intrinsics. Device timing, trap delivery and WMMA rounding still need hardware tests.
+
+`--dry-run` validates the schema and reports tensor storage, including repacking, F32 expansions and CPU embeddings. It does not measure memory availability. Each metadata key may occur once per shard. Later shards may carry just split fields. Any repeated model or tokenizer fields must match the primary's type and content. Base blocks must cover exactly `0..block_count-1`. Only the declared PLE layer may contain PLE weights. Its offsets and sizes each have `(ngram_size - 1) * heads_per_ngram` entries and its multipliers have `ngram_size` entries. Unused table rows are allowed if every head span fits.
+
+Pass the single draft block in a separate `--mtp-model` file. Supported prefixes are `blk.<base block_count>.` with `nextn.*` projections, `blk.0.` with either direct or `nextn.*` projections and `mtp.blk.0.` with global `mtp.*` projections. The draft shares the base tokenizer and output head. Any supplied vocabulary must match byte for byte. A draft without a vocabulary has its special IDs checked at pairing. Explicit RMS epsilon and RoPE settings must agree with the base. All Q/K normalization paths use the model RMS epsilon.
+
+## Isolated gfx1151 trap diagnostic
+
+Qualify each driver and firmware combination on an idle GPU before running models. Explicitly disabled CWSR prevents startup. The per-queue program writes the full fault address into `ttmp14` and `ttmp15` using literal moves, sets EXEC_LO to one, sets v0 to zero and v1 to two, then executes a global atomic OR, a VScnt wait and `s_endpgm`. The exact assembly is in [tests/trap.s](tests/trap.s). The two literal words are patched from the uncached GPU control page address. The handler requires no incoming TMA register values.
+
+These commands intentionally exercise hardware. Run each in a fresh process and stop on any failure.
+
+```bash
+./build/gorgonzola trap-canary control
+./build/gorgonzola trap-canary active
+./build/gorgonzola trap-canary inactive
+./build/gorgonzola trap-canary empty
+```
+
+The control requires a successful sentinel store. The other cases issue `s_trap 1` in one wave with lane zero active, lane zero inactive and EXEC empty. Fallthrough restores EXEC and would overwrite the old sentinel. Success requires the old value to remain, fault bit 1 to be visible, the wait to fail with EIO, the next submission to be refused and queue destruction to succeed. A timeout or exception alone fails the diagnostic.
 
 ## Inference limits
 
 The engine logs each inference window from its first submission through signal completion. The initial deadline is 30 seconds for decode and MTP or 120 seconds for batched prefill, plus one microsecond per token times the ending context length. `GZLA_TIMEOUT_SCALE` multiplies the total (default 1). These are initial estimates for hardware calibration. A prefill window using more than 25% of its deadline halves the token limit for subsequent chunks. The reduced limit persists for the loaded model.
 
-A timeout, GPU exception, wave trap, failed event poll or nonfinite result disables the queue. Long waits poll for exceptions every 20 ms. A KFD memory or hardware exception or failed event poll skips the teardown wait. For other outstanding work, `GZLA_QUEUE_GRACE_S` sets the wait before queue destruction (default 600 seconds, zero for immediate destruction). Both settings accept values up to 86400 and `GZLA_TIMEOUT_SCALE` must be positive. Destruction failure keeps GPU mappings alive until process exit. The gfx1151 trap handler still needs an on-device trap test before production use.
+A timeout, GPU exception, wave trap, failed event poll or nonfinite result disables the queue. Long waits poll for exceptions every 20 ms. A wave trap, KFD memory or hardware exception, or failed event poll skips the teardown wait, including when it arrives during grace. For other outstanding work, `GZLA_QUEUE_GRACE_S` sets the wait before queue destruction (default 600 seconds, zero for immediate destruction). Both settings accept values up to 86400 and `GZLA_TIMEOUT_SCALE` must be positive. Destruction failure keeps GPU mappings alive until process exit. The gfx1151 trap handler still needs an on-device trap test before production use.
 
-HTTP generation treats a TCP FIN as cancellation. Keep the write side open while reading the response. Wildcard CORS headers are enabled only on loopback binds. Streaming holds incomplete UTF-8 characters across tokens and emits U+FFFD for an unfinished character at the end of a response.
+By default a TCP FIN cancels generation, including a client write half-close. Keep the write side open while reading the response. Set `GZLA_ALLOW_HALF_CLOSE=1` to tolerate read EOF after a complete request. This mode uses resets and write failures for cancellation, a 600-second generation deadline and SSE keepalive comments at host boundaries after five seconds. A running GPU window can finish before the next check. Each connection serves one request. Pipelined bytes detected before response headers receive HTTP 400. Later bytes cancel the stream. Stops are limited to 16 strings of up to 255 decoded UTF-8 bytes each. Larger requests fail with HTTP 400 before prefill.
 
-`--mtp-steps` and `GZLA_MTP_STEPS` accept integers from 1 to 8 (default 3). MTP starts its draft KV cache empty after prompt prefill. Draft positions use absolute RoPE positions, and missing prompt KV may lower acceptance. Greedy verification uses the base model's batched results. Prefill and verification use FP16 WMMA inputs where single-token decode uses F32, so rounding near a tie can change the selected token.
+CLI, JSON and SSE output retain long tokens and embedded zero bytes. Wildcard CORS headers are enabled only on loopback binds. Streaming holds incomplete UTF-8 characters across tokens and emits U+FFFD for an unfinished character at the end of a response.
+
+`--mtp-steps` and `GZLA_MTP_STEPS` accept integers from 1 to 8 (default 3). MTP starts its draft KV cache empty after prompt prefill. Missing prompt KV may lower acceptance. During speculative decode the draft consumes every committed input. Full acceptance adds the final accepted proposal using the preceding verified hidden row and its absolute RoPE position before the next bonus token. Partial acceptance rewinds the draft to the committed prefix. Greedy verification uses the base model's batched results. Prefill and verification use FP16 WMMA inputs where single-token decode uses F32, so rounding near a tie can change the selected token.
 
 ## License
 

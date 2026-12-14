@@ -4,6 +4,7 @@
  */
 #include "selection.h"
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#include "attention.h"
 
 static __attribute__((always_inline)) float fast_sigmoid(float x) {
     return 1.0f / (1.0f + fast_exp(-x));
@@ -1061,11 +1062,11 @@ GZLA_KERNEL void qsa_qk_norm_rope_kv(global const float *restrict q_full,
                                 unsigned int n_kv_head,
                                 unsigned int head_dim,
                                 unsigned int n_rot,
-                                unsigned int pos) {
+                                unsigned int pos, float eps,
+                                global unsigned int *fault) {
     unsigned int wg   = __builtin_amdgcn_workgroup_id_x();
     unsigned int lane = __builtin_amdgcn_workitem_id_x();
     unsigned int half_rot = n_rot >> 1;
-    const float eps = 1e-6f;
 
     if (wg < n_head) {
         unsigned int h = wg;
@@ -1076,11 +1077,11 @@ GZLA_KERNEL void qsa_qk_norm_rope_kv(global const float *restrict q_full,
 
         float ss = 0.0f;
         for (unsigned int i = lane; i < head_dim; i += 32u) {
-            float v = qs[i];
+            float v = checked_f32(qs[i], fault);
             ss = fma(v, v, ss);
-            gd[i] = gs[i];
+            gd[i] = checked_f32(gs[i], fault);
         }
-        ss = wave32_sum(ss);
+        ss = checked_f32(wave32_sum(ss), fault);
         float inv_rms = __builtin_amdgcn_rsqf(ss / (float)head_dim + eps);
 
         /* NeoX partial RoPE on dims [0..n_rot-1], copy [n_rot..head_dim-1] */
@@ -1089,11 +1090,11 @@ GZLA_KERNEL void qsa_qk_norm_rope_kv(global const float *restrict q_full,
             float x1 = qs[lane + half_rot] * inv_rms * q_norm[lane + half_rot];
             float c  = cos_tab[lane];
             float s  = sin_tab[lane];
-            qd[lane]            = x0 * c - x1 * s;
-            qd[lane + half_rot] = x0 * s + x1 * c;
+            qd[lane]            = checked_f32(x0 * c - x1 * s, fault);
+            qd[lane + half_rot] = checked_f32(x0 * s + x1 * c, fault);
         }
         for (unsigned int i = n_rot + lane; i < head_dim; i += 32u) {
-            qd[i] = qs[i] * inv_rms * q_norm[i];
+            qd[i] = checked_f32(qs[i] * inv_rms * q_norm[i], fault);
         }
     } else {
         unsigned int kvh = wg - n_head;
@@ -1106,11 +1107,11 @@ GZLA_KERNEL void qsa_qk_norm_rope_kv(global const float *restrict q_full,
 
         float ss = 0.0f;
         for (unsigned int i = lane; i < head_dim; i += 32u) {
-            float v = ks[i];
+            float v = checked_f32(ks[i], fault);
             ss = fma(v, v, ss);
-            vd[i] = (half)vs[i];
+            vd[i] = attention_half(vs[i], fault);
         }
-        ss = wave32_sum(ss);
+        ss = checked_f32(wave32_sum(ss), fault);
         float inv_rms = __builtin_amdgcn_rsqf(ss / (float)head_dim + eps);
 
         if (lane < half_rot) {
@@ -1118,11 +1119,11 @@ GZLA_KERNEL void qsa_qk_norm_rope_kv(global const float *restrict q_full,
             float x1 = ks[lane + half_rot] * inv_rms * k_norm[lane + half_rot];
             float c  = cos_tab[lane];
             float s  = sin_tab[lane];
-            kd[lane]            = (half)(x0 * c - x1 * s);
-            kd[lane + half_rot] = (half)(x0 * s + x1 * c);
+            kd[lane]            = attention_half(x0 * c - x1 * s, fault);
+            kd[lane + half_rot] = attention_half(x0 * s + x1 * c, fault);
         }
         for (unsigned int i = n_rot + lane; i < head_dim; i += 32u) {
-            kd[i] = (half)(ks[i] * inv_rms * k_norm[i]);
+            kd[i] = attention_half(ks[i] * inv_rms * k_norm[i], fault);
         }
     }
 }
@@ -1139,7 +1140,8 @@ GZLA_KERNEL void qsa_gqa_attn_gated(global const float *restrict q,
                                unsigned int n_kv_head,
                                unsigned int head_dim,
                                unsigned int seq_len,
-                               float inv_sqrt_d) {
+                               float inv_sqrt_d,
+                               global unsigned int *fault) {
     local float s_m[8];
     local float s_l[8];
     local float s_acc[8][256];
@@ -1156,11 +1158,11 @@ GZLA_KERNEL void qsa_gqa_attn_gated(global const float *restrict q,
     float qv[8], acc[8];
     #pragma unroll
     for (unsigned int k = 0; k < 8u; k++) {
-        qv[k]  = qh[lane + k * 32u];
+        qv[k]  = checked_f32(qh[lane + k * 32u], fault);
         acc[k] = 0.0f;
     }
 
-    float m_max = -1e30f;
+    float m_max = -__FLT_MAX__;
     float l_sum = 0.0f;
     for (unsigned int t = wave_id; t < seq_len; t += 8u) {
         unsigned long kv_off = ((unsigned long)t * n_kv_head + kvh) * head_dim;
@@ -1169,16 +1171,16 @@ GZLA_KERNEL void qsa_gqa_attn_gated(global const float *restrict q,
         float dot = 0.0f;
         #pragma unroll
         for (unsigned int k = 0; k < 8u; k++) {
-            dot = fma(qv[k], (float)kt[lane + k * 32u], dot);
+            dot = fma(qv[k], checked_f32((float)kt[lane + k * 32u], fault), dot);
         }
-        float score = wave32_sum(dot) * inv_sqrt_d;
+        float score = attention_score(wave32_sum(dot) * inv_sqrt_d, true, fault);
         float m_new = (score > m_max) ? score : m_max;
-        float alpha = (l_sum > 0.0f) ? fast_exp(m_max - m_new) : 0.0f;
-        float p     = fast_exp(score - m_new);
-        l_sum = l_sum * alpha + p;
+        float alpha = (t != wave_id) ? fast_exp(m_max - m_new) : 0.0f;
+        float p     = attention_probability(score, m_new, true);
+        l_sum = attention_sum(l_sum * alpha + p, fault);
         #pragma unroll
         for (unsigned int k = 0; k < 8u; k++) {
-            acc[k] = fma(p, (float)vt[lane + k * 32u], acc[k] * alpha);
+            acc[k] = fma(p, checked_f32((float)vt[lane + k * 32u], fault), acc[k] * alpha);
         }
         m_max = m_new;
     }
@@ -1193,17 +1195,16 @@ GZLA_KERNEL void qsa_gqa_attn_gated(global const float *restrict q,
     /* All 256 threads reduce 1 output dim each across the 8 waves */
     float mg = s_m[0];
     #pragma unroll
-    for (unsigned int w = 1u; w < 8u; w++) if (s_m[w] > mg) mg = s_m[w];
+    for (unsigned int w = 1u; w < 8u; w++) if (w < seq_len && s_m[w] > mg) mg = s_m[w];
     float lg = 0.0f, og = 0.0f;
     #pragma unroll
     for (unsigned int w = 0u; w < 8u; w++) {
-        if (s_l[w] > 0.0f) {
-            float sc = fast_exp(s_m[w] - mg);
-            lg = fma(s_l[w], sc, lg);
-            og = fma(s_acc[w][tid], sc, og);
-        }
+        float sc = attention_wave_scale(w, seq_len, s_m[w], mg);
+        lg = fma(s_l[w], sc, lg);
+        og = fma(s_acc[w][tid], sc, og);
     }
-    oh[tid] = (og / lg) * fast_sigmoid(gh[tid]);
+    lg = attention_sum(lg, fault);
+    oh[tid] = checked_f32((og / lg) * fast_sigmoid(checked_f32(gh[tid], fault)), fault);
 }
 
 /* 19a. PLE grouped RMSNorm + signed-sqrt sigmoid gate + norm_conv (grid_x=4*32, wg_x=32) */

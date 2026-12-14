@@ -5,6 +5,7 @@
 
 #include <assert.h>
 #include <stdio.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -58,13 +59,31 @@ int __wrap_gzla_kfd_dispatch_sync(gzla_kfd_t *c, const gzla_kernel_t *k,
                                   uint32_t gx, uint32_t gy, uint32_t gz,
                                   uint16_t wx, uint16_t wy, uint16_t wz,
                                   const void *args, size_t bytes, uint64_t limit) {
+    assert(!getenv("TEST_FORBID_SUBMIT"));
     int rc = gzla_kfd_dispatch_async(c, k, gx, gy, gz, wx, wy, wz, args, bytes, c->signal);
     if (rc) return rc;
+    const char *canary = getenv("TEST_CANARY");
+    if (canary) {
+        uint64_t addr;
+        uint32_t magic, mask;
+        assert(gx == 32 && wx == 32 && bytes == 16 && rptr + 1 == wptr);
+        memcpy(&addr, kernargs[rptr] + 0, 8);
+        memcpy(&magic, kernargs[rptr] + 8, 4);
+        memcpy(&mask, kernargs[rptr] + 12, 4);
+        assert(mask == strtoul(canary, NULL, 0));
+        if (mask == 1 || getenv("TEST_FALLTHROUGH")) *(uint32_t *)(uintptr_t)addr = magic;
+        else fault = 2;
+        ++rptr;
+        signal.value = 0;
+        return gzla_kfd_wait_signal(c, &signal, limit);
+    }
     _Static_assert(offsetof(gzla_qwen4_t, kfd) == 0, "model begins with KFD context");
     const gzla_qwen4_t *m = (const gzla_qwen4_t *)c;
     assert(wptr == c->write_idx && doorbell == wptr - 1 && wptr > rptr);
     assert(wptr - rptr < SLOTS / 2);
     if (wptr - rptr > max_window) max_window = (unsigned)(wptr - rptr);
+    static int captured_row = -1;
+    int verify_rows = 0;
     while (rptr < wptr) {
         unsigned slot = rptr % SLOTS;
         const gzla_aql_dispatch_pkt_t *pkt = &ring[slot];
@@ -72,12 +91,52 @@ int __wrap_gzla_kfd_dispatch_sync(gzla_kfd_t *c, const gzla_kernel_t *k,
         assert(pkt->kernarg_address == (uintptr_t)kernargs[slot]);
         assert(pkt->completion_signal == (rptr == doorbell ? (uintptr_t)&signal : 0));
         unsigned flag_offset = 0;
+        if (pkt->kernel_object == m->k_qsa_attn.kernel_object ||
+            pkt->kernel_object == m->k_pf_qsa_attn.kernel_object) flag_offset = 64;
+        if (getenv("TEST_KV_TRACE") && pkt->kernel_object == m->k_buf_copy.kernel_object) {
+            uint64_t dst, src;
+            memcpy(&dst, kernargs[slot], 8);
+            memcpy(&src, kernargs[slot] + 8, 8);
+            if (dst == m->mtp.b_hidden_in.gpu_va && src >= m->pb_cur.gpu_va &&
+                src < m->pb_cur.gpu_va + m->pb_cur.size)
+                captured_row = (int)((src - m->pb_cur.gpu_va) / (m->hp.n_embd * 4u));
+        }
+        if (pkt->kernel_object == m->k_qsa_rope.kernel_object ||
+            pkt->kernel_object == m->k_pf_qsa_rope.kernel_object) {
+            flag_offset = 112;
+            float eps;
+            memcpy(&eps, kernargs[slot] + 108, 4);
+            assert(eps == m->hp.rms_norm_eps);
+            if (getenv("TEST_EPS")) assert(eps == 1.0f);
+            uint64_t kc;
+            memcpy(&kc, kernargs[slot] + 72, 8);
+            if (getenv("TEST_KV_TRACE") && kc == m->mtp.layer.k_cache.gpu_va) {
+                uint32_t pos;
+                memcpy(&pos, kernargs[slot] + 104, 4);
+                assert(pos == m->mtp.kv_pos);
+                assert(*(float *)m->b_cos.ptr == (float)cos(c->window_ctx_end - 1));
+                printf("[draft] slot=%u rope=%u token=%.0f row=%d\n", pos, c->window_ctx_end - 1,
+                       *(float *)m->mtp.b_tok_emb.ptr, captured_row);
+                captured_row = -1;
+            }
+        }
         if (pkt->kernel_object == m->k_moe_topk_shexp.kernel_object ||
             pkt->kernel_object == m->k_pf_moe_topk.kernel_object) flag_offset = 64;
         if (pkt->kernel_object == m->k_argmax1.kernel_object ||
             pkt->kernel_object == m->k_argmax2.kernel_object) flag_offset = 32;
         if (pkt->kernel_object == m->k_argmax2.kernel_object) {
             int32_t *out = m->b_arg_out.ptr;
+            if (getenv("TEST_KV_TRACE")) {
+                uint64_t dst;
+                memcpy(&dst, kernargs[slot] + 16, 8);
+                if (dst == m->b_arg_out.gpu_va) *out = 1;
+                else {
+                    assert(dst == m->mtp.b_verify_argmax.gpu_va + verify_rows * 4u);
+                    *(int32_t *)(uintptr_t)dst = m->mtp.stats.total_steps < 2 ?
+                        verify_rows < (int)m->mtp.n_draft : verify_rows == 0;
+                    ++verify_rows;
+                }
+            }
             if (getenv("TEST_BAD_ARGMAX")) *out = (int32_t)m->hp.vocab_size;
             if (getenv("TEST_SEQUENCE")) *out = m->tok_hist[m->tok_pos] + 1;
         }
@@ -88,6 +147,10 @@ int __wrap_gzla_kfd_dispatch_sync(gzla_kfd_t *c, const gzla_kernel_t *k,
             assert(ptr == (uintptr_t)&fault);
         }
         ++rptr;
+    }
+    if (verify_rows) {
+        printf("[verify] base=%u draft=%u rows=%d\n", m->tok_pos, m->mtp.kv_pos, verify_rows);
+        if (getenv("TEST_BAD_VERIFY")) fault = 1;
     }
     assert(k == &m->k_check_finite);
     /* Let the loopback test close its client during an exact window. */

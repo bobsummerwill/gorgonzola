@@ -31,25 +31,17 @@ static double now_sec(void) {
 typedef struct {
     int fd;
     bool peer_gone;
-    bool loopback;
-    double send_wait_left;
+    bool loopback, allow_half_close, stream_started;
+    double send_wait_left, deadline, next_heartbeat;
 } connection_t;
-
-static bool disconnected(connection_t *conn) {
-    if (conn->peer_gone) return true;
-    /* A TCP FIN gives POLLRDHUP in CLOSE_WAIT, even with unread bytes.
-     * Generation clients must keep their write side open for the response. */
-    struct pollfd p = { .fd = conn->fd, .events = POLLRDHUP };
-    if (poll(&p, 1, 0) > 0 && (p.revents & (POLLRDHUP | POLLHUP | POLLERR | POLLNVAL)))
-        conn->peer_gone = true;
-    return conn->peer_gone;
-}
 
 static ssize_t send_all(connection_t *conn, const void *buf, size_t len) {
     if (conn->peer_gone) return -1;
     const uint8_t *p = (const uint8_t *)buf;
     size_t sent = 0;
     while (sent < len && !g_stop) {
+        double remaining = conn->deadline ? conn->deadline - now_sec() : INFINITY;
+        if (remaining <= 0) { conn->peer_gone = true; return -1; }
         ssize_t n = send(conn->fd, p + sent, len - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
         if (n <= 0) {
             if (n < 0 && errno == EINTR && !g_stop) continue;
@@ -58,7 +50,7 @@ static ssize_t send_all(connection_t *conn, const void *buf, size_t len) {
             if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && conn->send_wait_left > 0) {
                 struct pollfd out = { .fd = conn->fd, .events = POLLOUT };
                 double start = now_sec();
-                int rc = poll(&out, 1, (int)ceil(conn->send_wait_left * 1000));
+                int rc = poll(&out, 1, (int)ceil(fmin(remaining, conn->send_wait_left) * 1000));
                 int err = errno;
                 conn->send_wait_left -= now_sec() - start;
                 if ((rc > 0 && out.revents == POLLOUT) || (rc < 0 && err == EINTR)) continue;
@@ -101,6 +93,35 @@ static void send_sse_headers(connection_t *conn) {
         "Cache-Control: no-cache\r\n"
         "%sConnection: close\r\n\r\n", conn->loopback ? CORS_ORIGIN : "");
     send_all(conn, hdr, (size_t)len);
+    conn->stream_started = true;
+    conn->next_heartbeat = now_sec() + 5.0;
+}
+
+/* Only called after a complete, length-delimited request. No pipelining:
+ * check for delayed bytes too. A read FIN normally cancels at this boundary.
+ * In half-close mode rely on RST, failed writes and an absolute deadline. */
+static bool disconnected(connection_t *conn) {
+    if (conn->peer_gone) return true;
+    double now = now_sec();
+    struct pollfd p = { .fd = conn->fd, .events = POLLIN | POLLRDHUP };
+    int rc = poll(&p, 1, 0);
+    if ((conn->deadline && now >= conn->deadline) || (rc < 0 && errno != EINTR) ||
+        (p.revents & (POLLHUP | POLLERR | POLLNVAL))) return conn->peer_gone = true;
+    if (p.revents & (POLLIN | POLLRDHUP)) {
+        char extra[4096];
+        ssize_t n = recv(conn->fd, extra, sizeof(extra), MSG_DONTWAIT);
+        if (n > 0 && !conn->stream_started)
+            send_error_json(conn, 400, "Bad Request", "pipelining unsupported", "invalid_request_error");
+        if (n > 0 || (!n && !conn->allow_half_close) ||
+            (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
+            return conn->peer_gone = true;
+    }
+    if (conn->allow_half_close && conn->stream_started && now >= conn->next_heartbeat) {
+        static const char heartbeat[] = ": keepalive\n\n";
+        if (send_all(conn, heartbeat, sizeof(heartbeat) - 1) < 0) return true;
+        conn->next_heartbeat = now + 5.0;
+    }
+    return false;
 }
 
 /* Return bytes consumed. A non-final SSE chunk leaves at most three bytes
@@ -200,18 +221,19 @@ static size_t append_utf8(uint32_t cp, char *out, size_t o, size_t cap) {
 }
 
 static const char *json_parse_str_len(const char *p, char *out, size_t cap, size_t *out_len) {
-    if (!p || *p != '"') return NULL;
+    if (!p || *p != '"' || !cap) return NULL;
     p++;
     size_t o = 0;
     while (*p && *p != '"') {
+        if (o + 1 >= cap) return NULL;
         if (*p == '\\' && p[1]) {
             p++;
             char c = *p++;
-            if (c == 'n')      { if (o + 1 < cap) out[o++] = '\n'; }
-            else if (c == 'r') { if (o + 1 < cap) out[o++] = '\r'; }
-            else if (c == 't') { if (o + 1 < cap) out[o++] = '\t'; }
-            else if (c == 'b') { if (o + 1 < cap) out[o++] = '\b'; }
-            else if (c == 'f') { if (o + 1 < cap) out[o++] = '\f'; }
+            if (c == 'n')      out[o++] = '\n';
+            else if (c == 'r') out[o++] = '\r';
+            else if (c == 't') out[o++] = '\t';
+            else if (c == 'b') out[o++] = '\b';
+            else if (c == 'f') out[o++] = '\f';
             else if (c == 'u' && p[0] && p[1] && p[2] && p[3]) {
                 uint32_t cp = 0;
                 if (parse_hex4(p, &cp)) {
@@ -225,20 +247,22 @@ static const char *json_parse_str_len(const char *p, char *out, size_t cap, size
                             cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
                         }
                     }
-                    o = append_utf8(cp, out, o, cap);
+                    size_t end = append_utf8(cp, out, o, cap);
+                    if (end == o) return NULL;
+                    o = end;
                 } else {
-                    if (o + 1 < cap) out[o++] = 'u';
+                    out[o++] = 'u';
                 }
             } else {
-                if (o + 1 < cap) out[o++] = c;
+                out[o++] = c;
             }
         } else {
-            if (o + 1 < cap) out[o++] = *p;
+            out[o++] = *p;
             p++;
         }
     }
     if (*p == '"') p++;
-    if (cap > 0) out[o] = '\0';
+    out[o] = '\0';
     if (out_len) *out_len = o;
     return p;
 }
@@ -501,40 +525,27 @@ size_t gzla_server_build_chatml_prompt(const char *body, char *out, size_t cap) 
 }
 
 /* Parse OpenAI "stop" field (either string or array of strings) */
-void gzla_server_parse_stops(const char *body, gzla_stop_list_t *stops) {
+bool gzla_server_parse_stops(const char *body, gzla_stop_list_t *stops) {
     memset(stops, 0, sizeof(*stops));
-    if (!valid_request_json(body)) return;
+    if (!valid_request_json(body)) return false;
     const char *p = json_find_key_obj(body, "stop");
-    if (!p) return;
-    if (*p == '"') {
-        size_t len = 0;
-        json_parse_str_len(p, stops->seqs[0], GZLA_MAX_STOP_LEN, &len);
-        if (len > 0) {
-            stops->lens[0] = len;
-            stops->max_len = len;
-            stops->count = 1;
+    if (!p || !strncmp(p, "null", 4)) return true;
+    bool list = *p == '[';
+    if (list) p = json_skip_ws(p + 1);
+    for (int i = 0; !list || *p != ']'; ++i) {
+        if (i >= GZLA_MAX_STOPS || *p != '"') return false;
+        size_t len;
+        p = json_parse_str_len(p, stops->seqs[stops->count], GZLA_MAX_STOP_LEN, &len);
+        if (!p) return false;
+        if (len) {
+            stops->lens[stops->count++] = len;
+            if (len > stops->max_len) stops->max_len = len;
         }
-    } else if (*p == '[') {
-        p++;
-        while (*p && stops->count < GZLA_MAX_STOPS) {
-            p = json_skip_ws(p);
-            if (!*p || *p == ']') break;
-            if (*p == ',') { p++; continue; }
-            if (*p == '"') {
-                size_t len = 0;
-                p = json_parse_str_len(p, stops->seqs[stops->count], GZLA_MAX_STOP_LEN, &len);
-                if (!p) break;
-                if (len > 0) {
-                    stops->lens[stops->count] = len;
-                    if (len > stops->max_len) stops->max_len = len;
-                    stops->count++;
-                }
-            } else {
-                p = json_skip_value(p);
-                if (!p) break;
-            }
-        }
+        if (!list) break;
+        p = json_skip_ws(p);
+        if (*p == ',') p = json_skip_ws(p + 1);
     }
+    return true;
 }
 
 /* Return true if any stop sequence occurs in buf[0..len]; sets *match_pos_out to earliest offset. */
@@ -722,6 +733,7 @@ static void handle_tokenize(connection_t *conn, gzla_qwen4_t *model, const char 
 static ssize_t send_sse_delta(connection_t *conn, long now_ts, const char *esc_model, bool is_chat,
                               bool *sent_role, const char *text, size_t len, bool final) {
     if (len == 0) return 0;
+    if (len > (SIZE_MAX - 544u - strlen(esc_model)) / 6u) return -1;
     size_t ecap = len * 6u + 32u;
     size_t ccap = ecap + strlen(esc_model) + 512u;
     char *esc = (char *)malloc(ecap);
@@ -808,7 +820,12 @@ static void handle_generate(connection_t *conn, gzla_qwen4_t *model, const char 
     if (so && *so == '{') include_usage = json_get_bool(so, "include_usage", false);
 
     gzla_stop_list_t stops;
-    gzla_server_parse_stops(body, &stops);
+    if (!gzla_server_parse_stops(body, &stops)) {
+        free(prompt);
+        send_error_json(conn, 400, "Bad Request", "stop accepts up to 16 strings of at most 255 bytes",
+                        "invalid_request_error");
+        return;
+    }
 
     int32_t *toks = (int32_t *)malloc((size_t)model->max_ctx * sizeof(int32_t));
     if (!toks) { free(prompt); send_error_json(conn, 500, "Internal Server Error", "oom", "server_error"); return; }
@@ -832,6 +849,9 @@ static void handle_generate(connection_t *conn, gzla_qwen4_t *model, const char 
     int32_t eot    = gzla_gguf_find_token(&model->gguf, "<|endoftext|>");
     int32_t eos    = model->hp.eos_token_id;
 
+    if (conn->allow_half_close) conn->deadline = now_sec() + 600.0;
+    if (disconnected(conn)) { free(toks); return; }
+    if (stream && conn->allow_half_close) send_sse_headers(conn);
     gzla_qwen4_reset(model);
     double t_pf0 = now_sec();
     int32_t next_tok = -1;
@@ -850,25 +870,23 @@ static void handle_generate(connection_t *conn, gzla_qwen4_t *model, const char 
     free(toks);
     if (g_stop) return;
     if (!logits || model->kfd.faulted || next_tok < 0 || (uint32_t)next_tok >= model->hp.vocab_size) {
-        inference_failed(conn, model, false);
+        inference_failed(conn, model, conn->stream_started);
         return;
     }
 
+    if (disconnected(conn)) return;
     long now_ts = (long)time(NULL);
     char esc_model[512];
     json_escape(model_id, strlen(model_id), esc_model, sizeof(esc_model), true);
 
-    size_t out_cap = 65536;
-    char *out_buf = (char *)calloc(1, out_cap);
-    if (!out_buf) { send_error_json(conn, 500, "Internal Server Error", "oom", "server_error"); return; }
-    size_t out_len = 0;
-    char piece[256];
-    char pending[GZLA_MAX_STOP_LEN + 3 + sizeof(piece)];
-    size_t pend_len = 0;
+    /* For SSE this same buffer holds the stop prefix, any incomplete UTF-8
+     * character and the next token. JSON retains the entire completion. */
+    size_t out_cap = 0, out_len = 0;
+    char *out_buf = NULL;
     bool sent_role = false;
     const char *finish_reason = "length";
 
-    if (stream) send_sse_headers(conn);
+    if (stream && !conn->stream_started) send_sse_headers(conn);
 
     double t_dec0 = now_sec();
     int n_gen = 0;
@@ -882,51 +900,35 @@ static void handle_generate(connection_t *conn, gzla_qwen4_t *model, const char 
             finish_reason = "stop";
             break;
         }
-        size_t plen = gzla_gguf_decode_token(&model->gguf, next_tok, piece, sizeof(piece));
+        size_t need = (size_t)model->gguf.vocab_lens[next_tok] + 1;
+        if (need > SIZE_MAX - out_len) goto output_error;
+        need += out_len;
+        if (need > out_cap) {
+            size_t cap = out_cap && out_cap <= SIZE_MAX / 2 ? 2 * out_cap : need;
+            if (cap < need) cap = need;
+            char *grown = realloc(out_buf, cap);
+            if (!grown) goto output_error;
+            out_buf = grown;
+            out_cap = cap;
+        }
+        size_t plen = gzla_gguf_decode_token(&model->gguf, next_tok, out_buf + out_len, out_cap - out_len);
+        if (plen == SIZE_MAX) goto output_error;
         n_gen++;
+        size_t scan = out_len > stops.max_len ? out_len - stops.max_len : 0;
+        out_len += plen;
+        size_t match;
+        if (gzla_server_check_stop(out_buf + scan, out_len - scan, &stops, &match)) {
+            out_len = scan + match;
+            finish_reason = "stop";
+            break;
+        }
         if (stream) {
-            /* Retain a possible stop prefix plus an incomplete code point. */
-            memcpy(pending + pend_len, piece, plen);
-            pend_len += plen;
-            size_t match_pos;
-            if (gzla_server_check_stop(pending, pend_len, &stops, &match_pos)) {
-                pend_len = match_pos;
-                finish_reason = "stop";
-                break;
-            }
-            size_t hold = gzla_server_stop_holdback(pending, pend_len, &stops);
+            size_t hold = gzla_server_stop_holdback(out_buf, out_len, &stops);
             ssize_t sent = send_sse_delta(conn, now_ts, esc_model, is_chat, &sent_role,
-                                          pending, pend_len - hold, false);
+                                          out_buf, out_len - hold, false);
             if (sent < 0) { free(out_buf); return; }
-            pend_len -= (size_t)sent;
-            memmove(pending, pending + sent, pend_len);
-        } else {
-            if (out_len + plen + 1 >= out_cap) {
-                size_t ncap = out_cap * 2u;
-                while (out_len + plen + 1 >= ncap) ncap *= 2u;
-                char *nb = (char *)realloc(out_buf, ncap);
-                if (!nb) {
-                    free(out_buf);
-                    send_error_json(conn, 500, "Internal Server Error", "oom", "server_error");
-                    return;
-                }
-                out_buf = nb;
-                out_cap = ncap;
-            }
-            memcpy(out_buf + out_len, piece, plen);
-            out_len += plen;
-            out_buf[out_len] = '\0';
-            if (stops.count > 0) {
-                size_t scan_back = plen + stops.max_len;
-                size_t scan_off = (out_len > scan_back) ? (out_len - scan_back) : 0;
-                size_t rel_match = 0;
-                if (gzla_server_check_stop(out_buf + scan_off, out_len - scan_off, &stops, &rel_match)) {
-                    out_len = scan_off + rel_match;
-                    out_buf[out_len] = '\0';
-                    finish_reason = "stop";
-                    break;
-                }
-            }
+            out_len -= (size_t)sent;
+            memmove(out_buf, out_buf + sent, out_len);
         }
         if (step + 1 >= max_tokens) break;
         if (temp <= 1e-5f && model->mtp.loaded) {
@@ -954,7 +956,7 @@ static void handle_generate(connection_t *conn, gzla_qwen4_t *model, const char 
             return;
         }
     }
-    if (g_stop || conn->peer_gone) { free(out_buf); return; }
+    if (g_stop || disconnected(conn)) { free(out_buf); return; }
     double t_dec = now_sec() - t_dec0;
     double pf_ms  = t_pf * 1000.0;
     double dec_ms = t_dec * 1000.0;
@@ -964,7 +966,7 @@ static void handle_generate(connection_t *conn, gzla_qwen4_t *model, const char 
     double dec_ms_per_tok = (n_gen > 1) ? (dec_ms / (double)(n_gen - 1)) : 0.0;
 
     if (stream) {
-        if (send_sse_delta(conn, now_ts, esc_model, is_chat, &sent_role, pending, pend_len, true) < 0) {
+        if (send_sse_delta(conn, now_ts, esc_model, is_chat, &sent_role, out_buf, out_len, true) < 0) {
             free(out_buf);
             return;
         }
@@ -997,6 +999,7 @@ static void handle_generate(connection_t *conn, gzla_qwen4_t *model, const char 
         }
         send_all(conn, "data: [DONE]\n\n", 14);
     } else {
+        if (out_len > (SIZE_MAX - 2112u) / 6u) goto output_error;
         size_t ecap = out_len * 6u + 64u;
         size_t rcap = ecap + 2048u;
         char *esc = (char *)malloc(ecap);
@@ -1038,6 +1041,16 @@ static void handle_generate(connection_t *conn, gzla_qwen4_t *model, const char 
            is_chat ? "chat" : "comp", n_prompt, pf_tps, n_gen, dec_tps, finish_reason, stream ? 1 : 0);
     fflush(stdout);
     free(out_buf);
+    return;
+
+output_error:
+    free(out_buf);
+    if (stream) {
+        static const char event[] = "data: {\"error\":{\"message\":\"output buffer failure\"}}\n\n";
+        send_all(conn, event, sizeof(event) - 1);
+    } else {
+        send_error_json(conn, 500, "Internal Server Error", "output buffer failure", "server_error");
+    }
 }
 
 /* Parse only complete header lines. No chunked or ambiguous framing. */
@@ -1113,6 +1126,8 @@ int gzla_server_run(gzla_qwen4_t *model, const char *model_id, const char *host,
     char esc_model[512];
     json_escape(model_id, strlen(model_id), esc_model, sizeof(esc_model), true);
 
+    const char *half_close = getenv("GZLA_ALLOW_HALF_CLOSE");
+    bool allow_half_close = half_close && !strcmp(half_close, "1");
     int rc = 0;
     while (!g_stop && !model->kfd.faulted) {
         int cfd = accept(sfd, NULL, NULL);
@@ -1131,7 +1146,7 @@ int gzla_server_run(gzla_qwen4_t *model, const char *model_id, const char *host,
             }
             break;
         }
-        connection_t conn = { .fd = cfd, .send_wait_left = 15.0,
+        connection_t conn = { .fd = cfd, .send_wait_left = 15.0, .allow_half_close = allow_half_close,
                               .loopback = (ntohl(addr.sin_addr.s_addr) >> 24) == 127 };
         struct timeval timeout = { .tv_sec = 15 };
         if (setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout))) {

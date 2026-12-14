@@ -7,6 +7,7 @@
  */
 #include "selection.h"
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#include "attention.h"
 
 typedef half  half8  __attribute__((ext_vector_type(8)));
 typedef half  half16 __attribute__((ext_vector_type(16)));
@@ -879,12 +880,12 @@ GZLA_KERNEL void qsa_qk_norm_rope_kv_batch(global const float *restrict q_full,
                                       unsigned int n_kv_head,
                                       unsigned int head_dim,
                                       unsigned int n_rot,
-                                      unsigned int pos0) {
+                                      unsigned int pos0, float eps,
+                                      global unsigned int *fault) {
     unsigned int wg   = __builtin_amdgcn_workgroup_id_x();
     unsigned int t    = __builtin_amdgcn_workgroup_id_y();
     unsigned int lane = __builtin_amdgcn_workitem_id_x();
     unsigned int half_rot = n_rot >> 1;
-    const float eps = 1e-6f;
     global const float *ct = cos_tab + (unsigned long)t * half_rot;
     global const float *st = sin_tab + (unsigned long)t * half_rot;
 
@@ -897,21 +898,21 @@ GZLA_KERNEL void qsa_qk_norm_rope_kv_batch(global const float *restrict q_full,
 
         float ss = 0.0f;
         for (unsigned int i = lane; i < head_dim; i += 32u) {
-            float v = qs[i];
+            float v = checked_f32(qs[i], fault);
             ss = fma(v, v, ss);
-            gd[i] = gs[i];
+            gd[i] = checked_f32(gs[i], fault);
         }
-        float inv_rms = __builtin_amdgcn_rsqf(wave32_sum(ss) / (float)head_dim + eps);
+        float inv_rms = __builtin_amdgcn_rsqf(checked_f32(wave32_sum(ss), fault) / (float)head_dim + eps);
         if (lane < half_rot) {
             float x0 = qs[lane]            * inv_rms * q_norm[lane];
             float x1 = qs[lane + half_rot] * inv_rms * q_norm[lane + half_rot];
             float c  = ct[lane];
             float s  = st[lane];
-            qd[lane]            = x0 * c - x1 * s;
-            qd[lane + half_rot] = x0 * s + x1 * c;
+            qd[lane]            = checked_f32(x0 * c - x1 * s, fault);
+            qd[lane + half_rot] = checked_f32(x0 * s + x1 * c, fault);
         }
         for (unsigned int i = n_rot + lane; i < head_dim; i += 32u) {
-            qd[i] = qs[i] * inv_rms * q_norm[i];
+            qd[i] = checked_f32(qs[i] * inv_rms * q_norm[i], fault);
         }
     } else {
         unsigned int kvh = wg - n_head;
@@ -924,21 +925,21 @@ GZLA_KERNEL void qsa_qk_norm_rope_kv_batch(global const float *restrict q_full,
 
         float ss = 0.0f;
         for (unsigned int i = lane; i < head_dim; i += 32u) {
-            float v = ks[i];
+            float v = checked_f32(ks[i], fault);
             ss = fma(v, v, ss);
-            vd[i] = (half)vs[i];
+            vd[i] = attention_half(vs[i], fault);
         }
-        float inv_rms = __builtin_amdgcn_rsqf(wave32_sum(ss) / (float)head_dim + eps);
+        float inv_rms = __builtin_amdgcn_rsqf(checked_f32(wave32_sum(ss), fault) / (float)head_dim + eps);
         if (lane < half_rot) {
             float x0 = ks[lane]            * inv_rms * k_norm[lane];
             float x1 = ks[lane + half_rot] * inv_rms * k_norm[lane + half_rot];
             float c  = ct[lane];
             float s  = st[lane];
-            kd[lane]            = (half)(x0 * c - x1 * s);
-            kd[lane + half_rot] = (half)(x0 * s + x1 * c);
+            kd[lane]            = attention_half(x0 * c - x1 * s, fault);
+            kd[lane + half_rot] = attention_half(x0 * s + x1 * c, fault);
         }
         for (unsigned int i = n_rot + lane; i < head_dim; i += 32u) {
-            kd[i] = (half)(ks[i] * inv_rms * k_norm[i]);
+            kd[i] = attention_half(ks[i] * inv_rms * k_norm[i], fault);
         }
     }
 }
@@ -961,7 +962,8 @@ void qsa_gqa_attn_gated_batch(global const float *restrict q,
                                      unsigned int head_dim,
                                      unsigned int pos0,
                                      unsigned int T,
-                                     float inv_sqrt_d) {
+                                     float inv_sqrt_d,
+                                     global unsigned int *fault) {
     /* 58.0 KB total LDS (< 64 KB CU limit): 16896 + 25088 + 8704 + 8704 = 59392 B */
     local half  s_K[2][16][264];
     local half  s_VT[2][16][392];   /* [buf][d_blk=0..15][d_in*24 + kt], 784 B/blk (16B-aligned) */
@@ -1007,6 +1009,9 @@ void qsa_gqa_attn_gated_batch(global const float *restrict q,
                 (half)v2.x, (half)v2.y, (half)v2.z, (half)v2.w,
                 (half)v3.x, (half)v3.y, (half)v3.z, (half)v3.w
             };
+            #pragma unroll
+            for (unsigned int j = 0; j < 16; ++j)
+                checked_f32((float)q_reg[db][j], fault);
             if ((db & 1u) == 1u) __builtin_amdgcn_sched_barrier(0);
         }
     } else {
@@ -1019,7 +1024,7 @@ void qsa_gqa_attn_gated_batch(global const float *restrict q,
     float8 acc[8];
     #pragma unroll
     for (unsigned int db = 0; db < 8u; db++) acc[db] = (float8)(0.0f);
-    float m_max = -1e30f;
+    float m_max = -__FLT_MAX__;
     float l_sum = 0.0f;
 
     /* Cooperative load coordinates: 512 threads load 16 KV tokens x 256 dims = 512 half8s */
@@ -1037,6 +1042,12 @@ void qsa_gqa_attn_gated_batch(global const float *restrict q,
             unsigned long kv_off = ((unsigned long)tl * n_kv_head + kvh) * head_dim + dl;
             kv8 = *((global const half8 *)(k_cache + kv_off));
             vv8 = *((global const half8 *)(v_cache + kv_off));
+        }
+        /* Padding is zero. Every other key is live for at least one query. */
+        #pragma unroll
+        for (unsigned int j = 0; j < 8; ++j) {
+            checked_f32((float)kv8[j], fault);
+            checked_f32((float)vv8[j], fault);
         }
         *((local half8 *)(&s_K[0][tl][dl])) = kv8;
         s_VT[0][v_dblk][(v_din + 0u) * 24u + tl] = vv8.s0;
@@ -1106,45 +1117,34 @@ void qsa_gqa_attn_gated_batch(global const float *restrict q,
                 }
             }
 
-            float m_loc = -1e30f;
-            if (t0 + 15u <= pos0 + qt0) {
-                /* Uniform fast path: 99.9%+ of tiles at long context need zero causal mask */
-                #pragma unroll
-                for (unsigned int i = 0; i < 8u; i++) {
-                    float sv = s_part[i] * inv_sqrt_d;
-                    s_part[i] = sv;
-                    if (sv > m_loc) m_loc = sv;
-                }
-            } else {
-                #pragma unroll
-                for (unsigned int i = 0; i < 8u; i++) {
-                    unsigned int t_glob = t0 + lane_hi + 2u * i;
-                    if (t_glob <= q_pos) {
-                        float sv = s_part[i] * inv_sqrt_d;
-                        s_part[i] = sv;
-                        if (sv > m_loc) m_loc = sv;
-                    } else {
-                        s_part[i] = -1e30f;
-                    }
-                }
+            bool live = lane16 < q_cnt;
+            bool any_valid = live && t0 <= q_pos;
+            float m_loc = -__FLT_MAX__;
+            #pragma unroll
+            for (unsigned int i = 0; i < 8u; i++) {
+                bool visible = attention_visible(lane16, q_cnt, q_pos, t0 + lane_hi + 2u * i);
+                float sv = attention_score(s_part[i] * inv_sqrt_d, visible, fault);
+                s_part[i] = sv;
+                if (sv > m_loc) m_loc = sv;
             }
 
             float m_other = as_float(__builtin_amdgcn_ds_bpermute(peer_lane, as_int(m_loc)));
             float m_tile  = (m_other > m_loc) ? m_other : m_loc;
-            bool any_valid = (m_tile > -1e29f);
             float m_new   = (any_valid && m_tile > m_max) ? m_tile : m_max;
-            float alpha   = (l_sum > 0.0f) ? (any_valid ? fast_exp(m_max - m_new) : 1.0f) : 0.0f;
+            float alpha   = t0 ? (any_valid ? fast_exp(m_max - m_new) : 1.0f) : 0.0f;
 
             float l_loc = 0.0f;
             half p_h[8];
             #pragma unroll
             for (unsigned int i = 0; i < 8u; i++) {
-                float pv = (s_part[i] > -1e29f) ? fast_exp(s_part[i] - m_new) : 0.0f;
+                bool visible = attention_visible(lane16, q_cnt, q_pos, t0 + lane_hi + 2u * i);
+                float pv = attention_probability(s_part[i], m_new, visible);
                 p_h[i] = (half)pv;
                 l_loc += pv;
             }
             float l_other = as_float(__builtin_amdgcn_ds_bpermute(peer_lane, as_int(l_loc)));
             l_sum = fma(l_sum, alpha, l_loc + l_other);
+            if (live) l_sum = attention_sum(l_sum, fault);
             m_max = m_new;
 
             /* Rescale output accumulators ONCE per 16 KV tokens */
@@ -1192,6 +1192,12 @@ void qsa_gqa_attn_gated_batch(global const float *restrict q,
 
         /* 4. Store prefetched next KV tile into alternate LDS slot & sync */
         if (t_next < max_kv) {
+            /* Padding is zero. Every other key is live for at least one query. */
+            #pragma unroll
+            for (unsigned int j = 0; j < 8; ++j) {
+                checked_f32((float)k_nxt[j], fault);
+                checked_f32((float)v_nxt[j], fault);
+            }
             *((local half8 *)(&s_K[nxt][tl][dl])) = k_nxt;
             s_VT[nxt][v_dblk][(v_din + 0u) * 24u + tl] = v_nxt.s0;
             s_VT[nxt][v_dblk][(v_din + 1u) * 24u + tl] = v_nxt.s1;
@@ -1212,13 +1218,13 @@ void qsa_gqa_attn_gated_batch(global const float *restrict q,
         unsigned long qoff = ((unsigned long)(qt0 + lane16) * n_head + h) * head_dim + d_base;
         global const float *gh = gate + qoff;
         global float       *oh = out  + qoff;
-        float inv_l = 1.0f / l_sum;
+        float inv_l = checked_inv_sum(l_sum, fault);
         #pragma unroll
         for (unsigned int db = 0; db < 8u; db++) {
             #pragma unroll
             for (unsigned int i = 0; i < 8u; i++) {
                 unsigned int idx = db * 16u + lane_hi + 2u * i;
-                oh[idx] = (acc[db][i] * inv_l) * fast_sigmoid(gh[idx]);
+                oh[idx] = checked_f32((acc[db][i] * inv_l) * fast_sigmoid(checked_f32(gh[idx], fault)), fault);
             }
         }
     }

@@ -90,6 +90,8 @@ typedef struct {
     uint32_t              n_tensors;
     gzla_gguf_tensor_t   *tensors;
     gzla_qwen4_hparams_t  hp;
+    struct gzla_metadata *metadata;
+    size_t                metadata_cap;
 
     /* Vocab strings (pointing into mmap or heap) */
     uint32_t              n_vocab;
@@ -101,6 +103,10 @@ typedef struct {
 } gzla_gguf_t;
 
 int  gzla_gguf_open(const char *path, gzla_gguf_t *g);
+/* Draft-only parser permits absent vocabulary. Pairing must validate its IDs. */
+int  gzla_gguf_open_draft(const char *path, gzla_gguf_t *g);
+bool gzla_gguf_has_key(const gzla_gguf_t *g, const char *key);
+bool gzla_gguf_valid_ids(const gzla_gguf_t *g, uint32_t vocab_size);
 void gzla_gguf_close(gzla_gguf_t *g);
 const gzla_gguf_tensor_t *gzla_gguf_find(const gzla_gguf_t *g, const char *name);
 
@@ -139,7 +145,8 @@ void   gzla_repack_q4_0_to_g32(const void *src, uint8_t *dst, uint64_t n_rows, u
 size_t gzla_repack_q4_1_bytes(uint64_t n_rows, uint32_t K);
 void   gzla_repack_q4_1_to_g32a(const void *src, uint8_t *dst, uint64_t n_rows, uint32_t K);
 
-/* GPT-2 byte-level BPE detokenizer helper: decode token id into UTF-8 buffer */
+/* Reserve vocab_lens[tok]+1 bytes. Returns decoded byte count (may include
+ * NUL) or SIZE_MAX on invalid input or insufficient space. */
 size_t gzla_gguf_decode_token(const gzla_gguf_t *g, int32_t tok, char *out, size_t cap);
 
 /* Greedy longest-match / byte-fallback encoder for testing prompts */

@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "kfd.h"
+#include "trap.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -329,6 +330,21 @@ int gzla_kfd_open(gzla_kfd_t *ctx) {
         return -EINVAL;
     }
 
+    FILE *cwsr = fopen("/sys/module/amdgpu/parameters/cwsr_enable", "r");
+    if (cwsr) {
+        char setting[16] = {0};
+        bool enabled = fgets(setting, sizeof(setting), cwsr) &&
+                       (!strcmp(setting, "1\n") || !strcmp(setting, "1") ||
+                        !strcmp(setting, "Y\n") || !strcmp(setting, "Y"));
+        fclose(cwsr);
+        if (!enabled) {
+            fprintf(stderr, "[kfd] disabled or invalid amdgpu cwsr_enable\n");
+            return -EINVAL;
+        }
+    } else if (errno != ENOENT) {
+        perror("amdgpu cwsr_enable");
+        return -EIO;
+    }
     ctx->kfd_fd = open("/dev/kfd", O_RDWR | O_CLOEXEC);
     if (ctx->kfd_fd < 0) {
         perror("open /dev/kfd");
@@ -481,29 +497,19 @@ int gzla_kfd_open(gzla_kfd_t *ctx) {
         return -EINVAL;
     }
 
-    /* On gfx1151 the first-level KFD CWSR handler passes the second-level
-     * TMA in ttmp[14:15]. Report a trapped wave in the uncached fault word
-     * before terminating it, even when all remaining outputs look finite. */
-    static const uint32_t trap[] = {
-        0xbefe0081u,              /* s_mov_b32 exec_lo, 1 */
-        0x7e000280u,              /* v_mov_b32_e32 v0, 0 */
-        0x7e020282u,              /* v_mov_b32_e32 v1, 2 */
-        0xdcf60000u, 0x007a0100u, /* global_atomic_or_b32 v0, v1, ttmp[14:15] */
-        0xbc7c0000u,              /* s_waitcnt_vscnt null, 0 */
-        0xbfb00000u               /* s_endpgm */
-    };
+    uint64_t fault_va = ctx->ctrl_buf.gpu_va + GZLA_SIGNAL_OFFSET + sizeof(*ctx->signal);
     if (kfd_alloc_raw(ctx, 8192, 4096, ring_flags, &ctx->trap_buf) != 0) {
         gzla_kfd_close(ctx);
         return -1;
     }
-    memcpy(ctx->trap_buf.ptr, trap, sizeof(trap));
-    for (size_t i = sizeof(trap) / 4; i < ctx->trap_buf.size / 4; ++i)
+    gzla_trap_program(ctx->trap_buf.ptr, fault_va);
+    for (size_t i = GZLA_TRAP_WORDS; i < ctx->trap_buf.size / 4; ++i)
         ((uint32_t *)ctx->trap_buf.ptr)[i] = 0xbfb00000u; /* gfx11 s_endpgm */
     gzla_kfd_flush_cpu_cache(ctx->trap_buf.ptr, ctx->trap_buf.size);
     struct kfd_ioctl_set_trap_handler_args th;
     memset(&th, 0, sizeof(th));
     th.tba_addr = ctx->trap_buf.gpu_va;
-    th.tma_addr = (uint64_t)(uintptr_t)ctx->fault_flag;
+    th.tma_addr = fault_va;
     th.gpu_id   = ctx->topo.gpu_id;
     if (ioctl(ctx->kfd_fd, AMDKFD_IOC_SET_TRAP_HANDLER, &th) < 0) {
         perror("AMDKFD_IOC_SET_TRAP_HANDLER");
@@ -636,18 +642,28 @@ static int check_exceptions(gzla_kfd_t *ctx) {
     return gzla_kfd_fault(ctx, -EIO);
 }
 
+static uint32_t device_faults(gzla_kfd_t *ctx) {
+    uint32_t flags = ctx->fault_flag ? __atomic_load_n(ctx->fault_flag, __ATOMIC_ACQUIRE) : 0;
+    if ((flags & 2u) && !ctx->trap_fault) {
+        ctx->trap_fault = true;
+        fprintf(stderr, "[kfd] GPU wave trapped\n");
+        gzla_kfd_fault(ctx, -EIO);
+    }
+    return flags;
+}
+
 static int check_faults(gzla_kfd_t *ctx) {
     int rc = check_exceptions(ctx);
-    uint32_t flags = ctx->fault_flag ? __atomic_load_n(ctx->fault_flag, __ATOMIC_ACQUIRE) : 0;
+    uint32_t flags = device_faults(ctx);
     if (flags & 1u) fprintf(stderr, "[kfd] nonfinite GPU result\n");
-    if (flags & 2u) fprintf(stderr, "[kfd] GPU wave trapped\n");
     return flags ? gzla_kfd_fault(ctx, -EIO) : rc;
 }
 
 /* A timeout prevents further submissions. Keep the queue, signal and all
  * referenced buffers alive while a slow dispatch is still completing. */
 static void quiesce(gzla_kfd_t *ctx) {
-    if (ctx->hw_exception || (!ctx->pending && ctx->completed_idx == ctx->write_idx)) return;
+    device_faults(ctx);
+    if (ctx->trap_fault || ctx->hw_exception || (!ctx->pending && ctx->completed_idx == ctx->write_idx)) return;
     const uint64_t grace = (uint64_t)(bounded_env("GZLA_QUEUE_GRACE_S", 600, true) * 1e6);
     if (!grace) return;
     uint64_t start = now_us(), next_log = 0;
@@ -657,7 +673,9 @@ static void quiesce(gzla_kfd_t *ctx) {
         *ctx->doorbell = ctx->write_idx - 1;
     }
     for (;;) {
-        if (check_exceptions(ctx)) return;
+        check_exceptions(ctx);
+        device_faults(ctx);
+        if (ctx->trap_fault || ctx->hw_exception) return;
         if (ctx->pending) {
             if (!__atomic_load_n(&ctx->pending->value, __ATOMIC_ACQUIRE)) {
                 ctx->pending = NULL;
@@ -748,7 +766,8 @@ int gzla_kfd_dispatch_ex(gzla_kfd_t *ctx,
     if (!k || !k->kernel_object || k->private_segment_size || k->group_segment_size > 65536u ||
         /* Host pointer fields have 8-byte alignment. LLVM omits struct tail
          * padding from the descriptor (0 or 4 bytes across our dispatches). */
-        (kernargs_size != k->kernarg_size && kernargs_size != align_up(k->kernarg_size, 8)) ||
+        (kernargs_size != k->kernarg_size &&
+         (k->kernarg_size % 8 != 4 || kernargs_size != (size_t)k->kernarg_size + 4)) ||
         kernargs_size > 256u || (kernargs_size && !kernargs) ||
         !ctx->queue_created || ctx->pending || (sig && !barrier) ||
         ctx->ring_slots < 2 || (ctx->ring_slots & (ctx->ring_slots - 1)) ||
@@ -800,7 +819,7 @@ int gzla_kfd_dispatch_ex(gzla_kfd_t *ctx,
     size_t ka_off = (size_t)slot * 256u;
     void *ka_dst = (uint8_t *)ctx->kernarg_base + ka_off;
     if (kernargs && kernargs_size > 0) {
-        memcpy(ka_dst, kernargs, kernargs_size);
+        memcpy(ka_dst, kernargs, k->kernarg_size);
     }
 
     if (sig) {

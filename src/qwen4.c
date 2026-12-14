@@ -263,12 +263,45 @@ static bool validate_layer(const gzla_gguf_t *g, const gzla_qwen4_hparams_t *h,
     return false;
 }
 
+/* Only canonical decimal block names participate in layer lookup. */
+static const char *block_suffix(const char *name, uint32_t *index) {
+    if (strncmp(name, "blk.", 4)) return NULL;
+    const char *digits = name + 4;
+    if (*digits < '0' || *digits > '9' || (*digits == '0' && digits[1] != '.')) return NULL;
+    char *end;
+    unsigned long n = strtoul(digits, &end, 10);
+    if (n > INT32_MAX || *end != '.' || !end[1]) return NULL;
+    *index = (uint32_t)n;
+    return end + 1;
+}
+
+static bool base_inventory(const gzla_gguf_t *g) {
+    /* Draft blocks are supported in a separate file only. validate_layer
+     * below requires all indices [0,L) and this pass excludes extras. */
+    for (uint32_t i = 0; i < g->n_tensors; ++i) {
+        const char *name = g->tensors[i].name;
+        if (strncmp(name, "blk.", 4)) {
+            if (!strncmp(name, "mtp.", 4) || strstr(name, ".ple_")) return false;
+            continue;
+        }
+        uint32_t index;
+        const char *suffix = block_suffix(name, &index);
+        if (!suffix || index >= g->hp.n_layer || !strncmp(suffix, "nextn.", 6)) return false;
+        if (strstr(name, ".ple_") &&
+            ((int32_t)index != g->hp.ple_layer ||
+             (strcmp(suffix, "ple_key.weight") && strcmp(suffix, "ple_value.weight") &&
+              strcmp(suffix, "ple_norm_key.weight") && strcmp(suffix, "ple_norm_query.weight") &&
+              strcmp(suffix, "ple_norm_conv.weight") && strcmp(suffix, "ple_conv1d.weight")))) return false;
+    }
+    return true;
+}
+
 static bool validate_model_hyperparams(const gzla_qwen4_t *m) {
     const gzla_qwen4_hparams_t *h = &m->hp;
     const gzla_gguf_t *g = &m->gguf;
     uint32_t D = h->n_embd, R = h->hc_lowrank, F = h->n_ff_exp;
     /* Keep grid rounding, batch strides and checkpoint indices in uint32_t. */
-    if (strcmp(h->arch, "qwen4exp") || !h->n_layer || h->n_layer > Q4_MAX_LAYERS ||
+    if (strcmp(h->arch, "qwen4exp") || !base_inventory(g) || !h->n_layer || h->n_layer > Q4_MAX_LAYERS ||
         !h->full_attn_interval || h->hc_count != 4 || h->head_dim != 256 ||
         !h->n_head_kv || !h->n_head || h->n_head > 1024 || h->n_head % h->n_head_kv ||
         !h->n_expert_used || h->n_expert_used > h->n_expert || h->n_expert > 512 ||
@@ -293,11 +326,7 @@ static bool validate_model_hyperparams(const gzla_qwen4_t *m) {
         for (uint32_t i = 0; i < h->ple_n_heads; ++i)
             if (!h->ple_head_vocab_sizes[i] || h->ple_head_offsets[i] >= t->ne[1] ||
                 h->ple_head_vocab_sizes[i] > t->ne[1] - h->ple_head_offsets[i]) return false;
-    } else {
-        if (m->t_ple_embd) return false;
-        for (uint32_t i = 0; i < g->n_tensors; ++i)
-            if (strstr(g->tensors[i].name, ".ple_")) return false;
-    }
+    } else if (m->t_ple_embd) return false;
     if (!shape(g, "", "token_embd.weight", D, h->vocab_size, 0) ||
         !shape(g, "", "output.weight", D, h->vocab_size, 0) ||
         !norm_shape(g, "", "output_hc_norm.weight", D, 4) ||
@@ -330,6 +359,14 @@ static int open_base(gzla_qwen4_t *m, const char *gguf_path, uint32_t max_ctx) {
 }
 
 int gzla_qwen4_load(gzla_qwen4_t *m, const char *gguf_path, const char *kernel_dir, uint32_t max_ctx) {
+    return gzla_qwen4_load_pair(m, gguf_path, kernel_dir, max_ctx, NULL, 0);
+}
+
+static int open_draft(gzla_qwen4_t *m, const char *path);
+static int upload_draft(gzla_qwen4_t *m, const char *path, uint32_t n_draft);
+
+int gzla_qwen4_load_pair(gzla_qwen4_t *m, const char *gguf_path, const char *kernel_dir,
+                         uint32_t max_ctx, const char *draft, uint32_t n_draft) {
     double t0 = now_sec();
     if (open_base(m, gguf_path, max_ctx)) return -1;
     if (!validate_model_hyperparams(m)) {
@@ -337,7 +374,15 @@ int gzla_qwen4_load(gzla_qwen4_t *m, const char *gguf_path, const char *kernel_d
         gzla_gguf_close(&m->gguf);
         return -EINVAL;
     }
-    if (gzla_kfd_open(&m->kfd) != 0) { gzla_gguf_close(&m->gguf); return -1; }
+    if (draft && *draft && open_draft(m, draft)) {
+        gzla_gguf_close(&m->gguf);
+        return -EINVAL;
+    }
+    if (gzla_kfd_open(&m->kfd) != 0) {
+        gzla_gguf_close(&m->mtp.gguf);
+        gzla_gguf_close(&m->gguf);
+        return -1;
+    }
 
     char p1[512], p2[512], p3[512];
     snprintf(p1, sizeof(p1), "%s/qwen4_ops.hsaco", kernel_dir);
@@ -635,6 +680,10 @@ int gzla_qwen4_load(gzla_qwen4_t *m, const char *gguf_path, const char *kernel_d
     m->tok_hist = (int32_t *)calloc(m->max_ctx, sizeof(int32_t));
     if (!m->tok_hist) { gzla_qwen4_free(m); return -ENOMEM; }
     gzla_qwen4_reset(m);
+    if (draft && *draft && upload_draft(m, draft, n_draft)) {
+        gzla_qwen4_free(m);
+        return -1;
+    }
     printf("[qwen4] READY on /dev/kfd in %.2fs (shards=%u, PLE zero-copy mmap)\n", now_sec() - t0, m->gguf.n_shards);
     return 0;
 }
@@ -1164,23 +1213,23 @@ static int qwen4_forward_impl(gzla_qwen4_t *m, int32_t token_id, bool compute_lo
 
             struct __attribute__((packed)) {
                 uint64_t qf, ki, vi, qn, kn, ct, st, qo, go, kc, vc;
-                uint32_t nh, nkvh, hd, nrot, pos;
+                uint32_t nh, nkvh, hd, nrot, pos; float eps; uint64_t fault;
             } ka_rp = {
                 m->b_q_full.gpu_va, m->b_k_cur.gpu_va, m->b_v_cur.gpu_va,
                 L->attn_q_norm.buf.gpu_va, L->attn_k_norm.buf.gpu_va,
                 m->b_cos.gpu_va, m->b_sin.gpu_va,
                 m->b_q_rot.gpu_va, m->b_q_gate.gpu_va,
                 L->k_cache.gpu_va, L->v_cache.gpu_va,
-                H, KVH, HD, m->hp.n_rot, pos
+                H, KVH, HD, m->hp.n_rot, pos, m->hp.rms_norm_eps, (uintptr_t)m->kfd.fault_flag
             };
             GPU_TRY(gzla_kfd_dispatch_async(&m->kfd, &m->k_qsa_rope,
                                     (H + KVH) * 32u, 1, 1, 32, 1, 1, &ka_rp, sizeof(ka_rp), NULL));
 
             struct __attribute__((packed)) {
-                uint64_t q, g, kc, vc, out; uint32_t nh, nkvh, hd, sl; float inv_sd; uint32_t pad;
+                uint64_t q, g, kc, vc, out; uint32_t nh, nkvh, hd, sl; float inv_sd; uint32_t pad; uint64_t fault;
             } ka_at = {
                 m->b_q_rot.gpu_va, m->b_q_gate.gpu_va, L->k_cache.gpu_va, L->v_cache.gpu_va,
-                m->b_attn_out.gpu_va, H, KVH, HD, pos + 1u, 1.0f / sqrtf((float)HD), 0
+                m->b_attn_out.gpu_va, H, KVH, HD, pos + 1u, 1.0f / sqrtf((float)HD), 0, (uintptr_t)m->kfd.fault_flag
             };
             GPU_TRY(gzla_kfd_dispatch_async(&m->kfd, &m->k_qsa_attn,
                                     H * 256u, 1, 1, 256, 1, 1, &ka_at, sizeof(ka_at), NULL));
@@ -1481,22 +1530,22 @@ static int qwen4_prefill_chunk(gzla_qwen4_t *m, const int32_t *tokens, uint32_t 
             GPU_TRY(dispatch_gemm_ex(m, &L->attn_v, m->pb_cur.gpu_va, m->pb_v_cur.gpu_va,  KVH * HD,    D, T, 1.0f, false));
             struct __attribute__((packed)) {
                 uint64_t qf, ki, vi, qn, kn, ct, st, qo, go, kc, vc;
-                uint32_t nh, nkvh, hd, nrot, pos0, pad;
+                uint32_t nh, nkvh, hd, nrot, pos0; float eps; uint64_t fault;
             } ka_rp = {
                 m->pb_q_full.gpu_va, m->pb_k_cur.gpu_va, m->pb_v_cur.gpu_va,
                 L->attn_q_norm.buf.gpu_va, L->attn_k_norm.buf.gpu_va,
                 m->pb_cos.gpu_va, m->pb_sin.gpu_va,
                 m->pb_q_rot.gpu_va, m->pb_q_gate.gpu_va,
                 L->k_cache.gpu_va, L->v_cache.gpu_va,
-                H, KVH, HD, m->hp.n_rot, pos0, 0
+                H, KVH, HD, m->hp.n_rot, pos0, m->hp.rms_norm_eps, (uintptr_t)m->kfd.fault_flag
             };
             GPU_TRY(gzla_kfd_dispatch_async(&m->kfd, &m->k_pf_qsa_rope,
                                     (H + KVH) * 32u, T, 1, 32, 1, 1, &ka_rp, sizeof(ka_rp), NULL));
             struct __attribute__((packed)) {
-                uint64_t q, g, kc, vc, out; uint32_t nh, nkvh, hd, pos0, T; float inv_sd;
+                uint64_t q, g, kc, vc, out; uint32_t nh, nkvh, hd, pos0, T; float inv_sd; uint64_t fault;
             } ka_at = {
                 m->pb_q_rot.gpu_va, m->pb_q_gate.gpu_va, L->k_cache.gpu_va, L->v_cache.gpu_va,
-                m->pb_attn_out.gpu_va, H, KVH, HD, pos0, T, 1.0f / sqrtf((float)HD)
+                m->pb_attn_out.gpu_va, H, KVH, HD, pos0, T, 1.0f / sqrtf((float)HD), (uintptr_t)m->kfd.fault_flag
             };
             GPU_TRY(gzla_kfd_dispatch_async(&m->kfd, &m->k_pf_qsa_attn,
                                     KVH * n_qgrp * 512u, (T + 15u) / 16u, 1, 512, 1, 1, &ka_at, sizeof(ka_at), NULL));
@@ -1602,27 +1651,93 @@ static const char *ggml_type_name(uint32_t type) {
     }
 }
 
-int gzla_mtp_inspect_gguf(const char *mtp_gguf_path, gzla_mtp_info_t *info, bool verbose) {
-    if (!mtp_gguf_path || !info) return -1;
+static bool draft_prefix(const gzla_gguf_t *g, gzla_mtp_info_t *info) {
+    for (uint32_t i = 0; i < g->n_tensors; ++i) {
+        const char *name = g->tensors[i].name;
+        bool prefixed = !strncmp(name, "mtp.", 4);
+        const char *blk = name + (prefixed ? 4 : 0);
+        if (strncmp(blk, "blk.", 4)) continue;
+        uint32_t index;
+        const char *suffix = block_suffix(blk, &index);
+        if (!suffix || (prefixed && index)) return false;
+        size_t n = (size_t)(suffix - name);
+        if (info->blk_prefix[0]) {
+            if (strlen(info->blk_prefix) != n || memcmp(info->blk_prefix, name, n)) return false;
+        } else {
+            if (n >= sizeof(info->blk_prefix)) return false;
+            memcpy(info->blk_prefix, name, n);
+            info->blk_idx = (int32_t)index;
+            info->schema = prefixed ? GZLA_MTP_SCHEMA_PREFIXED :
+                           index ? GZLA_MTP_SCHEMA_BLK_NEXT : GZLA_MTP_SCHEMA_BLK0;
+        }
+    }
+    return info->blk_prefix[0] != 0;
+}
+
+static bool draft_tensor(const gzla_gguf_tensor_t *t, gzla_mtp_info_t *info, bool flat) {
+    const char *name = t->name;
+    if (!strcmp(name, "token_embd.weight") || !strcmp(name, "output.weight")) return true;
+    size_t n = strlen(info->blk_prefix);
+    bool in_block = !strncmp(name, info->blk_prefix, n);
+    bool prefixed = info->schema == GZLA_MTP_SCHEMA_PREFIXED;
+    const char *s = in_block ? name + n : name;
+    if (!in_block && !prefixed) return false;
+    if (!strcmp(s, prefixed ? "mtp.fc.weight" : flat ? "eh_proj.weight" : "nextn.eh_proj.weight")) {
+        info->has_eh_proj = true;
+        strcpy(info->eh_proj_name, name);
+    } else if (!strcmp(s, prefixed ? "mtp.pre_fc_norm_embedding.weight" : flat ? "enorm.weight" : "nextn.enorm.weight")) {
+        info->has_enorm = true;
+        strcpy(info->enorm_name, name);
+    } else if (!strcmp(s, prefixed ? "mtp.pre_fc_norm_hidden.weight" : flat ? "hnorm.weight" : "nextn.hnorm.weight")) {
+        info->has_hnorm = true;
+        strcpy(info->hnorm_name, name);
+    } else if (!strcmp(s, prefixed ? "mtp.output_norm.weight" : flat ? "output_norm.weight" : "nextn.output_norm.weight")) {
+        info->has_final_norm = true;
+        strcpy(info->final_norm_name, name);
+    } else {
+        if (!in_block) return false;
+        static const char *const allowed[] = {
+            "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
+            "attn_q_norm.weight", "attn_k_norm.weight", "attn_norm.weight", "ffn_norm.weight",
+            "ffn_gate_inp.weight", "ffn_gate_inp_shexp.weight", "ffn_gate_shexp.weight",
+            "ffn_up_shexp.weight", "ffn_down_shexp.weight", "ffn_gate_exps.weight",
+            "ffn_up_exps.weight", "ffn_down_exps.weight",
+            "hc_attn_norm.weight", "hc_attn_down_inject.weight", "hc_attn_down.weight",
+            "hc_attn_inject.weight", "hc_attn_up.weight", "hc_ffn_norm.weight",
+            "hc_ffn_down_inject.weight", "hc_ffn_down.weight", "hc_ffn_inject.weight",
+            "hc_ffn_up.weight", "nextn.hc_head_norm.weight", "nextn.hc_head_down.weight",
+            "nextn.hc_head_up.weight"
+        };
+        size_t j = 0;
+        while (j < sizeof(allowed) / sizeof(*allowed) && strcmp(s, allowed[j])) ++j;
+        if (j == sizeof(allowed) / sizeof(*allowed)) return false;
+        if (!strncmp(s, "nextn.", 6)) info->has_hc_head = true;
+        if (!strncmp(s, "hc_", 3)) info->has_hc = true;
+        if (!strcmp(s, "attn_q.weight")) info->has_attn = true;
+        if (!strcmp(s, "ffn_gate_exps.weight")) info->has_moe = true;
+        return true;
+    }
+    /* Standalone mtp.* inputs are global, nextn.* inputs are block-local. */
+    return in_block != prefixed;
+}
+
+static int inspect_draft(const gzla_gguf_t *g, const char *mtp_gguf_path,
+                         gzla_mtp_info_t *info, bool verbose) {
     memset(info, 0, sizeof(*info));
+    info->n_tensors = g->n_tensors;
+    if (strcmp(g->hp.arch, "qwen4exp") || !draft_prefix(g, info) ||
+        !isfinite(g->hp.rms_norm_eps) || g->hp.rms_norm_eps <= 0 ||
+        !isfinite(g->hp.rope_freq_base) || g->hp.rope_freq_base <= 0) return -EINVAL;
 
-    gzla_gguf_t g;
-    if (gzla_gguf_open(mtp_gguf_path, &g) != 0) return -1;
-
-    info->n_tensors = g.n_tensors;
-    info->blk_idx = -1;
-    bool saw_mtp_prefix = false;
-    bool saw_blk0 = false;
-    bool saw_blk_hi = false;
-
+    bool flat = info->schema == GZLA_MTP_SCHEMA_BLK0 && lookup(g, info->blk_prefix, "eh_proj.weight");
     if (verbose) {
         printf("[mtp] GGUF=%s arch=%s n_tensors=%u D=%u H=%u KVH=%u HD=%u E=%u\n",
-               mtp_gguf_path, g.hp.arch, g.n_tensors, g.hp.n_embd,
-               g.hp.n_head, g.hp.n_head_kv, g.hp.head_dim, g.hp.n_expert);
+               mtp_gguf_path, g->hp.arch, g->n_tensors, g->hp.n_embd,
+               g->hp.n_head, g->hp.n_head_kv, g->hp.head_dim, g->hp.n_expert);
     }
 
-    for (uint32_t i = 0; i < g.n_tensors; i++) {
-        const gzla_gguf_tensor_t *t = &g.tensors[i];
+    for (uint32_t i = 0; i < g->n_tensors; i++) {
+        const gzla_gguf_tensor_t *t = &g->tensors[i];
         info->total_bytes += t->nbytes;
         if (t->type == GGML_TYPE_Q8_0) info->n_q8_0++;
         else if (t->type == GGML_TYPE_Q4_0) info->n_q4_0++;
@@ -1631,52 +1746,12 @@ int gzla_mtp_inspect_gguf(const char *mtp_gguf_path, gzla_mtp_info_t *info, bool
         else info->n_other++;
 
         const char *nm = t->name;
-        if (strncmp(nm, "mtp.", 4) == 0 || strstr(nm, ".mtp.") != NULL) {
-            saw_mtp_prefix = true;
-            if (strncmp(nm, "mtp.blk.0.", 10) == 0 && info->blk_prefix[0] == '\0') {
-                info->blk_idx = 0;
-                snprintf(info->blk_prefix, sizeof(info->blk_prefix), "mtp.blk.0.");
-            }
+        if (!draft_tensor(t, info, flat)) {
+            fprintf(stderr, "[mtp] unexpected draft tensor %s\n", nm);
+            return -EINVAL;
         }
-        if (strncmp(nm, "blk.", 4) == 0) {
-            char *endp = NULL;
-            long bidx = strtol(nm + 4, &endp, 10);
-            if (endp && *endp == '.') {
-                if (bidx == 0) saw_blk0 = true;
-                else saw_blk_hi = true;
-                if (info->blk_prefix[0] == '\0') {
-                    info->blk_idx = (int32_t)bidx;
-                    snprintf(info->blk_prefix, sizeof(info->blk_prefix), "blk.%ld.", bidx);
-                }
-            }
-        }
-
-        if (strstr(nm, "eh_proj") || strstr(nm, "mtp.fc") || strstr(nm, "shared_head") ||
-            (strstr(nm, "fc.weight") && strstr(nm, "mtp"))) {
-            info->has_eh_proj = true;
-            snprintf(info->eh_proj_name, sizeof(info->eh_proj_name), "%s", nm);
-        }
-        if (strstr(nm, "enorm") || strstr(nm, "pre_fc_norm_embedding") || strstr(nm, "tok_norm")) {
-            info->has_enorm = true;
-            snprintf(info->enorm_name, sizeof(info->enorm_name), "%s", nm);
-        }
-        if (strstr(nm, "hnorm") || strstr(nm, "pre_fc_norm_hidden") || strstr(nm, "hidden_norm")) {
-            info->has_hnorm = true;
-            snprintf(info->hnorm_name, sizeof(info->hnorm_name), "%s", nm);
-            info->hnorm_is_hc = hc_norm_shape(t, g.hp.n_embd, g.hp.hc_count ? g.hp.hc_count : 4u);
-        }
-        if (strstr(nm, "hc_head_norm") || strstr(nm, "hc_head_down") || strstr(nm, "hc_head_up")) {
-            info->has_hc_head = true;
-        }
-        if (strstr(nm, "output_norm") || strstr(nm, "final_norm") ||
-            (strstr(nm, "mtp") && strstr(nm, "norm.weight") && !strstr(nm, "pre_fc") && !strstr(nm, "attn") && !strstr(nm, "hc_"))) {
-            info->has_final_norm = true;
-            snprintf(info->final_norm_name, sizeof(info->final_norm_name), "%s", nm);
-        }
-        if (strstr(nm, "attn_q.") || strstr(nm, "attn_output.")) info->has_attn = true;
-        if (strstr(nm, "ffn_gate_exps") || strstr(nm, "ffn_gate_inp")) info->has_moe = true;
-        if (strstr(nm, "hc_attn") || strstr(nm, "hc_ffn")) info->has_hc = true;
-
+        if (info->has_hnorm && !strcmp(nm, info->hnorm_name))
+            info->hnorm_is_hc = hc_norm_shape(t, g->hp.n_embd, g->hp.hc_count ? g->hp.hc_count : 4u);
         if (verbose) {
             printf("  [%3u] %-48s %-5s [", i, nm, ggml_type_name(t->type));
             for (uint32_t d = 0; d < t->ndims; d++) {
@@ -1685,11 +1760,6 @@ int gzla_mtp_inspect_gguf(const char *mtp_gguf_path, gzla_mtp_info_t *info, bool
             printf("] (%zu B)\n", t->nbytes);
         }
     }
-
-    if (saw_mtp_prefix) info->schema = GZLA_MTP_SCHEMA_PREFIXED;
-    else if (saw_blk_hi) info->schema = GZLA_MTP_SCHEMA_BLK_NEXT;
-    else if (saw_blk0)   info->schema = GZLA_MTP_SCHEMA_BLK0;
-    else                 info->schema = GZLA_MTP_SCHEMA_UNKNOWN;
 
     if (verbose) {
         printf("[mtp] summary: schema=%d total=%.2f MiB (Q8_0=%u Q4_0=%u F32=%u F16/BF16=%u other=%u)\n",
@@ -1703,8 +1773,15 @@ int gzla_mtp_inspect_gguf(const char *mtp_gguf_path, gzla_mtp_info_t *info, bool
                info->has_attn, info->has_moe, info->has_hc);
     }
 
-    gzla_gguf_close(&g);
     return 0;
+}
+
+int gzla_mtp_inspect_gguf(const char *path, gzla_mtp_info_t *info, bool verbose) {
+    gzla_gguf_t g;
+    if (!path || !info || gzla_gguf_open_draft(path, &g)) return -1;
+    int rc = inspect_draft(&g, path, info, verbose);
+    gzla_gguf_close(&g);
+    return rc;
 }
 
 int gzla_mtp_verify_greedy(const int32_t *draft_toks, const int32_t *target_argmax,
@@ -1809,6 +1886,10 @@ int gzla_mtp_validate_compat(const gzla_qwen4_hparams_t *base_hp, const gzla_qwe
                              const gzla_mtp_info_t *info, char *err_buf, size_t err_cap) {
     if (!base_hp || !mtp_hp || !info) {
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "null arguments");
+        return -1;
+    }
+    if (strcmp(base_hp->arch, "qwen4exp") || strcmp(mtp_hp->arch, base_hp->arch)) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "unsupported draft architecture");
         return -1;
     }
     if (!mtp_hp->n_embd || mtp_hp->n_embd != base_hp->n_embd) {
@@ -1967,17 +2048,30 @@ static int validate_draft(gzla_qwen4_t *m, const char *mtp_gguf_path) {
         return -1;
     }
 
-    const char *pfx = mtp->info.blk_prefix[0] ? mtp->info.blk_prefix : "blk.0.";
+    const char *pfx = mtp->info.blk_prefix;
     uint32_t D = m->hp.n_embd;
     uint32_t HC_D = m->hp.hc_count * D;
     const gzla_gguf_t *g = &mtp->gguf;
     const gzla_mtp_info_t *info = &mtp->info;
     const gzla_gguf_tensor_t *thn = gzla_gguf_find(g, info->hnorm_name);
     mtp->hnorm_is_hc = hc_norm_shape(thn, D, m->hp.hc_count);
-    if ((g->hp.hc_count && g->hp.hc_count != m->hp.hc_count) ||
-        (g->hp.hc_lowrank && g->hp.hc_lowrank != m->hp.hc_lowrank) ||
-        (g->hp.n_rot && g->hp.n_rot != m->hp.n_rot) ||
-        (g->hp.n_ff_shexp && g->hp.n_ff_shexp != m->hp.n_ff_shexp) ||
+    if (info->has_hc &&
+        ((lookup(g, pfx, "hc_attn_down_inject.weight") &&
+          (lookup(g, pfx, "hc_attn_down.weight") || lookup(g, pfx, "hc_attn_inject.weight"))) ||
+         (lookup(g, pfx, "hc_ffn_down_inject.weight") &&
+          (lookup(g, pfx, "hc_ffn_down.weight") || lookup(g, pfx, "hc_ffn_inject.weight"))))) return -EINVAL;
+    if (!gzla_gguf_valid_ids(g, m->gguf.n_vocab) ||
+        (g->n_vocab && g->n_vocab != m->gguf.n_vocab)) return -EINVAL;
+    for (uint32_t i = 0; i < g->n_vocab; ++i)
+        if (g->vocab_lens[i] != m->gguf.vocab_lens[i] ||
+            memcmp(g->vocab_tokens[i], m->gguf.vocab_tokens[i], g->vocab_lens[i])) return -EINVAL;
+#define MISMATCH(key, field) (gzla_gguf_has_key(g, "qwen4exp." key) && g->hp.field != m->hp.field)
+    if ((info->blk_idx && (uint32_t)info->blk_idx != m->hp.n_layer) ||
+        MISMATCH("hyper_connection.count", hc_count) || MISMATCH("hyper_connection.low_rank", hc_lowrank) ||
+        MISMATCH("rope.dimension_count", n_rot) || MISMATCH("rope.freq_base", rope_freq_base) ||
+        MISMATCH("attention.layer_norm_rms_epsilon", rms_norm_eps) ||
+        MISMATCH("expert_shared_feed_forward_length", n_ff_shexp) ||
+        (info->has_hc_head && !info->has_hc) || (info->has_hc && info->has_final_norm) ||
         !norm_shape(g, "", info->enorm_name, D, 1) ||
         !norm_shape(g, "", info->hnorm_name, D, mtp->hnorm_is_hc ? m->hp.hc_count : 1) ||
         !shape(g, "", info->eh_proj_name, 2 * D, D, 0) ||
@@ -1993,6 +2087,21 @@ static int validate_draft(gzla_qwen4_t *m, const char *mtp_gguf_path) {
         return -EINVAL;
     }
 
+#undef MISMATCH
+    return 0;
+}
+
+static int open_draft(gzla_qwen4_t *m, const char *path) {
+    gzla_gguf_t *g = &m->mtp.gguf;
+    if (gzla_gguf_open_draft(path, g)) {
+        fprintf(stderr, "[mtp] cannot parse draft %s\n", path);
+        return -EINVAL;
+    }
+    if (inspect_draft(g, path, &m->mtp.info, false) || validate_draft(m, path)) {
+        fprintf(stderr, "[mtp] invalid draft metadata or schema in %s\n", path);
+        gzla_gguf_close(g);
+        return -EINVAL;
+    }
     return 0;
 }
 
@@ -2028,12 +2137,10 @@ int gzla_qwen4_dry_run(const char *path, const char *draft, uint32_t max_ctx) {
     if (!ok) fprintf(stderr, "[dry-run] refused base hyperparameters or tensor schema\n");
     if (!report_weights(&m.gguf, path)) ok = false;
     if (draft && *draft) {
-        if (gzla_mtp_inspect_gguf(draft, &m.mtp.info, false) ||
-            gzla_gguf_open(draft, &m.mtp.gguf)) {
-            fprintf(stderr, "[dry-run] refused %s (cannot parse draft GGUF)\n", draft);
+        if (open_draft(&m, draft)) {
+            fprintf(stderr, "[dry-run] refused draft %s\n", draft);
             ok = false;
         } else {
-            if (validate_draft(&m, draft)) ok = false;
             if (!report_weights(&m.mtp.gguf, draft)) ok = false;
             gzla_gguf_close(&m.mtp.gguf);
         }
@@ -2046,24 +2153,17 @@ int gzla_qwen4_dry_run(const char *path, const char *draft, uint32_t max_ctx) {
 int gzla_qwen4_mtp_load(gzla_qwen4_t *m, const char *mtp_gguf_path, uint32_t n_draft) {
     if (!m || !mtp_gguf_path || m->kfd.faulted) return -1;
     if (m->mtp.loaded) gzla_qwen4_mtp_free(m);
+    if (open_draft(m, mtp_gguf_path)) return -EINVAL;
+    return upload_draft(m, mtp_gguf_path, n_draft);
+}
+
+static int upload_draft(gzla_qwen4_t *m, const char *mtp_gguf_path, uint32_t n_draft) {
     if (n_draft == 0) n_draft = 3u;
     if (n_draft > Q4_MTP_MAX_DRAFT) n_draft = Q4_MTP_MAX_DRAFT;
 
     double t0 = now_sec();
     gzla_mtp_t *mtp = &m->mtp;
-    if (gzla_mtp_inspect_gguf(mtp_gguf_path, &mtp->info, false) != 0) {
-        fprintf(stderr, "[mtp] failed to inspect %s\n", mtp_gguf_path);
-        return -1;
-    }
-    if (gzla_gguf_open(mtp_gguf_path, &mtp->gguf) != 0) {
-        fprintf(stderr, "[mtp] failed to open %s\n", mtp_gguf_path);
-        return -1;
-    }
-    if (validate_draft(m, mtp_gguf_path)) {
-        gzla_qwen4_mtp_free(m);
-        return -EINVAL;
-    }
-    const char *pfx = mtp->info.blk_prefix[0] ? mtp->info.blk_prefix : "blk.0.";
+    const char *pfx = mtp->info.blk_prefix;
     uint32_t D = m->hp.n_embd, HC_D = m->hp.hc_count * D;
     if (load_weight_tensor(&m->kfd, &mtp->gguf, mtp->info.enorm_name,   &mtp->enorm)   != 0 ||
         load_weight_tensor(&m->kfd, &mtp->gguf, mtp->info.hnorm_name,   &mtp->hnorm)   != 0 ||
@@ -2169,7 +2269,7 @@ int gzla_qwen4_mtp_load(gzla_qwen4_t *m, const char *mtp_gguf_path, uint32_t n_d
     return 0;
 }
 
-static int32_t qwen4_mtp_draft_one(gzla_qwen4_t *m, int32_t token_id, uint32_t rope_pos) {
+static int32_t qwen4_mtp_draft_one(gzla_qwen4_t *m, int32_t token_id, uint32_t rope_pos, bool kv_only) {
     gzla_mtp_t *mtp = &m->mtp;
     uint32_t kv_pos = mtp->kv_pos;
     if (m->kfd.faulted) return m->kfd.last_error;
@@ -2250,22 +2350,27 @@ static int32_t qwen4_mtp_draft_one(gzla_qwen4_t *m, int32_t token_id, uint32_t r
     GPU_TRY(dispatch_gemv_ex(m, &L->attn_v, m->b_cur.gpu_va, m->b_v_cur.gpu_va,  KVH * HD,    D, 1.0f, false));
     struct __attribute__((packed)) {
         uint64_t qf, ki, vi, qn, kn, ct, st, qo, go, kc, vc;
-        uint32_t nh, nkvh, hd, nrot, pos;
+        uint32_t nh, nkvh, hd, nrot, pos; float eps; uint64_t fault;
     } ka_rp = {
         m->b_q_full.gpu_va, m->b_k_cur.gpu_va, m->b_v_cur.gpu_va,
         L->attn_q_norm.buf.gpu_va, L->attn_k_norm.buf.gpu_va,
         m->b_cos.gpu_va, m->b_sin.gpu_va,
         m->b_q_rot.gpu_va, m->b_q_gate.gpu_va,
         L->k_cache.gpu_va, L->v_cache.gpu_va,
-        H, KVH, HD, m->hp.n_rot, kv_pos
+        H, KVH, HD, m->hp.n_rot, kv_pos, m->hp.rms_norm_eps, (uintptr_t)m->kfd.fault_flag
     };
     GPU_TRY(gzla_kfd_dispatch_async(&m->kfd, &m->k_qsa_rope,
                             (H + KVH) * 32u, 1, 1, 32, 1, 1, &ka_rp, sizeof(ka_rp), NULL));
+    if (kv_only) {
+        GPU_TRY(drain(m, m->b_q_rot.gpu_va, H * HD, false));
+        mtp->kv_pos = kv_pos + 1u;
+        return 0;
+    }
     struct __attribute__((packed)) {
-        uint64_t q, g, kc, vc, out; uint32_t nh, nkvh, hd, sl; float inv_sd; uint32_t pad;
+        uint64_t q, g, kc, vc, out; uint32_t nh, nkvh, hd, sl; float inv_sd; uint32_t pad; uint64_t fault;
     } ka_at = {
         m->b_q_rot.gpu_va, m->b_q_gate.gpu_va, L->k_cache.gpu_va, L->v_cache.gpu_va,
-        m->b_attn_out.gpu_va, H, KVH, HD, kv_pos + 1u, 1.0f / sqrtf((float)HD), 0
+        m->b_attn_out.gpu_va, H, KVH, HD, kv_pos + 1u, 1.0f / sqrtf((float)HD), 0, (uintptr_t)m->kfd.fault_flag
     };
     GPU_TRY(gzla_kfd_dispatch_async(&m->kfd, &m->k_qsa_attn,
                             H * 256u, 1, 1, 256, 1, 1, &ka_at, sizeof(ka_at), NULL));
@@ -2437,22 +2542,22 @@ static int qwen4_verify_chunk(gzla_qwen4_t *m, const int32_t *tokens, uint32_t T
             GPU_TRY(dispatch_gemm_ex(m, &L->attn_v, m->pb_cur.gpu_va, m->pb_v_cur.gpu_va,  KVH * HD,    D, T, 1.0f, false));
             struct __attribute__((packed)) {
                 uint64_t qf, ki, vi, qn, kn, ct, st, qo, go, kc, vc;
-                uint32_t nh, nkvh, hd, nrot, pos0, pad;
+                uint32_t nh, nkvh, hd, nrot, pos0; float eps; uint64_t fault;
             } ka_rp = {
                 m->pb_q_full.gpu_va, m->pb_k_cur.gpu_va, m->pb_v_cur.gpu_va,
                 L->attn_q_norm.buf.gpu_va, L->attn_k_norm.buf.gpu_va,
                 m->pb_cos.gpu_va, m->pb_sin.gpu_va,
                 m->pb_q_rot.gpu_va, m->pb_q_gate.gpu_va,
                 L->k_cache.gpu_va, L->v_cache.gpu_va,
-                H, KVH, HD, m->hp.n_rot, pos0, 0
+                H, KVH, HD, m->hp.n_rot, pos0, m->hp.rms_norm_eps, (uintptr_t)m->kfd.fault_flag
             };
             GPU_TRY(gzla_kfd_dispatch_async(&m->kfd, &m->k_pf_qsa_rope,
                                     (H + KVH) * 32u, T, 1, 32, 1, 1, &ka_rp, sizeof(ka_rp), NULL));
             struct __attribute__((packed)) {
-                uint64_t q, g, kc, vc, out; uint32_t nh, nkvh, hd, pos0, T; float inv_sd;
+                uint64_t q, g, kc, vc, out; uint32_t nh, nkvh, hd, pos0, T; float inv_sd; uint64_t fault;
             } ka_at = {
                 m->pb_q_rot.gpu_va, m->pb_q_gate.gpu_va, L->k_cache.gpu_va, L->v_cache.gpu_va,
-                m->pb_attn_out.gpu_va, H, KVH, HD, pos0, T, 1.0f / sqrtf((float)HD)
+                m->pb_attn_out.gpu_va, H, KVH, HD, pos0, T, 1.0f / sqrtf((float)HD), (uintptr_t)m->kfd.fault_flag
             };
             GPU_TRY(gzla_kfd_dispatch_async(&m->kfd, &m->k_pf_qsa_attn,
                                     KVH * n_qgrp * 512u, (T + 15u) / 16u, 1, 512, 1, 1, &ka_at, sizeof(ka_at), NULL));
@@ -2560,7 +2665,7 @@ int gzla_qwen4_mtp_step(gzla_qwen4_t *m, int32_t cur_tok, int32_t *out_toks, int
     int actual_k = 0;
     for (uint32_t k = 0; k < K; k++) {
         uint32_t rope_pos = (saved_pos > 0u) ? (saved_pos - 1u + k) : k;
-        int32_t dt = qwen4_mtp_draft_one(m, draft_in, rope_pos);
+        int32_t dt = qwen4_mtp_draft_one(m, draft_in, rope_pos, false);
         if (dt < 0) return gzla_kfd_fault(&m->kfd, dt);
         draft_toks[actual_k++] = dt;
         draft_in = dt;
@@ -2579,11 +2684,24 @@ int gzla_qwen4_mtp_step(gzla_qwen4_t *m, int32_t cur_tok, int32_t *out_toks, int
 
     /* 3. Exact greedy verification */
     int n_acc = 0;
-    int n_emit = gzla_mtp_verify_greedy(draft_toks, target_argmax, actual_k, out_toks, &n_acc);
+    int32_t committed[Q4_MTP_MAX_DRAFT + 1];
+    int n_emit = gzla_mtp_verify_greedy(draft_toks, target_argmax, actual_k, committed, &n_acc);
 
-    /* Restore recurrent state and capture the accepted hidden pair in one GPU batch. */
-    if (n_acc < actual_k) GPU_TRY(qwen4_mtp_rollback_gpu(m, (uint32_t)n_acc));
+    /* Restore the committed prefix or complete its final draft KV write. */
     uint32_t D = m->hp.n_embd, HC_D = m->hp.hc_count * D;
+    if (n_acc < actual_k) {
+        GPU_TRY(qwen4_mtp_rollback_gpu(m, (uint32_t)n_acc));
+    } else {
+        /* The last accepted token was predicted but never consumed. Pair it
+         * with the preceding target hidden row, at that row's RoPE position.
+         * The draft uses separate scratch, preserving both verification rows. */
+        uint32_t row = (uint32_t)n_acc - 1;
+        GPU_TRY(capture_hidden(m, m->pb_res_hc.gpu_va + (uint64_t)row * HC_D * 4u,
+                               m->pb_cur.gpu_va + (uint64_t)row * D * 4u));
+        GPU_TRY(drain(m, m->mtp.b_hidden_in.gpu_va, D, false));
+        rc = qwen4_mtp_draft_one(m, draft_toks[row], saved_pos + row, true);
+        if (rc < 0) return gzla_kfd_fault(&m->kfd, rc);
+    }
     GPU_TRY(capture_hidden(m, m->pb_res_hc.gpu_va + (uint64_t)n_acc * HC_D * 4u,
                            m->pb_cur.gpu_va + (uint64_t)n_acc * D * 4u));
     GPU_TRY(drain(m, m->mtp.b_hidden_in.gpu_va, D, false));
@@ -2593,6 +2711,7 @@ int gzla_qwen4_mtp_step(gzla_qwen4_t *m, int32_t cur_tok, int32_t *out_toks, int
         m->mtp.stats.total_rollbacks++;
     }
 
+    memcpy(out_toks, committed, (size_t)n_emit * sizeof(*out_toks));
     m->mtp.stats.total_steps++;
     m->mtp.stats.total_drafted  += (uint64_t)actual_k;
     m->mtp.stats.total_accepted += (uint64_t)n_acc;

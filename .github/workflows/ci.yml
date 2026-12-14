@@ -44,8 +44,10 @@ jobs:
       - name: Compile gfx1151 kernels, check descriptors and run mock inference
         shell: bash -el {0}
         run: |
-          conda install -y "clang=23" "lld=23"
+          conda install -y "clang=23" "lld=23" "llvm-tools=23" pyyaml
           ROCM_LLVM_BIN="$CONDA_PREFIX/bin" make test-kernels
+          python3 tests/check_abi.py
+          git diff --exit-code -- src/kernel_abi_manifest.h
       - name: Run mock inference and HTTP tests under ASan and UBSan
         env:
           ASAN_OPTIONS: detect_leaks=1

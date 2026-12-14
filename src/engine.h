@@ -15,6 +15,7 @@ typedef struct {
     gzla_hsaco_t  mod_vecadd;
     gzla_hsaco_t  mod_rope;
     gzla_hsaco_t  mod_gqa;
+    gzla_kernel_t k_trap;
     gzla_kernel_t k_noop;
     gzla_kernel_t k_stream;
     gzla_kernel_t k_rmsnorm;
@@ -26,6 +27,7 @@ typedef struct {
     gzla_kernel_t k_gqa;
 } gzla_engine_t;
 
+int  gzla_engine_trap_canary(const char *kernel_dir, uint32_t mask);
 int  gzla_engine_init(gzla_engine_t *eng, const char *kernel_dir);
 void gzla_engine_destroy(gzla_engine_t *eng);
 

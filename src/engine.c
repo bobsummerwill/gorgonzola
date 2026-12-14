@@ -51,6 +51,43 @@ static int load_one(gzla_kfd_t *kfd, const char *dir, const char *file,
     return 0;
 }
 
+/* One isolated queue per process. A missing store or a KFD event alone
+ * cannot pass the test. Use uncached memory for the stale-output probe. */
+int gzla_engine_trap_canary(const char *kernel_dir, uint32_t mask) {
+    gzla_engine_t probe = {0}, *eng = &probe;
+    gzla_hsaco_t mod = {0};
+    gzla_kfd_buf_t dst = {0};
+    int result = -1;
+    if (gzla_kfd_open(&eng->kfd)) return -1;
+    if (load_one(&eng->kfd, kernel_dir, "trap_canary.hsaco", "trap_canary", &mod, &eng->k_trap) ||
+        gzla_kfd_alloc(&eng->kfd, 4096, false, true, &dst)) goto done;
+    const uint32_t stale = 0x11223344u;
+    struct { uint64_t out; uint32_t magic, mask; } args = { dst.gpu_va, 0xc0ffee42u, mask };
+    uint32_t *out = dst.ptr;
+    if (__atomic_load_n(eng->kfd.fault_flag, __ATOMIC_ACQUIRE)) goto done;
+    __atomic_store_n(out, stale, __ATOMIC_RELEASE);
+    gzla_kfd_mark_cpu_write(&eng->kfd);
+    int rc = gzla_kfd_dispatch_sync(&eng->kfd, &eng->k_trap, 32, 1, 1, 32, 1, 1,
+                                    &args, sizeof(args), 5000000);
+    uint32_t flags = __atomic_load_n(eng->kfd.fault_flag, __ATOMIC_ACQUIRE);
+    uint32_t value = __atomic_load_n(out, __ATOMIC_ACQUIRE);
+    if (mask == 1u) {
+        if (!rc && !flags && value == args.magic) result = 0;
+    } else if (rc == -EIO && flags == 2u && eng->kfd.trap_fault && !eng->kfd.hw_exception &&
+               value == stale && eng->kfd.write_idx == 1) {
+        int retry = gzla_kfd_dispatch_async(&eng->kfd, &eng->k_trap, 32, 1, 1, 32, 1, 1,
+                                            &args, sizeof(args), eng->kfd.signal);
+        if (retry == -EIO && eng->kfd.write_idx == 1) result = 0;
+    }
+    fprintf(stderr, "[canary] EXEC=%08x wait=%d flags=%u sentinel=%08x\n", mask, rc, flags, value);
+done:
+    if (gzla_kfd_destroy_queue(&eng->kfd)) return -1;
+    gzla_kfd_free(&eng->kfd, &dst);
+    gzla_hsaco_unload(&eng->kfd, &mod);
+    gzla_kfd_close(&eng->kfd);
+    return result;
+}
+
 int gzla_engine_init(gzla_engine_t *eng, const char *kernel_dir) {
     memset(eng, 0, sizeof(*eng));
     if (gzla_kfd_open(&eng->kfd) != 0) return -1;
@@ -391,7 +428,7 @@ int gzla_engine_bench(gzla_engine_t *eng) {
         struct __attribute__((packed)) {
             uint64_t q, k, v, kc, vc, cr, sr; uint32_t nh, nkvh, hd, pos;
         } ka_rope = { bq.gpu_va, bk.gpu_va, bv.gpu_va, bkc.gpu_va, bvc.gpu_va, bcos.gpu_va, bsin.gpu_va, H, KVH, HD, SEQ - 1 };
-        struct __attribute__((packed)) {
+        struct {
             uint64_t q, kc, vc, out; uint32_t nh, nkvh, hd, sl; float inv_sd;
         } ka_gqa = { bq.gpu_va, bkc.gpu_va, bvc.gpu_va, battn.gpu_va, H, KVH, HD, SEQ, 1.0f / sqrtf((float)HD) };
         struct __attribute__((packed)) { uint64_t w, x, y; uint32_t M, K; } ka_o  = { bwo.gpu_va, battn.gpu_va, bo.gpu_va, D, D };
@@ -546,7 +583,7 @@ int gzla_engine_verify(gzla_engine_t *eng) {
     struct __attribute__((packed)) {
         uint64_t q, k, v, kc, vc, cr, sr; uint32_t nh, nkvh, hd, pos;
     } ka_rope = { bq.gpu_va, bk.gpu_va, bv.gpu_va, bkc.gpu_va, bvc.gpu_va, bcos.gpu_va, bsin.gpu_va, H, KVH, HD, pos };
-    struct __attribute__((packed)) {
+    struct {
         uint64_t q, kc, vc, out; uint32_t nh, nkvh, hd, sl; float inv_sd;
     } ka_gqa = { bq.gpu_va, bkc.gpu_va, bvc.gpu_va, battn.gpu_va, H, KVH, HD, SEQ, 1.0f / sqrtf((float)HD) };
     struct __attribute__((packed)) { uint64_t w, x, y; uint32_t M, K; } ka_o  = { bwo.gpu_va, battn.gpu_va, bo.gpu_va, D, D };

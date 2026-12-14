@@ -350,6 +350,8 @@ typedef struct {
 } gzla_qwen4_t;
 
 int  gzla_qwen4_dry_run(const char *path, const char *draft, uint32_t max_ctx);
+int  gzla_qwen4_load_pair(gzla_qwen4_t *m, const char *gguf_path, const char *kernel_dir,
+                          uint32_t max_ctx, const char *draft, uint32_t n_draft);
 int  gzla_qwen4_load(gzla_qwen4_t *m, const char *gguf_path, const char *kernel_dir, uint32_t max_ctx);
 void gzla_qwen4_free(gzla_qwen4_t *m);
 void gzla_qwen4_reset(gzla_qwen4_t *m);

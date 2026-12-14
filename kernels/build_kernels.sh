@@ -33,13 +33,22 @@ CLANG=$(find_tool clang) || { echo "ERROR: clang not found" >&2; exit 1; }
 LLD=$(find_tool ld.lld) || { echo "ERROR: ld.lld not found (needed to link AMDGPU HSACO)" >&2; exit 1; }
 
 echo "[kernels] clang=$CLANG lld=$LLD mcpu=$MCPU abi=$abi"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
 for src in kernels/*.cl; do
     base=$(basename "$src" .cl)
-    obj="$OUT_DIR/${base}.o"
+    obj="$work/$base.o"
+    asm="$work/$base.s"
     hsaco="$OUT_DIR/${base}.hsaco"
     "$CLANG" --target=amdgcn-amd-amdhsa -mcpu="$MCPU" -nogpulib -O3 \
-        -DGZLA_ABI_HASH="$abi" -include kernels/entry.h -c "$src" -o "$obj"
+        -DGZLA_ABI_HASH="$abi" -include kernels/entry.h -S "$src" -o "$asm"
+    "$CLANG" --target=amdgcn-amd-amdhsa -mcpu="$MCPU" -c "$asm" -o "$obj"
     "$LLD" -shared "$obj" -o "$hsaco"
-    rm -f "$obj"
     echo "  built $hsaco ($(stat -c%s "$hsaco") bytes)"
 done
+
+# Only fresh compiler output can supply the trusted host ABI.
+python3 tools/kernel_manifest.py "$abi" "$work"/*.s > "$work/manifest.h"
+if ! cmp -s "$work/manifest.h" src/kernel_abi_manifest.h; then
+    mv "$work/manifest.h" src/kernel_abi_manifest.h
+fi

@@ -24,6 +24,7 @@
 #include "server.h"
 
 void test_wave_selection(void);
+void test_attention_faults(void);
 
 static void test_arch_profiles(void) {
     const gzla_arch_profile_t *p395 = gzla_arch_by_id(GZLA_ARCH_STRIX_395);
@@ -133,13 +134,15 @@ static void test_aql_faults(void) {
 static gzla_amd_signal_t *late_signal;
 static unsigned destroys, polls, poll_result;
 static unsigned expected_events = 2, empty_polls;
-static int poll_error;
+static int poll_error, destroy_error;
+static uint32_t *trap_on_poll;
 
 int __wrap_ioctl(int fd, unsigned long op, ...) {
     assert(fd == -1);
     if (op == AMDKFD_IOC_DESTROY_QUEUE) {
         if (late_signal) assert(!__atomic_load_n(&late_signal->value, __ATOMIC_ACQUIRE));
         ++destroys;
+        if (destroy_error) { errno = destroy_error; return -1; }
         return 0;
     }
     assert(op == AMDKFD_IOC_WAIT_EVENTS);
@@ -151,6 +154,7 @@ int __wrap_ioctl(int fd, unsigned long op, ...) {
     assert(!wait->timeout && !wait->wait_for_all && wait->num_events == expected_events);
     assert(events[0].event_id == 17 && (expected_events == 1 || events[1].event_id == 24));
     ++polls;
+    if (trap_on_poll) __atomic_fetch_or(trap_on_poll, 2u, __ATOMIC_RELEASE);
     if (poll_error) {
         errno = poll_error;
         poll_error = 0;
@@ -256,6 +260,44 @@ static void test_exception_teardown(void) {
     printf("  [PASS] test_exception_teardown\n");
 }
 
+static void test_trap_teardown(void) {
+    uint32_t flag = 2;
+    gzla_amd_signal_t sig = {0};
+    gzla_kfd_t busy = { .kfd_fd = -1, .queue_created = true, .pending = &sig, .write_idx = 1,
+                        .fault_flag = &flag, .exception_count = 2, .exception_ids = {17, 24} };
+    assert(!setenv("GZLA_QUEUE_GRACE_S", "1", 1));
+    for (int pending = 0; pending <= 1; ++pending) {
+        for (int event = 0; event <= 1; ++event) {
+            gzla_kfd_t c = busy;
+            sig.value = pending;
+            flag = 2;
+            polls = destroys = 0;
+            poll_result = event ? KFD_IOC_WAIT_RESULT_COMPLETE : KFD_IOC_WAIT_RESULT_TIMEOUT;
+            assert(gzla_kfd_wait_signal(&c, &sig, 100) == -EIO);
+            assert(c.trap_fault && c.hw_exception == event && c.faulted && !!c.pending == pending);
+            flag = 0; /* The host reason stays sticky. */
+            assert(!gzla_kfd_destroy_queue(&c) && destroys == 1 && polls == 1);
+        }
+    }
+    poll_result = KFD_IOC_WAIT_RESULT_TIMEOUT;
+    for (int during = 0; during <= 1; ++during) {
+        gzla_kfd_t c = busy;
+        polls = destroys = 0;
+        flag = 0;
+        assert(gzla_kfd_wait_signal(&c, &sig, 100) == -ETIMEDOUT);
+        if (during) trap_on_poll = &flag;
+        else flag = 2;
+        destroy_error = EIO;
+        assert(gzla_kfd_destroy_queue(&c) < 0 && c.queue_created && c.pending == &sig);
+        assert(c.trap_fault && polls == 1u + during && destroys == 1);
+        trap_on_poll = NULL;
+        destroy_error = 0;
+        assert(!gzla_kfd_destroy_queue(&c) && destroys == 2 && polls == 1u + during);
+    }
+    unsetenv("GZLA_QUEUE_GRACE_S");
+    printf("  [PASS] test_trap_teardown (pending, retired, combined event, late trap, failed destroy)\n");
+}
+
 static void test_q5_0_dequant(void) {
     uint8_t packed[44] = {0};
     float dst[64];
@@ -313,7 +355,7 @@ static void test_bad_hsaco(void) {
         Elf64_Phdr ph;
         Elf64_Shdr sh[3];
         Elf64_Sym sym[3];
-        char strings[32];
+        char strings[64];
         uint8_t kd[64];
         uint8_t text[260];
     } obj = {0};
@@ -342,16 +384,18 @@ static void test_bad_hsaco(void) {
                               .sh_size = sizeof(obj.strings) };
     obj.sym[0] = (Elf64_Sym){ .st_value = 192, .st_name = 1, .st_shndx = 1,
                               .st_info = ELF64_ST_INFO(STB_GLOBAL, STT_OBJECT), .st_size = 64 };
-    obj.sym[1] = (Elf64_Sym){ .st_value = 256, .st_name = 8, .st_shndx = 1,
+    obj.sym[1] = (Elf64_Sym){ .st_value = 256, .st_name = 17, .st_shndx = 1,
                               .st_info = ELF64_ST_INFO(STB_GLOBAL, STT_FUNC), .st_size = 4 };
     obj.sym[2] = obj.sym[1];
-    obj.sym[2].st_name = 12;
+    obj.sym[2].st_name = 30;
     obj.sym[2].st_value = 512;
-    memcpy(obj.strings + 1, "foo.kd\0foo\0bar", 15);
+    memcpy(obj.strings + 1, "check_finite.kd\0check_finite\0bar", 33);
     obj.kd[56] = 8;
     obj.kd[16] = 64;
+    obj.kd[52] = 0x84;
+    obj.kd[8] = 32;
     obj.kd[57] = 4;
-#define FIND_KD() gzla_hsaco_find_kd_offset(elf, sizeof(obj), "foo", NULL, NULL, NULL, NULL)
+#define FIND_KD() gzla_hsaco_find_kd_offset(elf, sizeof(obj), "check_finite", NULL, NULL, NULL, NULL)
     assert(FIND_KD() == 0);
     obj.kd[17] = 1; /* Aligned, executable, but points to bar. */
     assert(FIND_KD() == -5);
@@ -373,10 +417,22 @@ static void test_bad_hsaco(void) {
     obj.kd[56] = 9;
     assert(FIND_KD() == -6);
     obj.kd[56] = 8;
-    obj.kd[8] = 28;
+    const uint32_t invalid[] = {0x04, 0x80, 0x88, 0x85, 0x184, 0x80000084u};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i) {
+        memcpy(obj.kd + 52, &invalid[i], 4);
+        assert(FIND_KD() == -6);
+    }
+    memset(obj.kd + 52, 0, 4);
+    obj.kd[52] = 0x84;
+    obj.kd[1] = 1; /* 256 bytes of unexpected fixed LDS */
+    assert(FIND_KD() == -6);
+    obj.kd[1] = 0;
+    obj.kd[8] = 28; /* previously accepted by tail rounding */
+    assert(FIND_KD() == -6);
+    obj.kd[8] = 32;
     gzla_hsaco_t mod = { .elf_copy = elf, .elf_size = sizeof(obj) };
     gzla_kernel_t k;
-    assert(!gzla_hsaco_get_kernel(&mod, "foo", &k) && k.kernarg_size == 28);
+    assert(!gzla_hsaco_get_kernel(&mod, "check_finite", &k) && k.kernarg_size == 32);
     /* A valid linked ELF with either no ABI symbol or a stale one must
      * fail before any attempt to allocate a GPU mapping. */
     char path[] = "test_abi_XXXXXX";
@@ -386,8 +442,8 @@ static void test_bad_hsaco(void) {
     assert(write(fd, elf, sizeof(obj)) == sizeof(obj));
     assert(gzla_hsaco_load(&ctx, path, &mod) == -EINVAL && !mod.elf_copy);
     Elf64_Sym saved = obj.sym[0];
-    strcpy(obj.strings + 16, "gzla_abi_hash");
-    obj.sym[0] = (Elf64_Sym){ .st_value = 224, .st_name = 16, .st_shndx = 1,
+    strcpy(obj.strings + 40, "gzla_abi_hash");
+    obj.sym[0] = (Elf64_Sym){ .st_value = 224, .st_name = 40, .st_shndx = 1,
                            .st_info = ELF64_ST_INFO(STB_GLOBAL, STT_OBJECT), .st_size = 8 };
     uint64_t hash = GZLA_ABI_HASH ^ 1u;
     memcpy(obj.kd + 32, &hash, 8);
@@ -415,9 +471,9 @@ static void test_bad_hsaco(void) {
     obj.ph.p_filesz = 325;
     assert(FIND_KD() < 0);
     obj.ph.p_filesz = 324;
-    obj.strings[31] = 'x';
+    obj.strings[63] = 'x';
     assert(FIND_KD() < 0);
-    obj.strings[31] = 0;
+    obj.strings[63] = 0;
     e->e_phoff = UINT64_MAX - 7;
     assert(FIND_KD() < 0);
 #undef FIND_KD
@@ -1194,6 +1250,7 @@ static void test_mtp_qwen4exp_schema_compat_and_rollback(void) {
     gzla_qwen4_hparams_t base_hp, mtp_hp;
     memset(&base_hp, 0, sizeof(base_hp));
     memset(&mtp_hp,  0, sizeof(mtp_hp));
+    strcpy(base_hp.arch, "qwen4exp");
     base_hp.n_embd = 2048; base_hp.n_head = 16; base_hp.n_head_kv = 2;
     base_hp.head_dim = 256; base_hp.n_expert = 256; base_hp.n_expert_used = 8; base_hp.n_ff_exp = 512;
     mtp_hp = base_hp;
@@ -1654,7 +1711,9 @@ int main(void) {
     test_late_signal();
     test_drain_faults();
     test_exception_teardown();
+    test_trap_teardown();
     test_wave_selection();
+    test_attention_faults();
     test_prefill_failure();
     test_bad_hsaco();
     test_bad_requests();

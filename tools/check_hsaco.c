@@ -14,7 +14,7 @@ static int check(const char *path) {
     unsigned max_lds = 0, max_args = 0;
     int count = 0;
     for (unsigned i = 0; i < eh->e_shnum; ++i) {
-        if (sh[i].sh_type != SHT_SYMTAB) continue;
+        if (sh[i].sh_type != SHT_SYMTAB && sh[i].sh_type != SHT_DYNSYM) continue;
         const char *names = (const char *)mod.elf_copy + sh[sh[i].sh_link].sh_offset;
         const Elf64_Sym *sym = (const Elf64_Sym *)(mod.elf_copy + sh[i].sh_offset);
         for (size_t j = 0; j < sh[i].sh_size / sizeof(*sym); ++j) {
@@ -30,6 +30,7 @@ static int check(const char *path) {
                 fprintf(stderr, "%s: bad descriptor %s\n", path, name);
                 goto fail;
             }
+            if (sh[i].sh_type == SHT_DYNSYM) continue; /* also verified above */
             if (k.group_segment_size > max_lds) max_lds = k.group_segment_size;
             if (k.kernarg_size > max_args) max_args = k.kernarg_size;
             ++count;
@@ -52,7 +53,7 @@ int main(int argc, char **argv) {
         total += n;
     }
     if (!total) return 1;
-    printf("[PASS] %d modules, %d kernels, wave32 private=0 dynamic_stack=0 ABI=%016lx\n",
+    printf("[PASS] %d modules, %d kernels, wave32 private=0 dynamic_stack=0 exact RSRC2/LDS/kernarg ABI=%016lx\n",
            argc - 1, total, (unsigned long)GZLA_ABI_HASH);
     return 0;
 }

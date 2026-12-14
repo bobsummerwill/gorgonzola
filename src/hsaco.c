@@ -1,5 +1,6 @@
 #include "hsaco.h"
 #include "abi_hash.h"
+#include "kernel_abi_manifest.h"
 #include <elf.h>
 #include <errno.h>
 #include <stdio.h>
@@ -115,14 +116,20 @@ int gzla_hsaco_find_kd_offset(const uint8_t *elf, size_t elf_size,
             entry != fn->st_value || !file_backed(elf, entry, fn->st_size, PF_X)) return -5;
     }
     if (!kd) return -4;
-    uint32_t group, priv, args;
+    uint32_t group, priv, args, rsrc2;
     uint16_t props;
     memcpy(&group, kd, 4);
     memcpy(&priv, kd + 4, 4);
     memcpy(&args, kd + 8, 4);
+    memcpy(&rsrc2, kd + 52, 4);
     memcpy(&props, kd + 56, 2);
-    /* Wave32 and only the kernarg pointer in s[0:1], no dynamic stack. */
-    if (priv || group > 65536 || args > 256 || props != 0x0408u) return -6;
+    /* The user SGPR count and system ID enables independently determine
+     * where the work-group registers land. Match all 32 bits of RSRC2. */
+    const struct kernel_abi *abi = NULL;
+    for (size_t i = 0; i < sizeof(kernel_abi) / sizeof(*kernel_abi); ++i)
+        if (!strcmp(kernel_name, kernel_abi[i].name)) { abi = &kernel_abi[i]; break; }
+    if (!abi || priv != abi->priv || group != abi->group || args != abi->args ||
+        props != abi->properties || rsrc2 != abi->rsrc2) return -6;
     if (vaddr_out) *vaddr_out = va;
     if (group_seg_out) *group_seg_out = group;
     if (priv_seg_out) *priv_seg_out = priv;

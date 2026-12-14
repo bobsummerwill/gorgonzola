@@ -4,6 +4,7 @@ import http.client
 import json
 import math
 import os
+import re
 from pathlib import Path
 import socket
 import struct
@@ -24,7 +25,8 @@ def string(text):
 
 
 def fixture(path, d=64, f=64, gate=Q8, down=Q8, layers=1, draft=False,
-            vocab=("a", "b"), extra_kv=(), extra_tensors=(), **overrides):
+            vocab=("a", "b"), extra_kv=(), extra_tensors=(), arch="qwen4exp",
+            draft_index=1, tail_kv=(), markers=False, flat=False, **overrides):
     """Use sparse zero weights. Large dimensions are for schema checks only."""
     meta = {
         "block_count": layers, "embedding_length": d, "attention.head_count": 1,
@@ -35,10 +37,11 @@ def fixture(path, d=64, f=64, gate=Q8, down=Q8, layers=1, draft=False,
         "ssm.conv_kernel": 4, "ssm.state_size": 128, "ssm.group_count": 1,
         "ssm.time_step_rank": 1, **overrides,
     }
-    kv = [*extra_kv, string("general.architecture") + struct.pack("<I", 8) + string("qwen4exp"),
-          string("tokenizer.ggml.tokens") + struct.pack("<IIQ", 9, 8, len(vocab))
-          + b"".join(map(string, vocab))]
-    kv += [string("qwen4exp." + k) + struct.pack("<II", 4, v) for k, v in meta.items()]
+    kv = [*extra_kv, string("general.architecture") + struct.pack("<I", 8) + string(arch)]
+    if vocab:
+        kv += [string("tokenizer.ggml.tokens") + struct.pack("<IIQ", 9, 8, len(vocab))
+               + b"".join(map(string, vocab))]
+    kv += [string("qwen4exp." + k) + struct.pack("<II", 4, v) for k, v in meta.items()] + list(tail_kv)
     tensors, size = [], 0
 
     def add(name, *shape, kind=F32):
@@ -51,9 +54,10 @@ def fixture(path, d=64, f=64, gate=Q8, down=Q8, layers=1, draft=False,
         size = (size + 31) & ~31
 
     if draft:
-        add("blk.1.nextn.eh_proj.weight", 2 * d, d, kind=Q8)
-        add("blk.1.nextn.enorm.weight", d)
-        add("blk.1.nextn.hnorm.weight", d)
+        prefix = f"blk.{draft_index}." + ("" if flat else "nextn.")
+        add(prefix + "eh_proj.weight", 2 * d, d, kind=Q8)
+        add(prefix + "enorm.weight", d)
+        add(prefix + "hnorm.weight", d)
     else:
         add("token_embd.weight", d, len(vocab))
         add("output.weight", d, len(vocab), kind=Q5)
@@ -61,7 +65,7 @@ def fixture(path, d=64, f=64, gate=Q8, down=Q8, layers=1, draft=False,
         add("output_hc_down.weight", d * 4, 64)
         add("output_hc_up.weight", 64, d * 4)
     for i in range(layers):
-        p = f"blk.{1 if draft else i}."
+        p = f"blk.{draft_index if draft else i}."
         for part in ("attn", "ffn"):
             add(p + f"hc_{part}_norm.weight", d, 4)
             add(p + f"hc_{part}_down_inject.weight", 4 * d, 68)
@@ -93,7 +97,12 @@ def fixture(path, d=64, f=64, gate=Q8, down=Q8, layers=1, draft=False,
     with path.open("wb") as fp:
         fp.write(struct.pack("<4sIQQ", b"GGUF", 3, len(tensors), len(kv)))
         fp.write(b"".join(kv + tensors))
-        fp.truncate(((fp.tell() + 31) & ~31) + size)
+        start = (fp.tell() + 31) & ~31
+        fp.truncate(start + size)
+        if markers:
+            for i in range(len(vocab)):
+                fp.seek(start + i * d * 4)
+                fp.write(struct.pack("<f", i))
     return path
 
 
@@ -166,7 +175,83 @@ def test_metadata(tmp):
             **{"ple.ngram_size": 2, "ple.heads_per_ngram": 1, "ple.conv_kernel": 4,
                "embedding_length_per_layer_input": 64})
     assert "PLE_L=0" in run("--dry-run", path, TEST_FORBID_QUEUE="1")
-    print("[PASS] GGUF types, duplicates, special token bounds and PLE schema")
+    run("run", path, "aa", "2")
+
+    def reject(*args):
+        run("--dry-run", path, *args, status=1, TEST_FORBID_QUEUE="1")
+        run("run", path, "aa", "1", *args, status=1, TEST_FORBID_QUEUE="1")
+
+    def number(key, val):
+        return string(key) + struct.pack("<II", 4, val)
+
+    for key, val in [("block_count", 1), ("expert_count", 2), ("expert_used_count", 1),
+                     ("rope.dimension_count", 32), ("attention.head_count", 1),
+                     ("embedding_length", 64)]:
+        for where in ("extra_kv", "tail_kv"):
+            fixture(path, **{where: [number("qwen4exp." + key, val)]})
+            reject()
+    for where in ("extra_kv", "tail_kv"):
+        fixture(path, layers=4, **{where: [number("qwen4exp.block_count", 1)]})
+        reject()
+    fixture(path, layers=4, block_count=1)
+    reject()
+    for offsets, sizes, mul, other in [
+            ([0, 1000], [2], [1, 3], []), ([0], [2, 42], [1, 3], []),
+            ([0], [2], [1, 3, 5], []), ([0], [2], [1, 3], [("blk.12.ple_key.weight", 64, 256)])]:
+        fixture(path, extra_tensors=ple + other, extra_kv=[array("layers", 0),
+                array("layer_multipliers", *mul), array("head_offsets", *offsets),
+                array("head_vocab_sizes", *sizes)], **{"ple.ngram_size": 2, "ple.heads_per_ngram": 1,
+                "ple.conv_kernel": 4, "embedding_length_per_layer_input": 64})
+        reject()
+
+    def split(i):
+        return [number("split.no", i), number("split.count", 2), number("split.tensors.count", count)]
+
+    path = fixture(tmp / "part-00001-of-00002.gguf")
+    count = struct.unpack_from("<Q", path.read_bytes(), 8)[0] + 1
+    base_rope = string(rope) + struct.pack("<If", 6, 1e7)
+    fixture(path, extra_kv=split(0) + [base_rope])
+    for repeat, valid in [([], True), ([base_rope], True), ([base_rope, base_rope], False),
+                          ([number("qwen4exp.expert_used_count", 1)], False),
+                          ([string(rope) + struct.pack("<If", 6, 1.0)], False),
+                          ([string(eps) + struct.pack("<If", 6, 1e-6)], False),
+                          ([string("tokenizer.ggml.tokens") + struct.pack("<IIQ", 9, 8, 2)
+                            + string("a") + string("c")], False)]:
+        kv = split(1) + repeat
+        with (tmp / "part-00002-of-00002.gguf").open("wb") as fp:
+            fp.write(struct.pack("<4sIQQ", b"GGUF", 3, 1, len(kv)) + b"".join(kv))
+            fp.write(string("unused.weight") + struct.pack("<IQIQ", 1, 64, 0, 0))
+            fp.truncate(((fp.tell() + 31) & ~31) + 256)
+        if valid:
+            run("--dry-run", path, TEST_FORBID_QUEUE="1")
+        else:
+            reject()
+    print("[PASS] per-shard metadata, exact base inventory, token IDs and PLE cardinalities")
+
+    path = fixture(tmp / "paired.gguf")
+    draft = tmp / "draft.gguf"
+    for flat in (False, True):
+        fixture(draft, draft=True, draft_index=0, flat=flat)
+        run("--dry-run", path, "--mtp-model", draft, TEST_FORBID_QUEUE="1")
+    for bad in [dict(arch="wrongexp"), dict(draft_index=2),
+                dict(draft_index=0, extra_tensors=[("blk.0.eh_proj.weight", 128, 64)]),
+                dict(extra_tensors=[("blk.1.hc_attn_down.weight", 256, 64)]),
+                dict(extra_tensors=[("unrelated.eh_proj.weight", 128, 64)]),
+                dict(extra_tensors=[("blk.2.nextn.enorm.weight", 64)]),
+                dict(vocab=("a", "c")), {"rope.dimension_count": 0},
+                *[dict(extra_kv=[string(k) + struct.pack("<If", 6, v)])
+                  for k in (rope, eps) for v in (float("nan"), 1.0)]]:
+        fixture(draft, draft=True, **bad)
+        reject("--mtp-model", draft)
+    for key in ("tokenizer.ggml.bos_token_id", "tokenizer.ggml.eos_token_id", "qwen4exp.ple.eos_token_id"):
+        for val in (1, 2, 2**31):
+            fixture(draft, draft=True, vocab=None, extra_kv=[number(key, val)])
+            if val == 1:
+                run("--dry-run", path, "--mtp-model", draft, TEST_FORBID_QUEUE="1")
+                run("run", path, "aa", "4", "--mtp-model", draft)
+            else:
+                reject("--mtp-model", draft)
+    print("[PASS] exact draft names, compatible numerical metadata and shared vocabulary bounds")
 
 
 def test_steps(model):
@@ -275,10 +360,107 @@ def test_utf8(tmp):
     print("[PASS] UTF-8 SSE deltas, split stop strings and incomplete final character")
 
 
+def test_half_close(model):
+    for allow in ("0", "1"):
+        parent, child = socket.socketpair()
+        with parent, child, server(model, (child.fileno(),), TEST_WINDOW_FD=str(child.fileno()),
+                                   GZLA_ALLOW_HALF_CLOSE=allow) as client:
+            parent.settimeout(5)
+            for stream in (False, True):
+                client.request("POST", "/v1/completions", json.dumps(
+                    {"prompt": "aa", "max_tokens": 1, "stream": stream}))
+                assert parent.recv(1) == b"P"
+                client.sock.shutdown(socket.SHUT_WR)
+                parent.sendall(b"+")
+                if allow == "1":
+                    response = client.getresponse()
+                    data = response.read()
+                    assert response.status == 200
+                    if stream:
+                        assert data.endswith(b"data: [DONE]\n\n")
+                    else:
+                        assert json.loads(data)["choices"][0]["text"] == "a"
+                else:
+                    assert client.sock.recv(1024) == b""
+                client.close()
+            # Arrive after the framing check, while the first GPU window is held.
+            client.request("POST", "/v1/completions", json.dumps({"prompt": "aa", "max_tokens": 3}))
+            assert parent.recv(1) == b"P"
+            client.sock.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            parent.sendall(b"+")
+            response = client.getresponse()
+            assert response.status == 400 and b"pipelining" in response.read()
+            client.close()
+    print("[PASS] FIN cancellation, opt-in half-close JSON/SSE and delayed pipeline refusal")
+
+
+def test_output_bytes(tmp):
+    piece = "b" * 300 + "\x00c"
+    model = fixture(tmp / "wide.gguf", vocab=(piece.replace("\x00", "\u0100"), "a"))
+    out = run("run", model, "aa", "3")
+    assert "=== OUTPUT ===\n" + piece * 3 + "\n=== END" in out
+    with server(model) as client:
+        for stream in (False, True):
+            body = {"prompt": "aa", "stream": stream, "max_tokens": 3, "stop": ["z" * 255] * 16}
+            client.request("POST", "/v1/completions", json.dumps(body))
+            response = client.getresponse()
+            data = response.read()
+            client.close()
+            assert response.status == 200
+            if stream:
+                chunks = data.split(b"\n\n")
+                assert chunks[-2:] == [b"data: [DONE]", b""]
+                text = "".join(json.loads(event[6:])["choices"][0]["text"] for event in chunks[:-2])
+            else:
+                text = json.loads(data)["choices"][0]["text"]
+            assert text == piece * 3
+    with server(model, TEST_FORBID_SUBMIT="1") as client:
+        for stop in ("a" * 255 + "z", ["a" * 252 + "😀"], ["x"] * 16 + ["a"]):
+            client.request("POST", "/v1/completions", json.dumps(
+                {"prompt": "aa", "stream": True, "stop": stop}))
+            response = client.getresponse()
+            assert response.status == 400 and b"stop accepts" in response.read()
+            client.close()
+    print("[PASS] long tokens and embedded NUL in CLI/JSON/SSE, stop limits before prefill")
+
+
+def test_canary():
+    for mode, value in (("control", "1"), ("active", "0xffffffff"),
+                        ("inactive", "0xfffffffe"), ("empty", "0")):
+        assert "[PASS] trap-canary" in run("trap-canary", mode, TEST_CANARY=value)
+        if mode != "control":
+            assert "[FAIL] trap-canary" in run("trap-canary", mode, status=1,
+                                               TEST_CANARY=value, TEST_FALLTHROUGH="1")
+    print("[PASS] simulated trap-canary control, three EXEC masks and ignored traps")
+
+
+def test_draft_history(tmp):
+    eps = string("qwen4exp.attention.layer_norm_rms_epsilon") + struct.pack("<If", 6, 1.0)
+    base = fixture(tmp / "history.gguf", extra_kv=[eps], markers=True)
+    draft = fixture(tmp / "draft.gguf", draft=True, vocab=None)
+    run("run", base, "aa", "2", TEST_EPS="1")
+    args = ("run", base, "aaa", "13", "--mtp-model", draft, "--mtp-steps", "3")
+    out = run(*args, TEST_KV_TRACE="1", TEST_EPS="1")
+    trace = re.findall(r"\[draft\] slot=(\d+) rope=(\d+) token=(\d+) row=(-?\d+)", out)
+    observed = [tuple(map(int, line)) for line in trace]
+    # Two full accepts, one acceptance and a correction, then reuse the
+    # first rejected slot. The extra input uses target row K-1, then row K.
+    slots = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 10, 11, 12]
+    rows = [-1, -1, -1, 2, 3, -1, -1, 2, 3, -1, -1, 1, -1, -1]
+    expected = [(pos, pos + 2, int(i not in (0, 4, 8, 11)), rows[i]) for i, pos in enumerate(slots)]
+    assert observed == expected, (observed, out)
+    assert "steps=4 drafted=12 accepted=8" in out
+    run(*args, TEST_KV_TRACE="1", TEST_BAD_VERIFY="1", status=1)
+    print("[PASS] continuous draft KV slots, token/hidden/RoPE pairing, rollback and model epsilon")
+
+
 def main():
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
+        test_canary()
         test_schema(tmp)
+        test_draft_history(tmp)
+        test_output_bytes(tmp)
         test_metadata(tmp)
         small = fixture(tmp / "small.gguf")
         test_steps(small)
@@ -286,9 +468,10 @@ def main():
         assert "queue disabled" in out and "inference failed at decode step 1" in out, out
         print("[PASS] out-of-vocabulary forward_argmax result faults the queue")
         test_cancel(small)
+        test_half_close(small)
         test_utf8(tmp)
         base = fixture(tmp / "base.gguf", layers=48)
-        draft = fixture(tmp / "draft.gguf", draft=True)
+        draft = fixture(tmp / "draft.gguf", draft=True, draft_index=48)
         out = run("run", base, "a" * 1300, "8", "--mtp-model", draft, TEST_SLOW_WINDOW="1")
         assert "reducing prefill to 320" in out and "T=320 ctx_end=960" in out, out
         assert "aaaaaaaa\n=== END" in out and "[mtp] stats:" in out, out

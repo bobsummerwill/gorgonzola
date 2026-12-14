@@ -25,12 +25,26 @@ static void usage(const char *prog) {
     printf("Usage: %s <command> [args]\n", prog);
     printf("  info     Inspect /dev/kfd topology, 395/495 profile, and E810 SFP28 RDMA HCAs\n");
     printf("  bench    Run /dev/kfd AQL latency, LPDDR5X roofline, and Q4_G32 GEMV benchmarks\n");
+    printf("  trap-canary <control|active|inactive|empty> [kernel_dir]  Isolated gfx1151 trap test\n");
     printf("  verify   Run GPU full transformer layer + WMMA prefill vs CPU oracle\n");
     printf("  rdma     Inspect SFP28 RoCEv2 (libibverbs) HCAs\n");
     printf("  --dry-run   <model.gguf> [max_ctx=262144] [--mtp-model <path>]  Check tensor layouts without KFD\n");
     printf("  run         <model.gguf> <prompt|@file:path|@tok1,tok2,...> [n_predict=32] [kernel_dir=build/kernels] [max_ctx=8192] [--mtp-model <path>] [--mtp-steps <K>]\n");
     printf("  serve       <model.gguf> [port=8080] [host=127.0.0.1] [kernel_dir=build/kernels] [max_ctx=262144] [--mtp-model <path>] [--mtp-steps <K>]\n");
     printf("  mtp-inspect <mtp.gguf>  Inspect MTP speculative draft GGUF tensor inventory & schema\n");
+}
+
+static int write_token(const gzla_gguf_t *g, int32_t tok, bool preview) {
+    if (tok < 0 || (uint32_t)tok >= g->n_vocab) return -EINVAL;
+    size_t cap = (size_t)g->vocab_lens[tok] + 1;
+    char *piece = malloc(cap);
+    if (!piece) return -ENOMEM;
+    size_t len = gzla_gguf_decode_token(g, tok, piece, cap);
+    size_t shown = preview && len > 20 ? 20 : len;
+    bool ok = len != SIZE_MAX && fwrite(piece, 1, shown, stdout) == shown;
+    if (ok && shown < len) ok = fputs("...", stdout) >= 0;
+    free(piece);
+    return ok ? 0 : -EIO;
 }
 
 static int argmax_top5(const float *logits, uint32_t n, const gzla_gguf_t *g, bool print_top5) {
@@ -53,9 +67,9 @@ static int argmax_top5(const float *logits, uint32_t n, const gzla_gguf_t *g, bo
     if (print_top5) {
         printf("[qwen4] top-5 logits:");
         for (int k = 0; k < 5 && (uint32_t)k < n; k++) {
-            char piece[64];
-            gzla_gguf_decode_token(g, top_id[k], piece, sizeof(piece));
-            printf("  #%d=%d(%.3f,'%.20s')", k + 1, top_id[k], top_v[k], piece);
+            printf("  #%d=%d(%.3f,'", k + 1, top_id[k], top_v[k]);
+            if (write_token(g, top_id[k], true)) return -EIO;
+            printf("')");
         }
         printf("\n");
     }
@@ -133,16 +147,9 @@ static int cmd_run(int argc, char **argv) {
 
     if (dry_run) return gzla_qwen4_dry_run(gguf_path, mtp_path, max_ctx) != 0;
     gzla_qwen4_t model;
-    if (gzla_qwen4_load(&model, gguf_path, kdir, max_ctx) != 0) {
+    if (gzla_qwen4_load_pair(&model, gguf_path, kdir, max_ctx, mtp_path, mtp_steps) != 0) {
         fprintf(stderr, "[qwen4] failed to load %s\n", gguf_path);
         return 1;
-    }
-    if (mtp_path && mtp_path[0]) {
-        if (gzla_qwen4_mtp_load(&model, mtp_path, mtp_steps) != 0) {
-            fprintf(stderr, "[qwen4] failed to load MTP draft %s\n", mtp_path);
-            gzla_qwen4_free(&model);
-            return 1;
-        }
     }
 
     int32_t *tokens = malloc((size_t)max_ctx * sizeof(*tokens));
@@ -222,9 +229,10 @@ static int cmd_run(int argc, char **argv) {
         return 1;
     }
     printf("=== OUTPUT ===\n");
-    char piece[256];
-    gzla_gguf_decode_token(&model.gguf, next_tok, piece, sizeof(piece));
-    fputs(piece, stdout); fflush(stdout);
+    if (write_token(&model.gguf, next_tok, false) || fflush(stdout)) {
+        gzla_qwen4_free(&model);
+        return 1;
+    }
 
     double t_dec0 = now_sec();
     int gen = 1;
@@ -248,8 +256,10 @@ static int cmd_run(int argc, char **argv) {
             gzla_qwen4_free(&model);
             return 1;
         }
-        gzla_gguf_decode_token(&model.gguf, next_tok, piece, sizeof(piece));
-        fputs(piece, stdout); fflush(stdout);
+        if (write_token(&model.gguf, next_tok, false) || fflush(stdout)) {
+            gzla_qwen4_free(&model);
+            return 1;
+        }
         gen++;
     }
     double t_dec = now_sec() - t_dec0;
@@ -322,20 +332,26 @@ int main(int argc, char **argv) {
 
         if (dry_run) return gzla_qwen4_dry_run(gguf_path, mtp_path, max_ctx) != 0;
         gzla_qwen4_t model;
-        if (gzla_qwen4_load(&model, gguf_path, skdir, max_ctx) != 0) {
+        if (gzla_qwen4_load_pair(&model, gguf_path, skdir, max_ctx, mtp_path, mtp_steps) != 0) {
             fprintf(stderr, "[serve] failed to load %s\n", gguf_path);
             return 1;
-        }
-        if (mtp_path && mtp_path[0]) {
-            if (gzla_qwen4_mtp_load(&model, mtp_path, mtp_steps) != 0) {
-                fprintf(stderr, "[serve] failed to load MTP draft %s\n", mtp_path);
-                gzla_qwen4_free(&model);
-                return 1;
-            }
         }
         int rc = gzla_server_run(&model, model_id, host, port);
         gzla_qwen4_free(&model);
         return rc == 0 && !model.kfd.faulted ? 0 : 1;
+    }
+
+    if (!strcmp(cmd, "trap-canary")) {
+        if (argc < 3 || argc > 4) { usage(argv[0]); return 1; }
+        uint32_t mask;
+        if (!strcmp(argv[2], "control")) mask = 1u;
+        else if (!strcmp(argv[2], "active")) mask = UINT32_MAX;
+        else if (!strcmp(argv[2], "inactive")) mask = UINT32_MAX - 1u;
+        else if (!strcmp(argv[2], "empty")) mask = 0;
+        else { usage(argv[0]); return 1; }
+        int rc = gzla_engine_trap_canary(argc == 4 ? argv[3] : "build/kernels", mask);
+        printf("[%s] trap-canary %s\n", rc ? "FAIL" : "PASS", argv[2]);
+        return rc != 0;
     }
 
     if (strcmp(cmd, "info") == 0) {
