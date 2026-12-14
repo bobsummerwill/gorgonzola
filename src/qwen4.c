@@ -293,6 +293,10 @@ static bool validate_model_hyperparams(const gzla_qwen4_t *m) {
         for (uint32_t i = 0; i < h->ple_n_heads; ++i)
             if (!h->ple_head_vocab_sizes[i] || h->ple_head_offsets[i] >= t->ne[1] ||
                 h->ple_head_vocab_sizes[i] > t->ne[1] - h->ple_head_offsets[i]) return false;
+    } else {
+        if (m->t_ple_embd) return false;
+        for (uint32_t i = 0; i < g->n_tensors; ++i)
+            if (strstr(g->tensors[i].name, ".ple_")) return false;
     }
     if (!shape(g, "", "token_embd.weight", D, h->vocab_size, 0) ||
         !shape(g, "", "output.weight", D, h->vocab_size, 0) ||
@@ -390,7 +394,6 @@ int gzla_qwen4_load(gzla_qwen4_t *m, const char *gguf_path, const char *kernel_d
         get_kern(&m->mod_qwen4, "check_finite",        &m->k_check_finite)    != 0 ||
         get_kern(&m->mod_qwen4, "argmax_stage1",       &m->k_argmax1)         != 0 ||
         get_kern(&m->mod_qwen4, "argmax_stage2",       &m->k_argmax2)         != 0 ||
-        get_kern(&m->mod_qwen4, "moe_topk_softmax",       &m->k_moe_topk)        != 0 ||
         get_kern(&m->mod_qwen4, "moe_topk_softmax_shexp", &m->k_moe_topk_shexp)  != 0 ||
         get_kern(&m->mod_qwen4, "sh_gate_up_swiglu_q4",   &m->k_sh_gate_up)      != 0 ||
         get_kern(&m->mod_qwen4, "moe_gate_up_swiglu_q4",  &m->k_moe_gate_up)     != 0 ||
@@ -402,19 +405,13 @@ int gzla_qwen4_load(gzla_qwen4_t *m, const char *gguf_path, const char *kernel_d
         get_kern(&m->mod_qwen4, "hc_up_gate_mean_q4_k256",&m->k_hc_up_gate_mean) != 0 ||
         get_kern(&m->mod_qwen4, "hc_post_combine",        &m->k_hc_post)         != 0 ||
         get_kern(&m->mod_qwen4, "hc_post_combine_rmsnorm_4", &m->k_hc_post_norm) != 0 ||
-        get_kern(&m->mod_qwen4, "gdn_conv_silu",          &m->k_gdn_conv)        != 0 ||
-        get_kern(&m->mod_qwen4, "gdn_l2_norm",            &m->k_gdn_l2)          != 0 ||
         get_kern(&m->mod_qwen4, "gdn_conv_silu_l2",       &m->k_gdn_conv_l2)     != 0 ||
-        get_kern(&m->mod_qwen4, "gdn_beta_gate",          &m->k_gdn_bg)          != 0 ||
-        get_kern(&m->mod_qwen4, "gdn_recurrence",         &m->k_gdn_rec)         != 0 ||
         get_kern(&m->mod_qwen4, "gdn_recurrence_fused",   &m->k_gdn_rec_fused)   != 0 ||
         get_kern(&m->mod_qwen4, "gdn_gated_rmsnorm",   &m->k_gdn_norm)        != 0 ||
         get_kern(&m->mod_qwen4, "qsa_qk_norm_rope_kv", &m->k_qsa_rope)        != 0 ||
         get_kern(&m->mod_qwen4, "qsa_gqa_attn_gated",  &m->k_qsa_attn)        != 0 ||
         get_kern(&m->mod_qwen4, "ple_gate_norm",       &m->k_ple_gate)        != 0 ||
         get_kern(&m->mod_qwen4, "ple_dilated_conv_add", &m->k_ple_conv)       != 0 ||
-        get_kern(&m->mod_qwen4, "moe_gate_up_swiglu_f32",  &m->k_moe_gate_up_f32)  != 0 ||
-        get_kern(&m->mod_qwen4, "moe_down_reduce_f32",     &m->k_moe_down_red_f32) != 0 ||
         get_kern(&m->mod_qwen4, "moe_gate_up_swiglu_q8_0", &m->k_moe_gate_up_q8_0) != 0 ||
         get_kern(&m->mod_qwen4, "moe_gate_up_swiglu_q4k",  &m->k_moe_gate_up_q4k)  != 0 ||
         get_kern(&m->mod_qwen4, "moe_gate_up_swiglu_q5k",  &m->k_moe_gate_up_q5k)  != 0 ||
@@ -1268,9 +1265,8 @@ static int qwen4_forward_impl(gzla_qwen4_t *m, int32_t token_id, bool compute_lo
         if (gpu_argmax) GPU_TRY(dispatch_argmax(m, m->b_arg_out.gpu_va));
     }
     GPU_TRY(drain(m, m->b_res_hc.gpu_va, HC_D, compute_logits && !gpu_argmax));
-    if (gpu_argmax && !valid_token(m, *(volatile int32_t *)m->b_arg_out.ptr))
-        return gzla_kfd_fault(&m->kfd, -EIO);
-    m->tok_pos = pos + 1;
+    /* The argmax caller commits the position after validating the token. */
+    if (!gpu_argmax) m->tok_pos = pos + 1;
     if (compute_logits && !gpu_argmax) {
         gzla_kfd_flush_cpu_cache(m->b_logits.ptr, (size_t)m->hp.vocab_size * sizeof(float));
         *logits_out = m->b_logits.ptr;
@@ -1293,7 +1289,10 @@ const float *gzla_qwen4_forward(gzla_qwen4_t *m, int32_t token_id, bool compute_
 int32_t gzla_qwen4_forward_argmax(gzla_qwen4_t *m, int32_t token_id) {
     const float *unused;
     GPU_TRY(qwen4_forward_impl(m, token_id, true, true, &unused));
-    return *((const volatile int32_t *)m->b_arg_out.ptr);
+    int32_t tok = *(const volatile int32_t *)m->b_arg_out.ptr;
+    if (!valid_token(m, tok)) return gzla_kfd_fault(&m->kfd, -EIO);
+    ++m->tok_pos;
+    return tok;
 }
 
 static int dispatch_gemm_ex(gzla_qwen4_t *m, const gzla_gpu_weight_t *w,

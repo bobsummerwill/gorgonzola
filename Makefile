@@ -29,8 +29,9 @@ src/abi_hash.h: FORCE
 build/gorgonzola: build $(SRCS) $(HDRS) src/main.c
 	$(CC) $(CFLAGS) $(SRCS) src/main.c -o $@ $(LDFLAGS)
 
-build/test_unit: build src/arch.c src/gzla.c src/hsaco.c src/kfd.c src/rdma.c src/gguf.c src/qwen4.c src/server.c $(HDRS) tests/test_unit.c
-	$(CC) $(CFLAGS) src/arch.c src/gzla.c src/hsaco.c src/kfd.c src/rdma.c src/gguf.c src/qwen4.c src/server.c tests/test_unit.c -o $@ -Wl,--wrap=ioctl $(LDFLAGS)
+UNIT_SRCS := $(filter-out src/engine.c,$(SRCS)) tests/test_unit.c tests/test_selection.c
+build/test_unit: build $(UNIT_SRCS) $(HDRS) kernels/entry.h kernels/selection.h
+	$(CC) $(CFLAGS) $(UNIT_SRCS) -o $@ -Wl,--wrap=ioctl $(LDFLAGS)
 
 build/check_hsaco: build src/arch.c src/kfd.c src/hsaco.c $(HDRS) tools/check_hsaco.c
 	$(CC) $(CFLAGS) src/arch.c src/kfd.c src/hsaco.c tools/check_hsaco.c -o $@ $(LDFLAGS)

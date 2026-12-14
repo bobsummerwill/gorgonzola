@@ -5,21 +5,12 @@
  * GDN recurrence keeps the 2 MB state matrix in VGPRs across the entire chunk T (64x BW cut).
  * MoE experts group tokens by expert ID so each active expert weight is read ONCE per chunk.
  */
-#include "entry.h"
+#include "selection.h"
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 
 typedef half  half8  __attribute__((ext_vector_type(8)));
 typedef half  half16 __attribute__((ext_vector_type(16)));
 typedef float float8 __attribute__((ext_vector_type(8)));
-
-static __attribute__((always_inline)) float wave32_sum(float v) {
-    v += as_float(__builtin_amdgcn_ds_bpermute((int)(((__builtin_amdgcn_workitem_id_x() & 31u) ^ 16u) * 4u), as_int(v)));
-    v += as_float(__builtin_amdgcn_ds_bpermute((int)(((__builtin_amdgcn_workitem_id_x() & 31u) ^  8u) * 4u), as_int(v)));
-    v += as_float(__builtin_amdgcn_ds_bpermute((int)(((__builtin_amdgcn_workitem_id_x() & 31u) ^  4u) * 4u), as_int(v)));
-    v += as_float(__builtin_amdgcn_ds_bpermute((int)(((__builtin_amdgcn_workitem_id_x() & 31u) ^  2u) * 4u), as_int(v)));
-    v += as_float(__builtin_amdgcn_ds_bpermute((int)(((__builtin_amdgcn_workitem_id_x() & 31u) ^  1u) * 4u), as_int(v)));
-    return v;
-}
 
 static __attribute__((always_inline)) float wave16_sum(float v) {
     unsigned int lane = __builtin_amdgcn_workitem_id_x() & 31u;
@@ -28,10 +19,6 @@ static __attribute__((always_inline)) float wave16_sum(float v) {
     v += as_float(__builtin_amdgcn_ds_bpermute((int)((lane ^ 2u) * 4u), as_int(v)));
     v += as_float(__builtin_amdgcn_ds_bpermute((int)((lane ^ 1u) * 4u), as_int(v)));
     return v;
-}
-
-static __attribute__((always_inline)) float fast_exp(float x) {
-    return __builtin_amdgcn_exp2f(x * 1.4426950408889634f);
 }
 
 static __attribute__((always_inline)) float fast_sigmoid(float x) {
@@ -1261,74 +1248,9 @@ GZLA_KERNEL void moe_topk_softmax_shexp_batch(global const float *restrict route
     float sh_logit = checked_f32(wave32_sum(d), fault);
     if (lane == 0u) sh_gate_out[t] = fast_sigmoid(sh_logit);
 
-    global const float *rl = router_logits + (unsigned long)t * n_expert;
-    float v[16];
-    float lmax = -__FLT_MAX__;
-    #pragma unroll
-    for (unsigned int j = 0; j < 16u; j++) {
-        unsigned int idx = lane + j * 32u;
-        v[j] = (idx < n_expert) ? checked_f32(rl[idx], fault) : -__FLT_MAX__;
-        if (v[j] > lmax) lmax = v[j];
-    }
-    /* wave32 max */
-    float m = lmax;
-    m = fmax(m, as_float(__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), as_int(m))));
-    m = fmax(m, as_float(__builtin_amdgcn_ds_bpermute((int)((lane ^  8u) * 4u), as_int(m))));
-    m = fmax(m, as_float(__builtin_amdgcn_ds_bpermute((int)((lane ^  4u) * 4u), as_int(m))));
-    m = fmax(m, as_float(__builtin_amdgcn_ds_bpermute((int)((lane ^  2u) * 4u), as_int(m))));
-    m = fmax(m, as_float(__builtin_amdgcn_ds_bpermute((int)((lane ^  1u) * 4u), as_int(m))));
-
-    float lsum = 0.0f;
-    #pragma unroll
-    for (unsigned int j = 0; j < 16u; j++) {
-        v[j] = ((lane + j * 32u) < n_expert) ? fast_exp(v[j] - m) : 0.0f;
-        lsum += v[j];
-    }
-    float inv_sum = 1.0f / wave32_sum(lsum);
-    #pragma unroll
-    for (unsigned int j = 0; j < 16u; j++) {
-        float prob = v[j] * inv_sum;
-        v[j] = lane + j * 32u < n_expert ? checked_f32(prob, fault) : -2.0f;
-    }
-
-    global unsigned int *eid_t = exp_ids + (unsigned long)t * top_k;
-    global float        *ew_t  = exp_w   + (unsigned long)t * top_k;
-    float top_sum = 0.0f;
-    for (unsigned int k = 0; k < top_k; k++) {
-        float lb = -1.0f;
-        unsigned int lj = 0u;
-        #pragma unroll
-        for (unsigned int j = 0; j < 16u; j++) {
-            if (v[j] > lb) { lb = v[j]; lj = j; }
-        }
-        float gb = lb;
-        gb = fmax(gb, as_float(__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), as_int(gb))));
-        gb = fmax(gb, as_float(__builtin_amdgcn_ds_bpermute((int)((lane ^  8u) * 4u), as_int(gb))));
-        gb = fmax(gb, as_float(__builtin_amdgcn_ds_bpermute((int)((lane ^  4u) * 4u), as_int(gb))));
-        gb = fmax(gb, as_float(__builtin_amdgcn_ds_bpermute((int)((lane ^  2u) * 4u), as_int(gb))));
-        gb = fmax(gb, as_float(__builtin_amdgcn_ds_bpermute((int)((lane ^  1u) * 4u), as_int(gb))));
-        unsigned int mask = (unsigned int)__builtin_amdgcn_ballot_w32(lb == gb);
-        unsigned int win_lane = (unsigned int)__builtin_ctz(mask);
-        unsigned int li = lane + lj * 32u;
-        unsigned int win_id = (unsigned int)__builtin_amdgcn_ds_bpermute((int)(win_lane * 4u), (int)li);
-        if (lane == 0u) {
-            eid_t[k] = win_id;
-            ew_t[k]  = gb;
-        }
-        top_sum += gb;
-        if (lane == win_lane) {
-            #pragma unroll
-            for (unsigned int j = 0; j < 16u; j++) {
-                if (j == lj) v[j] = -1.0f;
-            }
-        }
-    }
-    if (lane == 0u) {
-        float inv_top = (top_sum > 0.0f) ? (1.0f / top_sum) : 1.0f;
-        for (unsigned int k = 0; k < top_k; k++) {
-            ew_t[k] *= inv_top;
-        }
-    }
+    router_topk(router_logits + (unsigned long)t * n_expert,
+                exp_ids + (unsigned long)t * top_k, exp_w + (unsigned long)t * top_k,
+                n_expert, top_k, fault);
 }
 
 /* Group T*8 routed slots by expert ID (1 WG x 256 threads -> runs in ~2 us) */

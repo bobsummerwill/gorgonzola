@@ -1,4 +1,5 @@
 """Offline GGUF, AQL and HTTP tests. The mock executable never opens KFD."""
+from contextlib import contextmanager
 import http.client
 import json
 import math
@@ -18,10 +19,12 @@ BLOCK = {F32: (1, 4), Q4: (32, 18), Q5: (32, 22), Q5_1: (32, 24),
 
 
 def string(text):
-    return struct.pack("<Q", len(text)) + text.encode("ascii")
+    data = text.encode("utf-8")
+    return struct.pack("<Q", len(data)) + data
 
 
-def fixture(path, d=64, f=64, gate=Q8, down=Q8, layers=1, draft=False, **overrides):
+def fixture(path, d=64, f=64, gate=Q8, down=Q8, layers=1, draft=False,
+            vocab=("a", "b"), extra_kv=(), extra_tensors=(), **overrides):
     """Use sparse zero weights. Large dimensions are for schema checks only."""
     meta = {
         "block_count": layers, "embedding_length": d, "attention.head_count": 1,
@@ -32,8 +35,9 @@ def fixture(path, d=64, f=64, gate=Q8, down=Q8, layers=1, draft=False, **overrid
         "ssm.conv_kernel": 4, "ssm.state_size": 128, "ssm.group_count": 1,
         "ssm.time_step_rank": 1, **overrides,
     }
-    kv = [string("general.architecture") + struct.pack("<I", 8) + string("qwen4exp"),
-          string("tokenizer.ggml.tokens") + struct.pack("<IIQ", 9, 8, 2) + string("a") + string("b")]
+    kv = [*extra_kv, string("general.architecture") + struct.pack("<I", 8) + string("qwen4exp"),
+          string("tokenizer.ggml.tokens") + struct.pack("<IIQ", 9, 8, len(vocab))
+          + b"".join(map(string, vocab))]
     kv += [string("qwen4exp." + k) + struct.pack("<II", 4, v) for k, v in meta.items()]
     tensors, size = [], 0
 
@@ -51,8 +55,8 @@ def fixture(path, d=64, f=64, gate=Q8, down=Q8, layers=1, draft=False, **overrid
         add("blk.1.nextn.enorm.weight", d)
         add("blk.1.nextn.hnorm.weight", d)
     else:
-        add("token_embd.weight", d, 2)
-        add("output.weight", d, 2, kind=Q5)
+        add("token_embd.weight", d, len(vocab))
+        add("output.weight", d, len(vocab), kind=Q5)
         add("output_hc_norm.weight", d, 4)
         add("output_hc_down.weight", d * 4, 64)
         add("output_hc_up.weight", 64, d * 4)
@@ -84,6 +88,8 @@ def fixture(path, d=64, f=64, gate=Q8, down=Q8, layers=1, draft=False, **overrid
         add(p + "ffn_down_shexp.weight", f, d)
         add(p + "ffn_down_exps.weight", f, d, 2, kind=down)
 
+    for tensor in extra_tensors:
+        add(*tensor)
     with path.open("wb") as fp:
         fp.write(struct.pack("<4sIQQ", b"GGUF", 3, len(tensors), len(kv)))
         fp.write(b"".join(kv + tensors))
@@ -95,7 +101,7 @@ def run(*args, status=0, **env):
     proc = subprocess.run([EXE, *args], env=ENV | env, text=True, timeout=30,
                           capture_output=True)
     output = proc.stderr + proc.stdout
-    assert proc.returncode == status and "Sanitizer" not in output, output
+    assert proc.returncode == status and "Sanitizer" not in output and "runtime error:" not in output, output
     return output
 
 
@@ -119,12 +125,67 @@ def test_schema(tmp):
     print("[PASS] dry-run tensor layouts, hyperparameters and MTP pairing")
 
 
-def test_server(model):
+def test_metadata(tmp):
+    path = tmp / "meta.gguf"
+
+    def check(*kv, valid=False):
+        fixture(path, extra_kv=kv)
+        out = run("--dry-run", path, status=int(not valid), TEST_FORBID_QUEUE="1")
+        assert ("compatible" if valid else "cannot parse GGUF") in out, out
+
+    def array(key, *values):
+        return string("qwen4exp.ple." + key) + struct.pack("<IIQ" + "I" * len(values), 9, 4,
+                                                         len(values), *values)
+
+    rope = "qwen4exp.rope.freq_base"
+    eps = "qwen4exp.attention.layer_norm_rms_epsilon"
+    for key in ("general.architecture", rope, eps, "tokenizer.ggml.tokens", "qwen4exp.ple.layers",
+                "qwen4exp.ple.layer_multipliers", "qwen4exp.ple.head_offsets", "qwen4exp.ple.head_vocab_sizes"):
+        check(string(key) + struct.pack("<II", 4, 1))
+    check(string(rope) + struct.pack("<I", 8) + string("bad"))
+    check(array("layers"))
+    check(array("layers", 0, 1))
+    check(string("general.architecture") + struct.pack("<I", 8) + string("qwen4exp"))
+    for key in (rope, eps):
+        good = string(key) + struct.pack("<If", 6, 1.0)
+        check(good, valid=True)
+        check(good, good)
+    check(array("layers", 0), array("layers", 0))
+    for key in ("tokenizer.ggml.bos_token_id", "tokenizer.ggml.eos_token_id", "qwen4exp.ple.eos_token_id"):
+        for value in (1, 2, 2**31, 2**32 - 1):
+            check(string(key) + struct.pack("<II", 4, value), valid=value == 1)
+
+    ple = [("per_layer_token_embd.weight", 64, 2), ("blk.0.ple_key.weight", 64, 256),
+           ("blk.0.ple_value.weight", 64, 64), ("blk.0.ple_conv1d.weight", 4, 256)]
+    ple.extend((f"blk.0.ple_norm_{part}.weight", 64, 4) for part in ("key", "query", "conv"))
+    for tensor in ple[:2]:
+        fixture(path, extra_tensors=[tensor])
+        assert "refused base" in run("--dry-run", path, status=1, TEST_FORBID_QUEUE="1")
+    fixture(path, extra_tensors=ple, extra_kv=[array("layers", 0), array("layer_multipliers", 1, 3),
+            array("head_offsets", 0), array("head_vocab_sizes", 2)],
+            **{"ple.ngram_size": 2, "ple.heads_per_ngram": 1, "ple.conv_kernel": 4,
+               "embedding_length_per_layer_input": 64})
+    assert "PLE_L=0" in run("--dry-run", path, TEST_FORBID_QUEUE="1")
+    print("[PASS] GGUF types, duplicates, special token bounds and PLE schema")
+
+
+def test_steps(model):
+    for val in ("", "0", "-1", "9", "abc", "2x", " 2", "4294967297"):
+        for args, env in [(("--mtp-steps", val), {}), (("--mtp-steps=" + val,), {}),
+                          ((), {"GZLA_MTP_STEPS": val})]:
+            out = run("--dry-run", model, *args, status=1, TEST_FORBID_QUEUE="1", **env)
+            assert "Invalid MTP steps" in out, out
+    run("--dry-run", model, "--mtp-steps=8", GZLA_MTP_STEPS="1", TEST_FORBID_QUEUE="1")
+    print("[PASS] strict CLI and environment MTP step bounds")
+
+
+@contextmanager
+def server(model, pass_fds=(), error=None, **env):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     with subprocess.Popen([EXE, "serve", model, str(port), "127.0.0.1", "build/kernels", "2048"],
-                          env=ENV | {"TEST_FAIL_DECODE": "1"}, stdout=subprocess.PIPE,
+                          env=ENV | env, pass_fds=pass_fds, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, text=True) as proc:
         try:
             for _ in range(500):
@@ -138,36 +199,94 @@ def test_server(model):
                     time.sleep(0.01)
             else:
                 raise AssertionError("mock server startup timed out")
-            for path, data, expected in [
-                    ("/v1/chat/completions", {"messages": [{"role": "u"}] * 6000}, "oversized messages"),
-                    ("/tokenize", {"content": "a" * (5 << 20)}, "token limit exceeded"),
-                    ("/v1/completions", {"prompt": "a" * 2049}, "prompt exceeds max_ctx")]:
-                client.request("POST", path, json.dumps(data))
-                response = client.getresponse()
-                message = json.loads(response.read())["error"]["message"]
-                assert response.status == 400 and expected in message, message
-                client.close()
-            print("[PASS] HTTP 400 for oversized ChatML, tokenize and completion inputs")
-            client.request("POST", "/v1/completions", json.dumps(
-                {"prompt": "aa", "max_tokens": 3, "stream": True}))
-            client.sock.shutdown(socket.SHUT_WR)  # Still waiting for the reply.
-            response = client.getresponse()
-            body = response.read().decode()
+            yield client
             client.close()
-            assert response.status == 200 and '"text":"a"' in body, body
-            assert body.count('data: {"error":') == 1 and "[DONE]" not in body, body
+            if not error:
+                proc.terminate()
             log, _ = proc.communicate(timeout=5)
-            assert proc.returncode == 1 and "nonfinite GPU result" in log and "Sanitizer" not in log, log
+            assert proc.returncode == int(bool(error)) and (not error or error in log), log
+            assert "Sanitizer" not in log and "runtime error:" not in log, log
         finally:
             if proc.poll() is None:
                 proc.kill()
+
+
+def test_server(model):
+    with server(model, error="nonfinite GPU result", TEST_FAIL_DECODE="1") as client:
+        for path, data, expected in [
+                ("/v1/chat/completions", {"messages": [{"role": "u"}] * 6000}, "oversized messages"),
+                ("/tokenize", {"content": "a" * (5 << 20)}, "token limit exceeded"),
+                ("/v1/completions", {"prompt": "a" * 2049}, "prompt exceeds max_ctx")]:
+            client.request("POST", path, json.dumps(data))
+            response = client.getresponse()
+            message = json.loads(response.read())["error"]["message"]
+            assert response.status == 400 and expected in message, message
+            client.close()
+        print("[PASS] HTTP 400 for oversized ChatML, tokenize and completion inputs")
+        client.request("POST", "/v1/completions", json.dumps(
+            {"prompt": "aa", "max_tokens": 3, "stream": True}))
+        response = client.getresponse()
+        body = response.read().decode()
+        client.close()
+        assert response.status == 200 and '"text":"a"' in body, body
+        assert body.count('data: {"error":') == 1 and "[DONE]" not in body, body
     print("[PASS] HTTP streaming fault, one error event, no DONE, exit 1")
+
+
+def test_cancel(model):
+    parent, child = socket.socketpair()
+    with parent, child, server(model, (child.fileno(),), TEST_WINDOW_FD=str(child.fileno())) as client:
+        parent.settimeout(5)
+        for prompt, phase in (("a" * 1300, b"P"), ("aa", b"D")):
+            client.request("POST", "/v1/completions", json.dumps({"prompt": prompt, "max_tokens": 64}))
+            assert parent.recv(1) == b"P"
+            if phase == b"D":
+                parent.sendall(b"+")
+                assert parent.recv(1) == b"D"
+            client.close()  # A clean FIN while the server is inside the mock dispatch.
+            parent.sendall(b"+")
+            # Any further prefill or decode would block waiting for another ack.
+            client.request("GET", "/health")
+            response = client.getresponse()
+            assert response.status == 200 and json.loads(response.read())["status"] == "ok"
+            client.close()
+    print("[PASS] clean TCP close cancels prefill and non-streaming decode")
+
+
+def test_utf8(tmp):
+    # GPT-2 byte encoding of x, a four-byte emoji, a three-byte CJK character and END.
+    vocab = ("x\u00f0", "\u0141", "\u013a", "\u0122\u00e4", "\u00bd", "\u0142", "E", "N", "D", "a")
+    model = fixture(tmp / "utf8.gguf", vocab=vocab)
+    with server(model, TEST_SEQUENCE="1") as client:
+        for limit, stop, expected, finish in [
+                (9, None, "x😀你END", "length"), (9, "END", "x😀你", "stop"),
+                (9, "你", "x😀", "stop"), (8, "END", "x😀你EN", "length"),
+                (3, None, "x\ufffd", "length")]:
+            body = {"prompt": "aa", "stream": True, "max_tokens": limit, "stop": stop}
+            client.request("POST", "/v1/completions", json.dumps(body))
+            response = client.getresponse()
+            events = response.read().split(b"\n\n")
+            client.close()
+            assert response.status == 200 and events[-2:] == [b"data: [DONE]", b""], events
+            choices = [json.loads(event.removeprefix(b"data: ").decode("utf-8"))["choices"][0]
+                       for event in events[:-2]]
+            assert "".join(c["text"] for c in choices) == expected, events
+            assert choices[-1]["finish_reason"] == finish, events
+    print("[PASS] UTF-8 SSE deltas, split stop strings and incomplete final character")
 
 
 def main():
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
         test_schema(tmp)
+        test_metadata(tmp)
+        small = fixture(tmp / "small.gguf")
+        test_steps(small)
+        out = run("run", small, "aa", "2", status=1, TEST_BAD_ARGMAX="1")
+        assert "queue disabled" in out and "inference failed at decode step 1" in out, out
+        print("[PASS] out-of-vocabulary forward_argmax result faults the queue")
+        test_cancel(small)
+        test_utf8(tmp)
         base = fixture(tmp / "base.gguf", layers=48)
         draft = fixture(tmp / "draft.gguf", draft=True)
         out = run("run", base, "a" * 1300, "8", "--mtp-model", draft, TEST_SLOW_WINDOW="1")

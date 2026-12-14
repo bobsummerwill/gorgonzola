@@ -137,6 +137,13 @@ static bool key_eq(const char *k, uint64_t kl, const char *lit) {
     return kl == ll && memcmp(k, lit, ll) == 0;
 }
 
+typedef struct { uint64_t start, end; } tensor_interval_t;
+
+static int compare_offsets(const void *lhs, const void *rhs) {
+    const tensor_interval_t *a = lhs, *b = rhs;
+    return (a->start > b->start) - (a->start < b->start);
+}
+
 static int read_tensors(gzla_gguf_t *g, cursor_t *c, uint64_t count) {
     uint32_t align = g->alignment;
     if (align < 4 || (align & (align - 1)) || count > UINT32_MAX - g->n_tensors ||
@@ -181,101 +188,44 @@ static int read_tensors(gzla_gguf_t *g, cursor_t *c, uint64_t count) {
         if (t->offset > c->size - start || t->nbytes > c->size - start - t->offset) return -1;
         t->data = c->base + start + t->offset;
     }
+    /* Offsets are shard-relative. Preserve the file order of g->tensors. */
+    tensor_interval_t *iv = calloc(count, sizeof(*iv));
+    if (!iv) return -1;
+    for (uint32_t i = first; i < end; ++i) {
+        const gzla_gguf_tensor_t *t = &all[i];
+        iv[i - first] = (tensor_interval_t){t->offset, t->offset + t->nbytes};
+    }
+    qsort(iv, count, sizeof(*iv), compare_offsets);
+    for (uint64_t i = 1; i < count; ++i) {
+        if (iv[i].start < iv[i - 1].end) {
+            fprintf(stderr, "[gguf] overlapping tensor data intervals\n");
+            free(iv);
+            return -1;
+        }
+    }
+    free(iv);
     return 0;
 }
 
-static int load_extra_shard(gzla_gguf_t *g, const char *shard_path) {
-    if (g->n_shards >= GZLA_GGUF_MAX_SHARDS) {
-        fprintf(stderr, "[gguf] too many shards (>%d)\n", GZLA_GGUF_MAX_SHARDS);
-        return -1;
-    }
-    int fd = open(shard_path, O_RDONLY);
-    if (fd < 0) { perror("open gguf shard"); return -1; }
-    struct stat st;
-    if (fstat(fd, &st) < 0) { perror("fstat gguf shard"); close(fd); return -1; }
-    size_t msz = (size_t)st.st_size;
-    void *mbase = mmap(NULL, msz, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (mbase == MAP_FAILED) { perror("mmap gguf shard"); close(fd); return -1; }
-
-    uint32_t si = g->n_shards++;
-    g->shard_fds[si]   = fd;
-    g->shard_bases[si] = mbase;
-    g->shard_sizes[si] = msz;
-
-    cursor_t c = { (const uint8_t *)mbase, msz, 0 };
-    uint32_t magic = 0, ver = 0;
-    uint64_t n_tensors = 0, n_kv = 0;
-    if (!rd_u32(&c, &magic) || magic != GGUF_MAGIC ||
-        !rd_u32(&c, &ver) || ver < 2 || ver > 3 ||
-        !rd_u64(&c, &n_tensors) || !rd_u64(&c, &n_kv)) {
-        fprintf(stderr, "[gguf] invalid shard header: %s\n", shard_path);
-        return -1;
-    }
-    if (ver != ((const uint32_t *)g->map_base)[1]) return -1;
-    unsigned split_fields = 0;
-    for (uint64_t i = 0; i < n_kv; i++) {
-        const char *k; uint64_t kl, iv; uint32_t vt;
-        if (!rd_str_view(&c, &k, &kl) || !rd_u32(&c, &vt)) return -1;
-        if (key_eq(k, kl, "general.alignment")) {
-            if (!rd_int_any(&c, vt, &iv) || iv != g->alignment) return -1;
-        } else if (key_eq(k, kl, "general.architecture")) {
-            const char *arch; uint64_t n;
-            if (vt != GGUF_TYPE_STRING || !rd_str_view(&c, &arch, &n) || !key_eq(arch, n, g->hp.arch)) return -1;
-        } else if (key_eq(k, kl, "split.no")) {
-            if (!rd_int_any(&c, vt, &iv) || iv != si || (split_fields & 1)) return -1;
-            split_fields |= 1;
-        } else if (key_eq(k, kl, "split.count")) {
-            if (!rd_int_any(&c, vt, &iv) || iv != g->split_count || (split_fields & 2)) return -1;
-            split_fields |= 2;
-        } else if (key_eq(k, kl, "split.tensors.count")) {
-            if (!rd_int_any(&c, vt, &iv) || iv != g->split_tensors_count || (split_fields & 4)) return -1;
-            split_fields |= 4;
-        } else if (!skip_val(&c, vt)) return -1;
-    }
-    if (split_fields != 7 || n_tensors > g->split_tensors_count - g->n_tensors) return -1;
-    return read_tensors(g, &c, n_tensors);
+static bool rd_ple_array(cursor_t *c, uint32_t vt, uint64_t *dst, size_t cap, uint64_t *count) {
+    uint32_t at;
+    if (*count || vt != GGUF_TYPE_ARRAY || !rd_u32(c, &at) || !rd_u64(c, count) ||
+        !*count || *count > cap) return false;
+    for (uint64_t j = 0; j < *count; ++j)
+        if (!rd_int_any(c, at, &dst[j])) return false;
+    return true;
 }
 
-static int gguf_open_impl(const char *path, gzla_gguf_t *g) {
-    memset(g, 0, sizeof(*g));
-    g->fd = -1;
-    for (int i = 0; i < GZLA_GGUF_MAX_SHARDS; i++) g->shard_fds[i] = -1;
-    g->alignment = 32;
+static int read_metadata(gzla_gguf_t *g, cursor_t *input, uint64_t n_kv) {
+    cursor_t c = *input;
     g->hp.ple_layer = -1;
     g->hp.bos_token_id = -1;
     g->hp.eos_token_id = -1;
     g->hp.rms_norm_eps = 1e-6f;
     g->hp.rope_freq_base = 10000000.0f;
 
-    g->fd = open(path, O_RDONLY);
-    if (g->fd < 0) { perror("open gguf"); return -1; }
-    struct stat st;
-    if (fstat(g->fd, &st) < 0) { perror("fstat gguf"); gzla_gguf_close(g); return -1; }
-    g->map_size = (size_t)st.st_size;
-    g->map_base = mmap(NULL, g->map_size, PROT_READ, MAP_PRIVATE, g->fd, 0);
-    if (g->map_base == MAP_FAILED) {
-        perror("mmap gguf");
-        g->map_base = NULL;
-        gzla_gguf_close(g);
-        return -1;
-    }
-    g->n_shards = 1;
-    g->shard_fds[0] = g->fd;
-    g->shard_bases[0] = g->map_base;
-    g->shard_sizes[0] = g->map_size;
-
-    cursor_t c = { (const uint8_t *)g->map_base, g->map_size, 0 };
-    uint32_t magic = 0, ver = 0;
-    uint64_t n_tensors = 0, n_kv = 0;
-    if (!rd_u32(&c, &magic) || magic != GGUF_MAGIC ||
-        !rd_u32(&c, &ver) || ver < 2 || ver > 3 ||
-        !rd_u64(&c, &n_tensors) || !rd_u64(&c, &n_kv)) {
-        fprintf(stderr, "[gguf] invalid header\n");
-        gzla_gguf_close(g);
-        return -1;
-    }
-
     unsigned split_fields = 0;
+    bool seen_align = false, seen_rope = false, seen_eps = false, seen_ple_eos = false;
     uint64_t ple_offsets = 0, ple_sizes = 0, ple_multipliers = 0;
     gzla_qwen4_hparams_t *hp = &g->hp;
     for (uint64_t i = 0; i < n_kv; i++) {
@@ -283,14 +233,14 @@ static int gguf_open_impl(const char *path, gzla_gguf_t *g) {
         if (!rd_str_view(&c, &k, &kl) || !rd_u32(&c, &vt)) { return -1; }
 
         uint64_t iv = 0;
-        if (key_eq(k, kl, "general.architecture") && vt == GGUF_TYPE_STRING) {
+        if (key_eq(k, kl, "general.architecture")) {
             const char *s; uint64_t sl;
-            if (!rd_str_view(&c, &s, &sl) || sl > UINT32_MAX) { return -1; }
-            if (sl >= sizeof(hp->arch) || memchr(s, 0, sl)) return -1;
-            size_t cp = sl < sizeof(hp->arch) - 1 ? (size_t)sl : sizeof(hp->arch) - 1;
-            memcpy(hp->arch, s, cp); hp->arch[cp] = '\0';
+            if (hp->arch[0] || vt != GGUF_TYPE_STRING || !rd_str_view(&c, &s, &sl) ||
+                !sl || sl >= sizeof(hp->arch) || memchr(s, 0, sl)) return -1;
+            memcpy(hp->arch, s, sl);
         } else if (key_eq(k, kl, "general.alignment")) {
-            if (!rd_int_any(&c, vt, &iv) || iv > UINT32_MAX) { return -1; }
+            if (seen_align || !rd_int_any(&c, vt, &iv) || iv > UINT32_MAX) return -1;
+            seen_align = true;
             g->alignment = (uint32_t)iv;
         } else if (key_eq(k, kl, "split.no")) {
             if (!rd_int_any(&c, vt, &iv) || iv > UINT32_MAX) { return -1; }
@@ -325,10 +275,12 @@ static int gguf_open_impl(const char *path, gzla_gguf_t *g) {
         } else if (key_eq(k, kl, "qwen4exp.rope.dimension_count")) {
             if (!rd_int_any(&c, vt, &iv) || iv > UINT32_MAX) return -1;
             hp->n_rot = (uint32_t)iv;
-        } else if (key_eq(k, kl, "qwen4exp.rope.freq_base") && vt == GGUF_TYPE_FLOAT32) {
-            if (!rd_f32(&c, &hp->rope_freq_base)) return -1;
-        } else if (key_eq(k, kl, "qwen4exp.attention.layer_norm_rms_epsilon") && vt == GGUF_TYPE_FLOAT32) {
-            if (!rd_f32(&c, &hp->rms_norm_eps)) return -1;
+        } else if (key_eq(k, kl, "qwen4exp.rope.freq_base")) {
+            if (seen_rope || vt != GGUF_TYPE_FLOAT32 || !rd_f32(&c, &hp->rope_freq_base)) return -1;
+            seen_rope = true;
+        } else if (key_eq(k, kl, "qwen4exp.attention.layer_norm_rms_epsilon")) {
+            if (seen_eps || vt != GGUF_TYPE_FLOAT32 || !rd_f32(&c, &hp->rms_norm_eps)) return -1;
+            seen_eps = true;
         } else if (key_eq(k, kl, "qwen4exp.expert_count")) {
             if (!rd_int_any(&c, vt, &iv) || iv > UINT32_MAX) return -1;
             hp->n_expert = (uint32_t)iv;
@@ -375,56 +327,33 @@ static int gguf_open_impl(const char *path, gzla_gguf_t *g) {
             if (!rd_int_any(&c, vt, &iv) || iv > UINT32_MAX) return -1;
             hp->ple_conv_kernel = (uint32_t)iv;
         } else if (key_eq(k, kl, "qwen4exp.ple.eos_token_id")) {
-            if (!rd_int_any(&c, vt, &iv) || iv > UINT32_MAX) return -1;
+            if (seen_ple_eos || !rd_int_any(&c, vt, &iv) || iv > INT32_MAX) return -1;
+            seen_ple_eos = true;
             hp->ple_eos_token_id = (int32_t)iv;
         } else if (key_eq(k, kl, "qwen4exp.embedding_length_per_layer_input")) {
             if (!rd_int_any(&c, vt, &iv) || iv > UINT32_MAX) return -1;
             hp->ple_head_dim = (uint32_t)iv;
         } else if (key_eq(k, kl, "tokenizer.ggml.bos_token_id")) {
-            if (!rd_int_any(&c, vt, &iv) || iv > UINT32_MAX) return -1;
+            if (hp->bos_token_id >= 0 || !rd_int_any(&c, vt, &iv) || iv > INT32_MAX) return -1;
             hp->bos_token_id = (int32_t)iv;
         } else if (key_eq(k, kl, "tokenizer.ggml.eos_token_id")) {
-            if (!rd_int_any(&c, vt, &iv) || iv > UINT32_MAX) return -1;
+            if (hp->eos_token_id >= 0 || !rd_int_any(&c, vt, &iv) || iv > INT32_MAX) return -1;
             hp->eos_token_id = (int32_t)iv;
-        } else if (key_eq(k, kl, "qwen4exp.ple.layers") && vt == GGUF_TYPE_ARRAY) {
+        } else if (key_eq(k, kl, "qwen4exp.ple.layers")) {
             uint32_t at; uint64_t an;
-            if (!rd_u32(&c, &at) || !rd_u64(&c, &an)) return -1;
-            if (an > 1) return -1;
-            for (uint64_t j = 0; j < an; j++) {
-                if (!rd_int_any(&c, at, &iv)) return -1;
-                if (iv > INT32_MAX) return -1;
-                if (j == 0) hp->ple_layer = (int32_t)iv;
-            }
-        } else if (key_eq(k, kl, "qwen4exp.ple.layer_multipliers") && vt == GGUF_TYPE_ARRAY) {
+            if (hp->ple_layer >= 0 || vt != GGUF_TYPE_ARRAY || !rd_u32(&c, &at) ||
+                !rd_u64(&c, &an) || an != 1 || !rd_int_any(&c, at, &iv) || iv > INT32_MAX) return -1;
+            hp->ple_layer = (int32_t)iv;
+        } else if (key_eq(k, kl, "qwen4exp.ple.layer_multipliers")) {
+            if (!rd_ple_array(&c, vt, hp->ple_multipliers, 8, &ple_multipliers)) return -1;
+        } else if (key_eq(k, kl, "qwen4exp.ple.head_offsets")) {
+            if (!rd_ple_array(&c, vt, hp->ple_head_offsets, 32, &ple_offsets)) return -1;
+        } else if (key_eq(k, kl, "qwen4exp.ple.head_vocab_sizes")) {
+            if (!rd_ple_array(&c, vt, hp->ple_head_vocab_sizes, 32, &ple_sizes)) return -1;
+        } else if (key_eq(k, kl, "tokenizer.ggml.tokens")) {
             uint32_t at; uint64_t an;
-            if (!rd_u32(&c, &at) || !rd_u64(&c, &an)) return -1;
-            if (an > 8 || ple_multipliers) return -1;
-            ple_multipliers = an;
-            for (uint64_t j = 0; j < an; j++) {
-                if (!rd_int_any(&c, at, &iv)) return -1;
-                hp->ple_multipliers[j] = iv;
-            }
-        } else if (key_eq(k, kl, "qwen4exp.ple.head_offsets") && vt == GGUF_TYPE_ARRAY) {
-            uint32_t at; uint64_t an;
-            if (!rd_u32(&c, &at) || !rd_u64(&c, &an)) return -1;
-            if (an > 32 || ple_offsets) return -1;
-            ple_offsets = an;
-            for (uint64_t j = 0; j < an; j++) {
-                if (!rd_int_any(&c, at, &iv)) return -1;
-                hp->ple_head_offsets[j] = iv;
-            }
-        } else if (key_eq(k, kl, "qwen4exp.ple.head_vocab_sizes") && vt == GGUF_TYPE_ARRAY) {
-            uint32_t at; uint64_t an;
-            if (!rd_u32(&c, &at) || !rd_u64(&c, &an)) return -1;
-            if (an > 32 || ple_sizes) return -1;
-            ple_sizes = an;
-            for (uint64_t j = 0; j < an; j++) {
-                if (!rd_int_any(&c, at, &iv)) return -1;
-                hp->ple_head_vocab_sizes[j] = iv;
-            }
-        } else if (key_eq(k, kl, "tokenizer.ggml.tokens") && vt == GGUF_TYPE_ARRAY) {
-            uint32_t at; uint64_t an;
-            if (!rd_u32(&c, &at) || !rd_u64(&c, &an) || at != GGUF_TYPE_STRING) return -1;
+            if (vt != GGUF_TYPE_ARRAY || !rd_u32(&c, &at) || !rd_u64(&c, &an) ||
+                at != GGUF_TYPE_STRING) return -1;
             if (!an || an > (1u << 24) || an > (c.size - c.pos) / 8 || g->n_vocab) return -1;
             g->n_vocab = (uint32_t)an;
             hp->vocab_size = (uint32_t)an;
@@ -442,15 +371,100 @@ static int gguf_open_impl(const char *path, gzla_gguf_t *g) {
         }
     }
 
+    /* The vocabulary may follow the special token IDs in the file. */
+    if ((hp->bos_token_id >= 0 && (uint32_t)hp->bos_token_id >= hp->vocab_size) ||
+        (hp->eos_token_id >= 0 && (uint32_t)hp->eos_token_id >= hp->vocab_size) ||
+        (seen_ple_eos && (uint32_t)hp->ple_eos_token_id >= hp->vocab_size)) return -1;
     if (hp->ple_ngram_size > 8 || hp->ple_heads_per_ngram > 32) return -1;
     if (hp->ple_layer >= 0 && hp->ple_ngram_size >= 2) {
         hp->ple_n_heads = (hp->ple_ngram_size - 1) * hp->ple_heads_per_ngram;
         if (hp->ple_n_heads > 32 || ple_offsets < hp->ple_n_heads || ple_sizes < hp->ple_n_heads ||
             ple_multipliers < hp->ple_ngram_size) return -1;
     }
-    if (split_fields && (split_fields != 7 || g->split_no || !g->split_count ||
-        g->split_count > GZLA_GGUF_MAX_SHARDS || g->split_tensors_count > UINT32_MAX ||
-        n_tensors > g->split_tensors_count)) return -1;
+    if (split_fields && (split_fields != 7 || !g->split_count ||
+        g->split_count > GZLA_GGUF_MAX_SHARDS || g->split_tensors_count > UINT32_MAX)) return -1;
+    *input = c;
+    return 0;
+}
+
+static int load_extra_shard(gzla_gguf_t *g, const char *shard_path) {
+    if (g->n_shards >= GZLA_GGUF_MAX_SHARDS) {
+        fprintf(stderr, "[gguf] too many shards (>%d)\n", GZLA_GGUF_MAX_SHARDS);
+        return -1;
+    }
+    int fd = open(shard_path, O_RDONLY);
+    if (fd < 0) { perror("open gguf shard"); return -1; }
+    struct stat st;
+    if (fstat(fd, &st) < 0) { perror("fstat gguf shard"); close(fd); return -1; }
+    size_t msz = (size_t)st.st_size;
+    void *mbase = mmap(NULL, msz, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (mbase == MAP_FAILED) { perror("mmap gguf shard"); close(fd); return -1; }
+
+    uint32_t si = g->n_shards++;
+    g->shard_fds[si]   = fd;
+    g->shard_bases[si] = mbase;
+    g->shard_sizes[si] = msz;
+
+    cursor_t c = { (const uint8_t *)mbase, msz, 0 };
+    uint32_t magic = 0, ver = 0;
+    uint64_t n_tensors = 0, n_kv = 0;
+    if (!rd_u32(&c, &magic) || magic != GGUF_MAGIC ||
+        !rd_u32(&c, &ver) || ver < 2 || ver > 3 ||
+        !rd_u64(&c, &n_tensors) || !rd_u64(&c, &n_kv)) {
+        fprintf(stderr, "[gguf] invalid shard header: %s\n", shard_path);
+        return -1;
+    }
+    if (ver != ((const uint32_t *)g->map_base)[1]) return -1;
+
+    /* Validate repeated metadata without letting a later shard replace
+     * the primary model settings. Most shards carry only split fields. */
+    gzla_gguf_t meta = { .fd = -1, .alignment = g->alignment, .hp.vocab_size = g->hp.vocab_size };
+    int rc = read_metadata(&meta, &c, n_kv);
+    bool valid = !rc && meta.split_no == si && meta.split_count == g->split_count &&
+                 meta.split_tensors_count == g->split_tensors_count && meta.alignment == g->alignment &&
+                 (!meta.hp.arch[0] || !strcmp(meta.hp.arch, g->hp.arch)) &&
+                 meta.hp.vocab_size == g->hp.vocab_size;
+    gzla_gguf_close(&meta);
+    if (!valid || n_tensors > g->split_tensors_count - g->n_tensors) return -1;
+    return read_tensors(g, &c, n_tensors);
+}
+
+static int gguf_open_impl(const char *path, gzla_gguf_t *g) {
+    memset(g, 0, sizeof(*g));
+    g->fd = -1;
+    for (int i = 0; i < GZLA_GGUF_MAX_SHARDS; i++) g->shard_fds[i] = -1;
+    g->alignment = 32;
+
+    g->fd = open(path, O_RDONLY);
+    if (g->fd < 0) { perror("open gguf"); return -1; }
+    struct stat st;
+    if (fstat(g->fd, &st) < 0) { perror("fstat gguf"); gzla_gguf_close(g); return -1; }
+    g->map_size = (size_t)st.st_size;
+    g->map_base = mmap(NULL, g->map_size, PROT_READ, MAP_PRIVATE, g->fd, 0);
+    if (g->map_base == MAP_FAILED) {
+        perror("mmap gguf");
+        g->map_base = NULL;
+        gzla_gguf_close(g);
+        return -1;
+    }
+    g->n_shards = 1;
+    g->shard_fds[0] = g->fd;
+    g->shard_bases[0] = g->map_base;
+    g->shard_sizes[0] = g->map_size;
+
+    cursor_t c = { (const uint8_t *)g->map_base, g->map_size, 0 };
+    uint32_t magic = 0, ver = 0;
+    uint64_t n_tensors = 0, n_kv = 0;
+    if (!rd_u32(&c, &magic) || magic != GGUF_MAGIC ||
+        !rd_u32(&c, &ver) || ver < 2 || ver > 3 ||
+        !rd_u64(&c, &n_tensors) || !rd_u64(&c, &n_kv)) {
+        fprintf(stderr, "[gguf] invalid header\n");
+        gzla_gguf_close(g);
+        return -1;
+    }
+
+    if (read_metadata(g, &c, n_kv) || g->split_no ||
+        (g->split_count && n_tensors > g->split_tensors_count)) return -1;
     if (read_tensors(g, &c, n_tensors)) return -1;
     if (g->split_count > 1) {
         char suffix[32];
@@ -467,7 +481,7 @@ static int gguf_open_impl(const char *path, gzla_gguf_t *g) {
             }
         }
     }
-    if (split_fields && g->n_tensors != g->split_tensors_count) return -1;
+    if (g->split_count && g->n_tensors != g->split_tensors_count) return -1;
     /* Build O(1) open-addressed FNV-1a hash table over vocab tokens */
     if (g->n_vocab > 0) {
         uint32_t cap = 1024u;

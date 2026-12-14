@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 enum { SLOTS = 4096 };
 static gzla_aql_dispatch_pkt_t ring[SLOTS];
@@ -75,6 +76,11 @@ int __wrap_gzla_kfd_dispatch_sync(gzla_kfd_t *c, const gzla_kernel_t *k,
             pkt->kernel_object == m->k_pf_moe_topk.kernel_object) flag_offset = 64;
         if (pkt->kernel_object == m->k_argmax1.kernel_object ||
             pkt->kernel_object == m->k_argmax2.kernel_object) flag_offset = 32;
+        if (pkt->kernel_object == m->k_argmax2.kernel_object) {
+            int32_t *out = m->b_arg_out.ptr;
+            if (getenv("TEST_BAD_ARGMAX")) *out = (int32_t)m->hp.vocab_size;
+            if (getenv("TEST_SEQUENCE")) *out = m->tok_hist[m->tok_pos] + 1;
+        }
         if (pkt->kernel_object == m->k_check_finite.kernel_object) flag_offset = 16;
         if (flag_offset) {
             uint64_t ptr;
@@ -84,6 +90,14 @@ int __wrap_gzla_kfd_dispatch_sync(gzla_kfd_t *c, const gzla_kernel_t *k,
         ++rptr;
     }
     assert(k == &m->k_check_finite);
+    /* Let the loopback test close its client during an exact window. */
+    const char *control = getenv("TEST_WINDOW_FD");
+    if (control) {
+        int fd = atoi(control);
+        char ack;
+        assert(write(fd, c->window_tokens == 1 ? "D" : "P", 1) == 1);
+        assert(read(fd, &ack, 1) == 1);
+    }
     if (getenv("TEST_SLOW_WINDOW") && c->window_ctx_end == Q4_BATCH_MAX)
         c->window_start_us -= limit / 3;
     if (getenv("TEST_FAIL_DECODE") && c->window_tokens == 1) fault = 1;

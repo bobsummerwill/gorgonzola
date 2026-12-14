@@ -82,34 +82,52 @@ int gzla_hsaco_find_kd_offset(const uint8_t *elf, size_t elf_size,
     if (!kernel_name || strlen(kernel_name) > sizeof(kd_name) - 4) return -3;
     snprintf(kd_name, sizeof(kd_name), "%s.kd", kernel_name);
     const Elf64_Shdr *sh = (const Elf64_Shdr *)(elf + eh->e_shoff);
+    const uint8_t *kd = NULL;
+    uint64_t va = 0;
     for (unsigned i = 0; i < eh->e_shnum; ++i) {
         if (sh[i].sh_type != SHT_SYMTAB && sh[i].sh_type != SHT_DYNSYM) continue;
         const char *names = (const char *)elf + sh[sh[i].sh_link].sh_offset;
         const Elf64_Sym *syms = (const Elf64_Sym *)(elf + sh[i].sh_offset);
+        const Elf64_Sym *desc = NULL, *fn = NULL;
         for (size_t s = 0; s < sh[i].sh_size / sizeof(*syms); ++s) {
-            if (strcmp(names + syms[s].st_name, kd_name)) continue;
-            uint64_t va = syms[s].st_value;
-            const uint8_t *kd = file_backed(elf, va, 64, PF_R);
-            if (!kd || va % 64 || syms[s].st_shndx == SHN_UNDEF) return -5;
-            int64_t delta;
-            uint64_t entry;
-            memcpy(&delta, kd + 16, 8);
-            if (__builtin_add_overflow(va, delta, &entry) || entry % 256 ||
-                !file_backed(elf, entry, 4, PF_X)) return -5;
-            uint32_t group, priv, args;
-            memcpy(&group, kd, 4);
-            memcpy(&priv, kd + 4, 4);
-            memcpy(&args, kd + 8, 4);
-            /* Kernel code properties bits 10 (wave32), 11 (dynamic stack). */
-            if (priv || group > 65536 || args > 256 || (kd[57] & 12) != 4) return -6;
-            if (vaddr_out) *vaddr_out = va;
-            if (group_seg_out) *group_seg_out = group;
-            if (priv_seg_out) *priv_seg_out = priv;
-            if (kernarg_size_out) *kernarg_size_out = args;
-            return 0;
+            const char *name = names + syms[s].st_name;
+            if (!strcmp(name, kd_name)) {
+                if (desc) return -5;
+                desc = &syms[s];
+            } else if (!strcmp(name, kernel_name)) {
+                if (fn) return -5;
+                fn = &syms[s];
+            }
         }
+        if (!desc) continue;
+        /* Each table defining the descriptor must bind it to the same kernel. */
+        if (ELF64_ST_TYPE(desc->st_info) != STT_OBJECT || desc->st_size != 64 ||
+            !desc->st_shndx || desc->st_shndx >= eh->e_shnum || desc->st_value % 64 ||
+            (kd && va != desc->st_value) || !fn || ELF64_ST_TYPE(fn->st_info) != STT_FUNC ||
+            !fn->st_shndx || fn->st_shndx >= eh->e_shnum || fn->st_size < 4) return -5;
+        va = desc->st_value;
+        kd = file_backed(elf, va, 64, PF_R);
+        if (!kd) return -5;
+        int64_t delta;
+        uint64_t entry;
+        memcpy(&delta, kd + 16, 8);
+        if (__builtin_add_overflow(va, delta, &entry) || entry % 256 ||
+            entry != fn->st_value || !file_backed(elf, entry, fn->st_size, PF_X)) return -5;
     }
-    return -4;
+    if (!kd) return -4;
+    uint32_t group, priv, args;
+    uint16_t props;
+    memcpy(&group, kd, 4);
+    memcpy(&priv, kd + 4, 4);
+    memcpy(&args, kd + 8, 4);
+    memcpy(&props, kd + 56, 2);
+    /* Wave32 and only the kernarg pointer in s[0:1], no dynamic stack. */
+    if (priv || group > 65536 || args > 256 || props != 0x0408u) return -6;
+    if (vaddr_out) *vaddr_out = va;
+    if (group_seg_out) *group_seg_out = group;
+    if (priv_seg_out) *priv_seg_out = priv;
+    if (kernarg_size_out) *kernarg_size_out = args;
+    return 0;
 }
 
 /* valid_elf has checked the section, string and symbol tables. Check every

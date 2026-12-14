@@ -83,7 +83,7 @@ make clean all TARGET=495
 
 ## Offline checks
 
-`make` generates `src/abi_hash.h` from the kernel sources and `kernels/entry.h`. Each module carries the same 64-bit SHA-256 prefix. Rebuild the host and kernels together after changing those files. The loader refuses missing or stale identities, and dispatch checks the supplied argument size against the compiled descriptor.
+`make` generates `src/abi_hash.h` from the kernel sources and headers. Each module carries the same 64-bit SHA-256 prefix. Rebuild the host and kernels together after changing those files. The loader checks each descriptor against its named entry point and requires the wave32 kernarg pointer in `s[0:1]`. Dispatch accepts the compiled argument size or that size rounded up to an 8-byte boundary for host struct padding.
 
 `make kernels` checks each linked module for the expected identity, wave32, zero private memory, no dynamic stack, LDS up to 64 KiB and arguments up to 256 bytes. `make test-kernels` also loads synthetic GGUFs and the compiled descriptors into a CPU-backed mock queue. It exercises packet submission and HTTP responses without executing GPU instructions. The WMMA unit tests are CPU references.
 
@@ -93,9 +93,11 @@ make clean all TARGET=495
 
 The engine logs each inference window from its first submission through signal completion. The initial deadline is 30 seconds for decode and MTP or 120 seconds for batched prefill, plus one microsecond per token times the ending context length. `GZLA_TIMEOUT_SCALE` multiplies the total (default 1). These are initial estimates for hardware calibration. A prefill window using more than 25% of its deadline halves the token limit for subsequent chunks. The reduced limit persists for the loaded model.
 
-A timeout, GPU exception, failed event poll or nonfinite result disables the queue. During teardown, `GZLA_QUEUE_GRACE_S` sets the sleeping wait for outstanding work before queue destruction (default 600 seconds). Both environment settings accept positive numbers up to 86400. Destruction failure keeps GPU mappings alive until process exit. Finite checks and KFD events cannot detect every partial write from a terminated wave.
+A timeout, GPU exception, wave trap, failed event poll or nonfinite result disables the queue. Long waits poll for exceptions every 20 ms. A KFD memory or hardware exception or failed event poll skips the teardown wait. For other outstanding work, `GZLA_QUEUE_GRACE_S` sets the wait before queue destruction (default 600 seconds, zero for immediate destruction). Both settings accept values up to 86400 and `GZLA_TIMEOUT_SCALE` must be positive. Destruction failure keeps GPU mappings alive until process exit. The gfx1151 trap handler still needs an on-device trap test before production use.
 
-MTP starts its draft KV cache empty after prompt prefill. Draft positions use absolute RoPE positions, and missing prompt KV may lower acceptance. Greedy verification uses the base model's batched results. Prefill and verification use FP16 WMMA inputs where single-token decode uses F32, so rounding near a tie can change the selected token.
+HTTP generation treats a TCP FIN as cancellation. Keep the write side open while reading the response. Wildcard CORS headers are enabled only on loopback binds. Streaming holds incomplete UTF-8 characters across tokens and emits U+FFFD for an unfinished character at the end of a response.
+
+`--mtp-steps` and `GZLA_MTP_STEPS` accept integers from 1 to 8 (default 3). MTP starts its draft KV cache empty after prompt prefill. Draft positions use absolute RoPE positions, and missing prompt KV may lower acceptance. Greedy verification uses the base model's batched results. Prefill and verification use FP16 WMMA inputs where single-token decode uses F32, so rounding near a tie can change the selected token.
 
 ## License
 

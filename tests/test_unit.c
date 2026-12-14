@@ -2,6 +2,7 @@
 #include <assert.h>
 #include <elf.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <linux/kfd_ioctl.h>
 #include <pthread.h>
@@ -21,6 +22,8 @@
 #include "kfd.h"
 #include "qwen4.h"
 #include "server.h"
+
+void test_wave_selection(void);
 
 static void test_arch_profiles(void) {
     const gzla_arch_profile_t *p395 = gzla_arch_by_id(GZLA_ARCH_STRIX_395);
@@ -50,7 +53,8 @@ static void test_aql_packet_layout(void) {
 }
 
 static int submit(gzla_kfd_t *c, const void *args, size_t n, gzla_amd_signal_t *sig) {
-    return gzla_kfd_dispatch_async(c, &(gzla_kernel_t){ .kernel_object = 64 }, 32, 2, 1, 32, 1, 1, args, n, sig);
+    gzla_kernel_t k = { .kernel_object = 64, .kernarg_size = (uint32_t)n };
+    return gzla_kfd_dispatch_async(c, &k, 32, 2, 1, 32, 1, 1, args, n, sig);
 }
 
 static void test_aql_faults(void) {
@@ -66,6 +70,17 @@ static void test_aql_faults(void) {
     assert(gzla_kfd_dispatch_async(&c, &k, 32, 1, 1, 32, 1, 1, &arg, 1, &sig) == -EINVAL);
     assert(c.faulted && !c.write_idx && !write && bell == 99 && !ka[0] &&
            !ring[0].header_setup && !ring[0].kernel_object && !sig.value);
+    uint8_t args[40] = {0};
+    const size_t bad_sizes[] = {27, 29, 31, 33, 40};
+    k.kernarg_size = 28;
+    for (unsigned i = 0; i < sizeof(bad_sizes) / sizeof(*bad_sizes); ++i) {
+        c = fresh;
+        assert(gzla_kfd_dispatch_async(&c, &k, 32, 1, 1, 32, 1, 1, args, bad_sizes[i], &sig) == -EINVAL);
+        assert(c.faulted && !write && bell == 99 && !sig.value);
+    }
+    c = fresh;
+    k.kernarg_size = 8; /* Descriptor shrunk from 32 bytes. */
+    assert(gzla_kfd_dispatch_async(&c, &k, 32, 1, 1, 32, 1, 1, args, 32, &sig) == -EINVAL);
     c = fresh;
     assert(submit(&c, &arg, 257, NULL) == -EINVAL && c.faulted);
     assert(submit(&c, &arg, 1, &sig) == -EINVAL);
@@ -117,11 +132,13 @@ static void test_aql_faults(void) {
 /* No real ioctls in the host suite. Check the state at the ioctl boundary. */
 static gzla_amd_signal_t *late_signal;
 static unsigned destroys, polls, poll_result;
+static unsigned expected_events = 2, empty_polls;
+static int poll_error;
 
 int __wrap_ioctl(int fd, unsigned long op, ...) {
     assert(fd == -1);
     if (op == AMDKFD_IOC_DESTROY_QUEUE) {
-        assert(late_signal && !__atomic_load_n(&late_signal->value, __ATOMIC_ACQUIRE));
+        if (late_signal) assert(!__atomic_load_n(&late_signal->value, __ATOMIC_ACQUIRE));
         ++destroys;
         return 0;
     }
@@ -131,10 +148,16 @@ int __wrap_ioctl(int fd, unsigned long op, ...) {
     struct kfd_ioctl_wait_events_args *wait = va_arg(ap, struct kfd_ioctl_wait_events_args *);
     va_end(ap);
     struct kfd_event_data *events = (void *)(uintptr_t)wait->events_ptr;
-    assert(!wait->timeout && !wait->wait_for_all && wait->num_events == 2);
-    assert(events[0].event_id == 17 && events[1].event_id == 24);
+    assert(!wait->timeout && !wait->wait_for_all && wait->num_events == expected_events);
+    assert(events[0].event_id == 17 && (expected_events == 1 || events[1].event_id == 24));
     ++polls;
-    wait->wait_result = poll_result;
+    if (poll_error) {
+        errno = poll_error;
+        poll_error = 0;
+        return -1;
+    }
+    wait->wait_result = empty_polls ? KFD_IOC_WAIT_RESULT_TIMEOUT : poll_result;
+    if (empty_polls) --empty_polls;
     return 0;
 }
 
@@ -183,10 +206,14 @@ static void test_drain_faults(void) {
     assert(gzla_kfd_wait_signal(&c, &sig, 1) == -EIO && polls == 2);
     c = clean;
     poll_result = KFD_IOC_WAIT_RESULT_COMPLETE;
-    assert(gzla_kfd_wait_signal(&c, &sig, 1) == -EIO && c.faulted && polls == 3);
+    assert(gzla_kfd_wait_signal(&c, &sig, 1) == -EIO && c.faulted && c.hw_exception && polls == 3);
     c = clean;
     poll_result = KFD_IOC_WAIT_RESULT_FAIL;
-    assert(gzla_kfd_wait_signal(&c, &sig, 1) == -EIO && c.faulted && polls == 4);
+    assert(gzla_kfd_wait_signal(&c, &sig, 1) == -EIO && c.faulted && c.hw_exception && polls == 4);
+    c = clean;
+    poll_result = KFD_IOC_WAIT_RESULT_TIMEOUT;
+    flag = 2;
+    assert(gzla_kfd_wait_signal(&c, &sig, 1) == -EIO && c.faulted && !c.hw_exception);
 
     float logits[] = {-2, 3, 3};
     assert(gzla_server_sample_logits(logits, 3, 0, 1) == 1);
@@ -198,6 +225,35 @@ static void test_drain_faults(void) {
         assert(gzla_server_sample_logits(logits, 3, 1, 1) == -EIO);
     }
     printf("  [PASS] test_drain_faults\n");
+}
+
+static void test_exception_teardown(void) {
+    gzla_amd_signal_t sig = { .value = 1 };
+    gzla_kfd_t busy = { .kfd_fd = -1, .queue_created = true, .pending = &sig, .write_idx = 1,
+                        .exception_count = 1, .exception_ids = {17} };
+    expected_events = 1;
+    polls = destroys = 0;
+    poll_error = EINTR;
+    poll_result = KFD_IOC_WAIT_RESULT_COMPLETE;
+    assert(!setenv("GZLA_QUEUE_GRACE_S", "1", 1));
+    gzla_kfd_t c = busy;
+    assert(gzla_kfd_wait_signal(&c, &sig, 1000000) == -EIO);
+    assert(c.hw_exception && c.pending == &sig && polls == 2 && c.window_elapsed_us < 1000000);
+    assert(!gzla_kfd_destroy_queue(&c) && !c.pending && destroys == 1 && polls == 2);
+    c = busy;
+    poll_error = EIO;
+    assert(gzla_kfd_wait_signal(&c, &sig, 1) == -EIO && c.hw_exception);
+    assert(!gzla_kfd_destroy_queue(&c) && destroys == 2 && polls == 3);
+    c = busy;
+    empty_polls = 1; /* An exception arrives after the grace period begins. */
+    assert(!gzla_kfd_destroy_queue(&c) && c.hw_exception && destroys == 3 && polls == 5);
+    c = busy;
+    assert(!setenv("GZLA_QUEUE_GRACE_S", "0", 1));
+    assert(!gzla_kfd_destroy_queue(&c) && !c.hw_exception && destroys == 4 && polls == 5);
+    assert(sig.value == 1 && !c.completed_idx);
+    unsetenv("GZLA_QUEUE_GRACE_S");
+    expected_events = 2;
+    printf("  [PASS] test_exception_teardown\n");
 }
 
 static void test_q5_0_dequant(void) {
@@ -256,10 +312,10 @@ static void test_bad_hsaco(void) {
         Elf64_Ehdr e;
         Elf64_Phdr ph;
         Elf64_Shdr sh[3];
-        Elf64_Sym sym;
+        Elf64_Sym sym[3];
         char strings[32];
         uint8_t kd[64];
-        uint8_t text[4];
+        uint8_t text[260];
     } obj = {0};
     uint8_t *elf = (uint8_t *)&obj;
     Elf64_Ehdr *e = &obj.e;
@@ -279,32 +335,59 @@ static void test_bad_hsaco(void) {
     e->e_shnum = 3;
     e->e_shentsize = sizeof(obj.sh[0]);
     obj.ph = (Elf64_Phdr){ .p_type = PT_LOAD, .p_flags = PF_R | PF_X, .p_offset = obj.kd - elf,
-                           .p_vaddr = 192, .p_memsz = 68, .p_filesz = 68 };
+                           .p_vaddr = 192, .p_memsz = 324, .p_filesz = 324 };
     obj.sh[1] = (Elf64_Shdr){ .sh_type = SHT_SYMTAB, .sh_offset = (uint8_t *)&obj.sym - elf,
-                              .sh_size = sizeof(obj.sym), .sh_entsize = sizeof(obj.sym), .sh_link = 2 };
+                              .sh_size = sizeof(obj.sym), .sh_entsize = sizeof(obj.sym[0]), .sh_link = 2 };
     obj.sh[2] = (Elf64_Shdr){ .sh_type = SHT_STRTAB, .sh_offset = (uint8_t *)obj.strings - elf,
                               .sh_size = sizeof(obj.strings) };
-    obj.sym = (Elf64_Sym){ .st_value = 192, .st_name = 1, .st_shndx = 1 };
-    memcpy(obj.strings + 1, "foo.kd", 7);
+    obj.sym[0] = (Elf64_Sym){ .st_value = 192, .st_name = 1, .st_shndx = 1,
+                              .st_info = ELF64_ST_INFO(STB_GLOBAL, STT_OBJECT), .st_size = 64 };
+    obj.sym[1] = (Elf64_Sym){ .st_value = 256, .st_name = 8, .st_shndx = 1,
+                              .st_info = ELF64_ST_INFO(STB_GLOBAL, STT_FUNC), .st_size = 4 };
+    obj.sym[2] = obj.sym[1];
+    obj.sym[2].st_name = 12;
+    obj.sym[2].st_value = 512;
+    memcpy(obj.strings + 1, "foo.kd\0foo\0bar", 15);
+    obj.kd[56] = 8;
     obj.kd[16] = 64;
     obj.kd[57] = 4;
 #define FIND_KD() gzla_hsaco_find_kd_offset(elf, sizeof(obj), "foo", NULL, NULL, NULL, NULL)
     assert(FIND_KD() == 0);
+    obj.kd[17] = 1; /* Aligned, executable, but points to bar. */
+    assert(FIND_KD() == -5);
+    obj.kd[17] = 0;
+    obj.sym[0].st_size = 63;
+    assert(FIND_KD() == -5);
+    obj.sym[0].st_size = 64;
+    obj.sym[0].st_info = ELF64_ST_INFO(STB_GLOBAL, STT_FUNC);
+    assert(FIND_KD() == -5);
+    obj.sym[0].st_info = ELF64_ST_INFO(STB_GLOBAL, STT_OBJECT);
+    obj.sym[1].st_shndx = e->e_shnum;
+    assert(FIND_KD() == -5);
+    obj.sym[1].st_shndx = 1;
+    obj.sym[1].st_size = 261; /* Function extends past the executable segment. */
+    assert(FIND_KD() == -5);
+    obj.sym[1].st_size = 4;
+    obj.kd[56] = 0;
+    assert(FIND_KD() == -6);
+    obj.kd[56] = 9;
+    assert(FIND_KD() == -6);
+    obj.kd[56] = 8;
     obj.kd[8] = 28;
     gzla_hsaco_t mod = { .elf_copy = elf, .elf_size = sizeof(obj) };
     gzla_kernel_t k;
     assert(!gzla_hsaco_get_kernel(&mod, "foo", &k) && k.kernarg_size == 28);
     /* A valid linked ELF with either no ABI symbol or a stale one must
      * fail before any attempt to allocate a GPU mapping. */
-    char path[] = "build/test_abi_XXXXXX";
+    char path[] = "test_abi_XXXXXX";
     int fd = mkstemp(path);
     assert(fd >= 0);
     gzla_kfd_t ctx = { .kfd_fd = -1 };
     assert(write(fd, elf, sizeof(obj)) == sizeof(obj));
     assert(gzla_hsaco_load(&ctx, path, &mod) == -EINVAL && !mod.elf_copy);
-    Elf64_Sym saved = obj.sym;
-    strcpy(obj.strings + 8, "gzla_abi_hash");
-    obj.sym = (Elf64_Sym){ .st_value = 224, .st_name = 8, .st_shndx = 1,
+    Elf64_Sym saved = obj.sym[0];
+    strcpy(obj.strings + 16, "gzla_abi_hash");
+    obj.sym[0] = (Elf64_Sym){ .st_value = 224, .st_name = 16, .st_shndx = 1,
                            .st_info = ELF64_ST_INFO(STB_GLOBAL, STT_OBJECT), .st_size = 8 };
     uint64_t hash = GZLA_ABI_HASH ^ 1u;
     memcpy(obj.kd + 32, &hash, 8);
@@ -317,21 +400,21 @@ static void test_bad_hsaco(void) {
     free(mod.elf_copy);
     close(fd);
     unlink(path);
-    obj.sym = saved;
+    obj.sym[0] = saved;
     obj.kd[4] = 1;
     assert(FIND_KD() < 0);
     obj.kd[4] = 0;
     obj.ph.p_flags = PF_R;
     assert(FIND_KD() == -5);
     obj.ph.p_flags |= PF_X;
-    obj.sym.st_value = 128;
+    obj.sym[0].st_value = 128;
     assert(FIND_KD() == -5);
-    obj.sym.st_value = 192;
+    obj.sym[0].st_value = 192;
     obj.ph.p_filesz = 63;
     assert(FIND_KD() == -5);
-    obj.ph.p_filesz = 69;
+    obj.ph.p_filesz = 325;
     assert(FIND_KD() < 0);
-    obj.ph.p_filesz = 68;
+    obj.ph.p_filesz = 324;
     obj.strings[31] = 'x';
     assert(FIND_KD() < 0);
     obj.strings[31] = 0;
@@ -402,11 +485,11 @@ static void test_gzla_pack_unpack_gemv(void) {
     hdr.dtype = GZLA_DTYPE_Q4_G32;
     hdr.d_model = K;
     hdr.d_ff = M;
-    assert(gzla_write_single_tensor_file("/tmp/test_gorgonzola.gzla", &hdr, "w", M, K, w_q4, q_bytes) == 0);
+    assert(gzla_write_single_tensor_file("test_gorgonzola.gzla", &hdr, "w", M, K, w_q4, q_bytes) == 0);
     gzla_header_t hdr2;
-    assert(gzla_read_header("/tmp/test_gorgonzola.gzla", &hdr2) == 0);
+    assert(gzla_read_header("test_gorgonzola.gzla", &hdr2) == 0);
     assert(hdr2.magic == GZLA_MAGIC && hdr2.d_model == K && hdr2.d_ff == M);
-    remove("/tmp/test_gorgonzola.gzla");
+    remove("test_gorgonzola.gzla");
 
     free(w_fp32); free(w_rec); free(x); free(y_q4); free(y_ref); free(w_q4);
     printf("  [PASS] test_gzla_pack_unpack_gemv\n");
@@ -996,7 +1079,7 @@ static void test_mtp_verifiers_and_inspector(void) {
     assert(n_acc == 0 && n_emit == 1 && out[0] == 1); /* 0.75 * 0.8 = 0.60 > 0.5 -> token 1 */
 
     /* 6. Synthetic minimal MTP GGUF v3 file -> gzla_mtp_inspect_gguf */
-    const char *path = "/tmp/test_gorgonzola_mtp.gguf";
+    const char *path = "test_gorgonzola_mtp.gguf";
     FILE *fp = fopen(path, "wb");
     assert(fp != NULL);
     uint32_t magic = 0x46554747u, ver = 3;
@@ -1045,7 +1128,7 @@ static void test_mtp_verifiers_and_inspector(void) {
 
 static void test_mtp_qwen4exp_schema_compat_and_rollback(void) {
     /* 1. Synthetic qwen4exp HC MTP GGUF (matching camel's blk.48.nextn.* schema) */
-    const char *path = "/tmp/test_gorgonzola_mtp_qwen4exp.gguf";
+    const char *path = "test_gorgonzola_mtp_qwen4exp.gguf";
     FILE *fp = fopen(path, "wb");
     assert(fp != NULL);
     uint32_t magic = 0x46554747u, ver = 3;
@@ -1216,8 +1299,35 @@ static void write_kv_u32(FILE *fp, const char *k, uint32_t val) {
     fwrite(&val, 4, 1, fp);
 }
 
+static void test_gguf_shard_metadata(void) {
+    const char *paths[] = {"meta-00001-of-00002.gguf", "meta-00002-of-00002.gguf"};
+    const char *keys[] = {NULL, "qwen4exp.ple.layers", "qwen4exp.rope.freq_base",
+                          "qwen4exp.attention.layer_norm_rms_epsilon", "tokenizer.ggml.tokens"};
+    for (unsigned i = 0; i < sizeof(keys) / sizeof(*keys); ++i) {
+        for (unsigned shard = 0; shard < 2; ++shard) {
+            FILE *fp = fopen(paths[shard], "wb");
+            assert(fp);
+            uint32_t header[] = {0x46554747, 3};
+            uint64_t counts[] = {0, 3 + (shard && keys[i])};
+            fwrite(header, sizeof(header), 1, fp);
+            fwrite(counts, sizeof(counts), 1, fp);
+            write_kv_u32(fp, "split.no", shard);
+            write_kv_u32(fp, "split.count", 2);
+            write_kv_u32(fp, "split.tensors.count", 0);
+            if (shard && keys[i]) write_kv_u32(fp, keys[i], 1);
+            fclose(fp);
+        }
+        gzla_gguf_t g;
+        assert((gzla_gguf_open(paths[0], &g) == 0) == (i == 0));
+        gzla_gguf_close(&g);
+    }
+    remove(paths[0]);
+    remove(paths[1]);
+    printf("  [PASS] test_gguf_shard_metadata\n");
+}
+
 static void test_gguf_bounds(void) {
-    const char *path = "build/test_bounds.gguf";
+    const char *path = "test_bounds.gguf";
     struct { uint32_t rank, type; uint64_t k, rows, offset; } cases[] = {
         {1, GGML_TYPE_F32, 32, 0, 0}, /* exact fit */
         {0, GGML_TYPE_F32, 32, 0, 0},
@@ -1251,6 +1361,37 @@ static void test_gguf_bounds(void) {
     }
     remove(path);
     printf("  [PASS] test_gguf_bounds\n");
+}
+
+static void test_gguf_intervals(void) {
+    const char *path = "intervals.gguf";
+    /* Reverse file order. Each tensor spans 64 bytes. */
+    for (uint64_t off = 0; off <= 64; off += 32) {
+        FILE *fp = fopen(path, "wb");
+        assert(fp);
+        uint32_t header[] = {0x46554747, 3};
+        uint64_t counts[] = {2, 0};
+        fwrite(header, sizeof(header), 1, fp);
+        fwrite(counts, sizeof(counts), 1, fp);
+        for (int i = 0; i < 2; ++i) {
+            uint64_t len = 1, elements = 16, offset = i ? 0 : off;
+            uint32_t rank = 1, type = GGML_TYPE_F32;
+            fwrite(&len, 8, 1, fp);
+            fputc('x' + i, fp);
+            fwrite(&rank, 4, 1, fp);
+            fwrite(&elements, 8, 1, fp);
+            fwrite(&type, 4, 1, fp);
+            fwrite(&offset, 8, 1, fp);
+        }
+        assert(!fseek(fp, ((ftell(fp) + 31) & ~31L) + 127, SEEK_SET));
+        fputc(0, fp);
+        fclose(fp);
+        gzla_gguf_t g;
+        assert((gzla_gguf_open(path, &g) == 0) == (off == 64));
+        gzla_gguf_close(&g);
+    }
+    remove(path);
+    printf("  [PASS] test_gguf_intervals\n");
 }
 
 static void test_q4_layouts(void) {
@@ -1327,9 +1468,9 @@ static void test_flash_next_dequant_rows(void) {
 
 static void test_flash_next_split_gguf_and_mtp_compat(void) {
     /* 1. Synthetic 3-shard split GGUF matching Qwen3.8-Flash-Next (D=2560, L=48, H=24, E=512, topK=10) */
-    const char *p1 = "/tmp/test_flash_next-00001-of-00003.gguf";
-    const char *p2 = "/tmp/test_flash_next-00002-of-00003.gguf";
-    const char *p3 = "/tmp/test_flash_next-00003-of-00003.gguf";
+    const char *p1 = "test_flash_next-00001-of-00003.gguf";
+    const char *p2 = "test_flash_next-00002-of-00003.gguf";
+    const char *p3 = "test_flash_next-00003-of-00003.gguf";
     uint32_t magic = 0x46554747u, ver = 3;
 
     /* Shard 1: 0 tensors, full Qwen3.8-Flash-Next metadata + split.{no,count,tensors.count} */
@@ -1422,7 +1563,7 @@ static void test_flash_next_split_gguf_and_mtp_compat(void) {
     assert(fabsf(iq_out[0] - 1.0f) < 1e-5f && fabsf(iq_out[31] - 1.0f) < 1e-5f);
 
     /* 2. Synthetic D=2560 MTP GGUF (matching camel's blk.48.nextn.* Q8_0 MTP) */
-    const char *pmtp = "/tmp/test_flash_next_mtp_d2560.gguf";
+    const char *pmtp = "test_flash_next_mtp_d2560.gguf";
     {
         FILE *fp = fopen(pmtp, "wb"); assert(fp != NULL);
         uint64_t nt = 10, nkv = 9;
@@ -1503,16 +1644,23 @@ static void test_flash_next_split_gguf_and_mtp_compat(void) {
 }
 
 int main(void) {
+    char dir[] = "/tmp/gorgonzola-unit-XXXXXX";
+    int cwd = open(".", O_DIRECTORY | O_RDONLY);
+    assert(cwd >= 0 && mkdtemp(dir) && !chdir(dir));
     printf("Running Gorgonzola C unit tests...\n");
     test_arch_profiles();
     test_aql_packet_layout();
     test_aql_faults();
     test_late_signal();
     test_drain_faults();
+    test_exception_teardown();
+    test_wave_selection();
     test_prefill_failure();
     test_bad_hsaco();
     test_bad_requests();
     test_gguf_bounds();
+    test_gguf_shard_metadata();
+    test_gguf_intervals();
     test_q4_layouts();
     test_gzla_pack_unpack_gemv();
     test_server_reasoning_and_chatml();
@@ -1525,6 +1673,7 @@ int main(void) {
     test_mtp_verifiers_and_inspector();
     test_mtp_qwen4exp_schema_compat_and_rollback();
     test_flash_next_split_gguf_and_mtp_compat();
+    assert(!fchdir(cwd) && !close(cwd) && !rmdir(dir));
     printf("All C unit tests PASSED.\n");
     return 0;
 }

@@ -3,7 +3,7 @@ set -euo pipefail
 export LC_ALL=C
 
 # Include names and file boundaries. One identity covers the entire kernel set.
-digest=$(sha256sum kernels/*.cl kernels/entry.h | sha256sum)
+digest=$(sha256sum kernels/*.cl kernels/*.h | sha256sum)
 abi="0x${digest:0:16}UL"
 if [[ ${1:-} == --header ]]; then
     tmp=$(mktemp "$2.XXXXXX")

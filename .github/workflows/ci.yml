@@ -46,3 +46,12 @@ jobs:
         run: |
           conda install -y "clang=23" "lld=23"
           ROCM_LLVM_BIN="$CONDA_PREFIX/bin" make test-kernels
+      - name: Run mock inference and HTTP tests under ASan and UBSan
+        env:
+          ASAN_OPTIONS: detect_leaks=1
+          EXTRA_CFLAGS: -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all
+        run: |
+          for cc in gcc clang; do
+            make -B CC="$cc" build/mock_gorgonzola
+            python3 tests/test_models.py
+          done

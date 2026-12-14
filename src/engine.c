@@ -658,11 +658,14 @@ int gzla_engine_verify(gzla_engine_t *eng) {
     double cos_attn = cosine_sim((const float *)battn.ptr, rattn, D);
     double cos_out  = cosine_sim((const float *)bx.ptr,    rx,    D);
     float  err_out  = max_abs_diff((const float *)bx.ptr,  rx,    D);
+    bool layer_ok = isfinite(cos_q) && cos_q > 0.9999 &&
+                    isfinite(cos_attn) && cos_attn > 0.9999 &&
+                    isfinite(cos_out) && cos_out > 0.9999;
 
     printf("  RoPE+Q   (H=%u,HD=%u)  : cosine=%.7f\n", H, HD, cos_q);
     printf("  GQA Attn (SEQ=%u)      : cosine=%.7f\n", SEQ, cos_attn);
     printf("  Full Layer Out (D=%u): cosine=%.7f  max_abs_err=%.3e  [%s]\n",
-           D, cos_out, err_out, (cos_out > 0.9999) ? "PASS" : "FAIL");
+           D, cos_out, err_out, layer_ok ? "PASS" : "FAIL");
 
     /* --- Verify Batched Prefill Q4_G32 GEMM (T=16, M=1024, K=1024) --- */
     const uint32_t PT = 16;
@@ -683,11 +686,12 @@ int gzla_engine_verify(gzla_engine_t *eng) {
         gzla_cpu_gemv_q4((const uint8_t *)bwq.ptr, (const float *)bpx.ptr + (size_t)t * D, ref_py + (size_t)t * D, D, D);
     }
     double cos_gemm = cosine_sim((const float *)bpy.ptr, ref_py, (size_t)PT * D);
+    bool gemm_ok = isfinite(cos_gemm) && cos_gemm > 0.9999;
     float  err_gemm = max_abs_diff((const float *)bpy.ptr, ref_py, (size_t)PT * D);
     printf("  Prefill GEMM (T=%u)    : cosine=%.7f  max_abs_err=%.3e  [%s]\n",
-           PT, cos_gemm, err_gemm, (cos_gemm > 0.9999) ? "PASS" : "FAIL");
+           PT, cos_gemm, err_gemm, gemm_ok ? "PASS" : "FAIL");
 
-    rc = (cos_out > 0.9999 && cos_gemm > 0.9999) ? 0 : -1;
+    rc = layer_ok && gemm_ok ? 0 : -1;
 cleanup:
     free(ref_py); free(fw);
     free(x_init); free(rx); free(rxn); free(rq); free(rk); free(rv); free(rkc); free(rvc);

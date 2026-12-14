@@ -217,7 +217,6 @@ typedef struct {
     gzla_kernel_t k_check_finite;
     gzla_kernel_t k_argmax1;
     gzla_kernel_t k_argmax2;
-    gzla_kernel_t k_moe_topk;
     gzla_kernel_t k_moe_topk_shexp;
     gzla_kernel_t k_sh_gate_up;
     gzla_kernel_t k_moe_gate_up;
@@ -229,11 +228,7 @@ typedef struct {
     gzla_kernel_t k_hc_up_gate_mean;
     gzla_kernel_t k_hc_post;
     gzla_kernel_t k_hc_post_norm;
-    gzla_kernel_t k_gdn_conv;
-    gzla_kernel_t k_gdn_l2;
     gzla_kernel_t k_gdn_conv_l2;
-    gzla_kernel_t k_gdn_bg;
-    gzla_kernel_t k_gdn_rec;
     gzla_kernel_t k_gdn_rec_fused;
     gzla_kernel_t k_gdn_norm;
     gzla_kernel_t k_qsa_rope;
@@ -241,8 +236,6 @@ typedef struct {
     gzla_kernel_t k_ple_gate;
     gzla_kernel_t k_ple_conv;
     gzla_kernel_t k_swiglu;
-    gzla_kernel_t k_moe_gate_up_f32;
-    gzla_kernel_t k_moe_down_red_f32;
     gzla_kernel_t k_moe_gate_up_q8_0;
     gzla_kernel_t k_moe_gate_up_q4k;
     gzla_kernel_t k_moe_gate_up_q5k;

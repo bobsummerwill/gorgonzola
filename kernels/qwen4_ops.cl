@@ -2,12 +2,8 @@
  * Gorgonzola native RDNA 3.5 (gfx1151, -nogpulib) kernels for Qwen4-35B-A3B.
  * Zero ROCm/HIP/Vulkan runtime dependencies.
  */
-#include "entry.h"
+#include "selection.h"
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
-
-static __attribute__((always_inline)) float fast_exp(float x) {
-    return __builtin_amdgcn_exp2f(x * 1.4426950408889634f);
-}
 
 static __attribute__((always_inline)) float fast_sigmoid(float x) {
     return 1.0f / (1.0f + fast_exp(-x));
@@ -43,15 +39,6 @@ static __attribute__((always_inline)) float fp16_to_f32(unsigned short h) {
     return as_float(bits);
 }
 
-static __attribute__((always_inline)) float wave32_sum(float v) {
-    unsigned int lane = __builtin_amdgcn_workitem_id_x() & 31u;
-    for (unsigned int off = 16u; off > 0u; off >>= 1u) {
-        int other = __builtin_amdgcn_ds_bpermute((int)((lane ^ off) * 4u), as_int(v));
-        v += as_float(other);
-    }
-    return v;
-}
-
 static __attribute__((always_inline)) float wave16_sum(float v) {
     unsigned int lane = __builtin_amdgcn_workitem_id_x() & 31u;
     for (unsigned int off = 8u; off > 0u; off >>= 1u) {
@@ -66,15 +53,6 @@ static __attribute__((always_inline)) float wave8_sum(float v) {
     for (unsigned int off = 4u; off > 0u; off >>= 1u) {
         int other = __builtin_amdgcn_ds_bpermute((int)((lane ^ off) * 4u), as_int(v));
         v += as_float(other);
-    }
-    return v;
-}
-
-static __attribute__((always_inline)) float wave32_max(float v) {
-    unsigned int lane = __builtin_amdgcn_workitem_id_x() & 31u;
-    for (unsigned int off = 16u; off > 0u; off >>= 1u) {
-        float other = as_float(__builtin_amdgcn_ds_bpermute((int)((lane ^ off) * 4u), as_int(v)));
-        v = (other > v) ? other : v;
     }
     return v;
 }
@@ -547,9 +525,7 @@ GZLA_KERNEL void argmax_stage1(global const float *restrict logits,
         if (v > best_v || (v == best_v && i < best_i)) { best_v = v; best_i = i; }
     }
     float wmax = wave32_max(best_v);
-    unsigned int mask = (unsigned int)__builtin_amdgcn_ballot_w32(best_v == wmax);
-    unsigned int win_lane = (unsigned int)__builtin_ctz(mask);
-    unsigned int widx = (unsigned int)__builtin_amdgcn_ds_bpermute((int)(win_lane * 4u), (int)best_i);
+    unsigned int widx = wave32_winner(best_v, wmax, best_i);
     if (lane == 0u) { s_val[wave_id] = wmax; s_idx[wave_id] = widx; }
     __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
     __builtin_amdgcn_s_barrier();
@@ -577,66 +553,8 @@ GZLA_KERNEL void argmax_stage2(global const float *restrict part_val,
         if (v > best_v || (v == best_v && idx < best_i)) { best_v = v; best_i = idx; }
     }
     float gmax = wave32_max(best_v);
-    unsigned int mask = (unsigned int)__builtin_amdgcn_ballot_w32(best_v == gmax);
-    unsigned int win_lane = (unsigned int)__builtin_ctz(mask);
-    unsigned int widx = (unsigned int)__builtin_amdgcn_ds_bpermute((int)(win_lane * 4u), (int)best_i);
+    unsigned int widx = wave32_winner(best_v, gmax, best_i);
     if (lane == 0u) out_tok[0] = (int)widx;
-}
-
-/* 7. MoE Router Softmax + Top-K + Renorm + Shared Expert Sigmoid Gate (1 WG, wg_x=32) */
-GZLA_KERNEL void moe_topk_softmax(global const float *restrict router_logits,
-                             global const float *restrict sh_logit,
-                             global unsigned int *restrict exp_ids,
-                             global float *restrict exp_weights,
-                             global float *restrict sh_gate_out,
-                             unsigned int n_exp,
-                             unsigned int top_k, global unsigned int *fault) {
-    unsigned int lane = __builtin_amdgcn_workitem_id_x() & 31u;
-    local float probs[512];
-
-    /* Max for numerical stability */
-    float lmax = -__FLT_MAX__;
-    for (unsigned int i = lane; i < n_exp; i += 32u) {
-        float v = checked_f32(router_logits[i], fault);
-        if (v > lmax) lmax = v;
-    }
-    float gmax = wave32_max(lmax);
-
-    /* Exp & sum */
-    float lsum = 0.0f;
-    for (unsigned int i = lane; i < n_exp; i += 32u) {
-        float e = fast_exp(checked_f32(router_logits[i], fault) - gmax);
-        probs[i] = e;
-        lsum += e;
-    }
-    float inv_sum = 1.0f / wave32_sum(lsum);
-    for (unsigned int i = lane; i < n_exp; i += 32u) {
-        probs[i] *= inv_sum;
-    }
-    __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
-    __builtin_amdgcn_s_barrier();
-
-    /* Top-K selection on lane 0 (n_exp=256, top_k=8 -> ~2000 comparisons = <2 us) */
-    if (lane == 0u) {
-        float wsum = 0.0f;
-        for (unsigned int k = 0; k < top_k; k++) {
-            float best_v = -1.0f;
-            unsigned int best_i = 0u;
-            for (unsigned int i = 0; i < n_exp; i++) {
-                float p = probs[i];
-                if (p > best_v) { best_v = p; best_i = i; }
-            }
-            exp_ids[k] = best_i;
-            exp_weights[k] = best_v;
-            wsum += best_v;
-            probs[best_i] = -2.0f;
-        }
-        float inv_w = (wsum > 0.0f) ? (1.0f / wsum) : 1.0f;
-        for (unsigned int k = 0; k < top_k; k++) {
-            exp_weights[k] *= inv_w;
-        }
-        sh_gate_out[0] = fast_sigmoid(checked_f32(sh_logit[0], fault));
-    }
 }
 
 /* 7b. FUSED Shared-Expert Gate Dot + Parallel Wave32 Register Top-K Softmax (0 LDS, 0 barriers, wg_x=32) */
@@ -661,67 +579,8 @@ GZLA_KERNEL void moe_topk_softmax_shexp(global const float *restrict router_logi
     }
     float sh_logit = checked_f32(wave32_sum(sh_acc), fault);
 
-    /* Load up to 16 router logits/lane into registers (supports n_exp <= 512, 0 LDS, 0 scratch) */
-    float p[16];
-    float lmax = -__FLT_MAX__;
-    #pragma unroll
-    for (unsigned int j = 0; j < 16u; j++) {
-        unsigned int idx = lane + j * 32u;
-        float v = (idx < n_exp) ? checked_f32(router_logits[idx], fault) : -__FLT_MAX__;
-        p[j] = v;
-        if (v > lmax) lmax = v;
-    }
-    float gmax = wave32_max(lmax);
-
-    float lsum = 0.0f;
-    #pragma unroll
-    for (unsigned int j = 0; j < 16u; j++) {
-        unsigned int idx = lane + j * 32u;
-        float e = (idx < n_exp) ? fast_exp(p[j] - gmax) : 0.0f;
-        p[j] = e;
-        lsum += e;
-    }
-    float inv_sum = 1.0f / wave32_sum(lsum);
-    #pragma unroll
-    for (unsigned int j = 0; j < 16u; j++) {
-        /* Padding must never win a tie with underflowed expert probabilities. */
-        float prob = p[j] * inv_sum;
-        p[j] = lane + j * 32u < n_exp ? checked_f32(prob, fault) : -2.0f;
-    }
-
-    /* Parallel wave32 top-K in registers (supports any top_k with 0 scratch) */
-    float wsum = 0.0f;
-    for (unsigned int k = 0; k < top_k; k++) {
-        float lv = -1.0f;
-        unsigned int lj = 0u;
-        #pragma unroll
-        for (unsigned int j = 0; j < 16u; j++) {
-            if (p[j] > lv) { lv = p[j]; lj = j; }
-        }
-        float gv = wave32_max(lv);
-        unsigned int mask = (unsigned int)__builtin_amdgcn_ballot_w32(lv == gv);
-        unsigned int win_lane = (unsigned int)__builtin_ctz(mask);
-        unsigned int my_idx = lane + lj * 32u;
-        unsigned int win_idx = (unsigned int)__builtin_amdgcn_ds_bpermute((int)(win_lane * 4u), (int)my_idx);
-        if (lane == win_lane) {
-            #pragma unroll
-            for (unsigned int j = 0; j < 16u; j++) {
-                if (j == lj) p[j] = -2.0f;
-            }
-        }
-        if (lane == 0u) {
-            exp_ids[k] = win_idx;
-            exp_weights[k] = gv;
-        }
-        wsum += gv;
-    }
-    if (lane == 0u) {
-        float inv_w = (wsum > 0.0f) ? (1.0f / wsum) : 1.0f;
-        for (unsigned int k = 0; k < top_k; k++) {
-            exp_weights[k] *= inv_w;
-        }
-        sh_gate_out[0] = fast_sigmoid(sh_logit);
-    }
+    if (lane == 0u) sh_gate_out[0] = fast_sigmoid(sh_logit);
+    router_topk(router_logits, exp_ids, exp_weights, n_exp, top_k, fault);
 }
 
 /* 7c. FUSED Shared-Expert Gate + Up + SwiGLU (Q4_G32, K multiple of 1024, 8 rows/WG, wg_x=256, LDS x cache) */
@@ -1077,42 +936,6 @@ GZLA_KERNEL void hc_post_combine_rmsnorm_4(global float *restrict res_hc,
     }
 }
 
-/* 14a. GDN causal depthwise conv1d (kern=4) + state update + SiLU (grid_x = 8192, wg_x = 256) */
-GZLA_KERNEL void gdn_conv_silu(global const float *restrict qkv_in,
-                          global float *restrict conv_state,
-                          global const float *restrict conv_w,
-                          global float *restrict conv_out,
-                          unsigned int C) {
-    unsigned int ch = __builtin_amdgcn_workgroup_id_x() * 256u + __builtin_amdgcn_workitem_id_x();
-    if (ch >= C) return;
-    global float *st = conv_state + (unsigned long)ch * 3ul;
-    global const float *w = conv_w + (unsigned long)ch * 4ul;
-    float h0 = st[0], h1 = st[1], h2 = st[2];
-    float x  = qkv_in[ch];
-    float y  = fma(w[0], h0, fma(w[1], h1, fma(w[2], h2, w[3] * x)));
-    st[0] = h1; st[1] = h2; st[2] = x;
-    conv_out[ch] = fast_silu(y);
-}
-
-/* 14b. GDN L2-norm per head on Q (16x128) and K (16x128) in-place (grid_x = 32*32, wg_x = 32) */
-GZLA_KERNEL void gdn_l2_norm(global float *restrict qk,
-                        unsigned int head_dim,
-                        float eps) {
-    unsigned int h    = __builtin_amdgcn_workgroup_id_x();
-    unsigned int lane = __builtin_amdgcn_workitem_id_x();
-    global float *xh  = qk + (unsigned long)h * head_dim;
-    float ss = 0.0f;
-    for (unsigned int i = lane; i < head_dim; i += 32u) {
-        float v = xh[i];
-        ss = fma(v, v, ss);
-    }
-    ss = wave32_sum(ss);
-    float inv_l2 = __builtin_amdgcn_rsqf(ss + eps);
-    for (unsigned int i = lane; i < head_dim; i += 32u) {
-        xh[i] *= inv_l2;
-    }
-}
-
 /* 14b2. FUSED GDN causal conv1d + SiLU + Q/K L2-norm (grid_x = 64*32, wg_x = 32, 1 head=128ch/WG) */
 GZLA_KERNEL void gdn_conv_silu_l2(global const float *restrict qkv_in,
                              global float *restrict conv_state,
@@ -1152,63 +975,7 @@ GZLA_KERNEL void gdn_conv_silu_l2(global const float *restrict qkv_in,
     }
 }
 
-/* 14c. GDN beta = sigmoid(ba[0..31]), g = softplus(ba[32..63] + dt) * ssm_a (1 WG, wg_x=32) */
-GZLA_KERNEL void gdn_beta_gate(global const float *restrict ba,
-                          global const float *restrict ssm_dt,
-                          global const float *restrict ssm_a,
-                          global float *restrict beta_out,
-                          global float *restrict g_out,
-                          unsigned int n_v_heads) {
-    unsigned int h = __builtin_amdgcn_workitem_id_x();
-    if (h >= n_v_heads) return;
-    beta_out[h] = fast_sigmoid(ba[h]);
-    g_out[h]    = fast_softplus(ba[n_v_heads + h] + ssm_dt[h]) * ssm_a[h];
-}
-
-/* 15. Gated DeltaNet recurrence (32 V-heads x 128 rows = 4096 rows, 4 rows/WG, wg_x=128) */
-GZLA_KERNEL void gdn_recurrence(global const float4 *restrict q,
-                           global const float4 *restrict k,
-                           global const float *restrict v,
-                           global const float *restrict beta,
-                           global const float *restrict g,
-                           global float4 *restrict state,
-                           global float *restrict out,
-                           unsigned int n_k_heads,
-                           unsigned int n_v_heads) {
-    unsigned int tid     = __builtin_amdgcn_workitem_id_x();
-    unsigned int wave_id = tid >> 5;
-    unsigned int lane    = tid & 31u;
-    unsigned int grow    = __builtin_amdgcn_workgroup_id_x() * 4u + wave_id;
-    unsigned int h       = grow >> 7;     /* 0..31 */
-    unsigned int j       = grow & 127u;   /* 0..127 */
-    if (h >= n_v_heads) return;
-
-    unsigned int kh = h % n_k_heads; /* 0..15 */
-    float decay = fast_exp(g[h]);
-    float bval  = beta[h];
-    float vj    = v[(unsigned long)h * 128ul + j];
-
-    /* State row j of head h: 128 floats = 32 float4s (1 float4 per lane) */
-    global float4 *s_ptr = state + ((unsigned long)h * 128ul + j) * 32ul;
-    float4 sv = s_ptr[lane] * decay;
-    float4 kv = k[(unsigned long)kh * 32ul + lane];
-    float4 qv = q[(unsigned long)kh * 32ul + lane];
-
-    float pk = fma(sv.x, kv.x, fma(sv.y, kv.y, fma(sv.z, kv.z, sv.w * kv.w)));
-    float pred = wave32_sum(pk);
-    float delta = (vj - pred) * bval;
-
-    sv = fma((float4)(delta), kv, sv);
-    s_ptr[lane] = sv;
-
-    float pq = fma(sv.x, qv.x, fma(sv.y, qv.y, fma(sv.z, qv.z, sv.w * qv.w)));
-    float o  = wave32_sum(pq) * 0.08838834764831844f; /* 1 / sqrt(128) */
-    if (lane == 0u) {
-        out[(unsigned long)h * 128ul + j] = o;
-    }
-}
-
-/* 15b. FUSED GDN beta/decay + recurrence (eliminates 30 gdn_beta_gate dispatches) */
+/* 15b. FUSED GDN beta/decay + recurrence */
 GZLA_KERNEL void gdn_recurrence_fused(global const float4 *restrict q,
                                  global const float4 *restrict k,
                                  global const float *restrict v,
@@ -1514,94 +1281,8 @@ GZLA_KERNEL void ple_dilated_conv_add(global const float *restrict normed,
 }
 
 /* ======================================================================
- * 20. Native MTP Speculative Decoding & F32 MoE Helpers (0 LDS, 0 scratch)
+ * 20. Native MTP Speculative Decoding (0 LDS, 0 scratch)
  * ====================================================================== */
-
-/* 20a. F32 MoE Gate + Up + SwiGLU (for Q8_0-dequantized MTP experts, 8 rows/WG, wg_x=128, grid_y=top_k) */
-GZLA_KERNEL void moe_gate_up_swiglu_f32(global const float4 *restrict w_gate_exps,
-                                   global const float4 *restrict w_up_exps,
-                                   global const float4 *restrict x,
-                                   global const unsigned int *restrict exp_ids,
-                                   global float *restrict act_out,
-                                   unsigned int F,
-                                   unsigned int K) {
-    unsigned int tid     = __builtin_amdgcn_workitem_id_x();
-    unsigned int wave_id = tid >> 5;
-    unsigned int lane    = tid & 31u;
-    unsigned int row0    = (__builtin_amdgcn_workgroup_id_x() * 4u + wave_id) * 2u;
-    unsigned int k_idx   = __builtin_amdgcn_workgroup_id_y();
-    if (row0 >= F) return;
-    unsigned int valid1  = (row0 + 1u < F);
-
-    unsigned int e  = exp_ids[k_idx];
-    unsigned int k4 = K >> 2;
-    unsigned long exp_stride = (unsigned long)F * k4;
-    global const float4 *rg0 = w_gate_exps + (unsigned long)e * exp_stride + (unsigned long)row0 * k4;
-    global const float4 *ru0 = w_up_exps   + (unsigned long)e * exp_stride + (unsigned long)row0 * k4;
-    global const float4 *rg1 = rg0 + (valid1 ? (unsigned long)k4 : 0ul);
-    global const float4 *ru1 = ru0 + (valid1 ? (unsigned long)k4 : 0ul);
-
-    float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
-    for (unsigned int i = lane; i < k4; i += 32u) {
-        float4 xv = x[i];
-        float4 g0 = rg0[i];
-        float4 u0 = ru0[i];
-        ag0 = fma(g0.x, xv.x, fma(g0.y, xv.y, fma(g0.z, xv.z, fma(g0.w, xv.w, ag0))));
-        au0 = fma(u0.x, xv.x, fma(u0.y, xv.y, fma(u0.z, xv.z, fma(u0.w, xv.w, au0))));
-        if (valid1) {
-            float4 g1 = rg1[i];
-            float4 u1 = ru1[i];
-            ag1 = fma(g1.x, xv.x, fma(g1.y, xv.y, fma(g1.z, xv.z, fma(g1.w, xv.w, ag1))));
-            au1 = fma(u1.x, xv.x, fma(u1.y, xv.y, fma(u1.z, xv.z, fma(u1.w, xv.w, au1))));
-        }
-    }
-    float tg0 = wave32_sum(ag0);
-    float tu0 = wave32_sum(au0);
-    if (lane == 0u) act_out[(unsigned long)k_idx * F + row0] = fast_silu(tg0) * tu0;
-    if (valid1) {
-        float tg1 = wave32_sum(ag1);
-        float tu1 = wave32_sum(au1);
-        if (lane == 0u) act_out[(unsigned long)k_idx * F + row0 + 1u] = fast_silu(tg1) * tu1;
-    }
-}
-
-/* 20b. F32 MoE Down + Weighted Sum + Shared Expert Add (4 rows/WG, wg_x=128) */
-GZLA_KERNEL void moe_down_reduce_f32(global const float4 *restrict w_down_exps,
-                                global const float4 *restrict act_exps,
-                                global const unsigned int *restrict exp_ids,
-                                global const float *restrict exp_weights,
-                                global const float *restrict sh_down,
-                                global const float *restrict sh_gate,
-                                global float *restrict out,
-                                unsigned int D,
-                                unsigned int F,
-                                unsigned int top_k) {
-    unsigned int tid     = __builtin_amdgcn_workitem_id_x();
-    unsigned int wave_id = tid >> 5;
-    unsigned int lane    = tid & 31u;
-    unsigned int row     = __builtin_amdgcn_workgroup_id_x() * 4u + wave_id;
-    if (row >= D) return;
-
-    unsigned int f4 = F >> 2;
-    unsigned long exp_stride = (unsigned long)D * f4;
-    float total = 0.0f;
-    for (unsigned int k = 0; k < top_k; k++) {
-        unsigned int e = exp_ids[k];
-        float ew = exp_weights[k];
-        global const float4 *rp = w_down_exps + (unsigned long)e * exp_stride + (unsigned long)row * f4;
-        global const float4 *xp = act_exps + (unsigned long)k * f4;
-        float acc = 0.0f;
-        for (unsigned int i = lane; i < f4; i += 32u) {
-            float4 wv = rp[i];
-            float4 xv = xp[i];
-            acc = fma(wv.x, xv.x, fma(wv.y, xv.y, fma(wv.z, xv.z, fma(wv.w, xv.w, acc))));
-        }
-        total = fma(ew, wave32_sum(acc), total);
-    }
-    if (lane == 0u) {
-        out[row] = fma(sh_gate[0], sh_down[row], total);
-    }
-}
 
 /* 20c. MTP concat [e_norm(D), h_norm(D or mean-over-4-HC)] -> out_2d[2*D] (grid_x=D, wg_x=256) */
 GZLA_KERNEL void mtp_concat_eh(global const float *restrict e_norm,

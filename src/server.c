@@ -31,22 +31,17 @@ static double now_sec(void) {
 typedef struct {
     int fd;
     bool peer_gone;
+    bool loopback;
     double send_wait_left;
 } connection_t;
 
 static bool disconnected(connection_t *conn) {
     if (conn->peer_gone) return true;
-    char byte;
-    ssize_t n = recv(conn->fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
-    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+    /* A TCP FIN gives POLLRDHUP in CLOSE_WAIT, even with unread bytes.
+     * Generation clients must keep their write side open for the response. */
+    struct pollfd p = { .fd = conn->fd, .events = POLLRDHUP };
+    if (poll(&p, 1, 0) > 0 && (p.revents & (POLLRDHUP | POLLHUP | POLLERR | POLLNVAL)))
         conn->peer_gone = true;
-    if (n == 0) {
-        /* A client can shutdown(SHUT_WR) and still read the response. EOF
-         * alone is ambiguous, so only cancel on a hangup or socket error. */
-        struct pollfd p = { .fd = conn->fd };
-        if (poll(&p, 1, 0) > 0 && (p.revents & (POLLHUP | POLLERR | POLLNVAL)))
-            conn->peer_gone = true;
-    }
     return conn->peer_gone;
 }
 
@@ -76,6 +71,8 @@ static ssize_t send_all(connection_t *conn, const void *buf, size_t len) {
     return sent == len ? (ssize_t)sent : -1;
 }
 
+#define CORS_ORIGIN "Access-Control-Allow-Origin: *\r\n"
+
 static void send_json(connection_t *conn, int status, const char *status_text, const char *body) {
     size_t blen = strlen(body);
     char hdr[512];
@@ -83,9 +80,8 @@ static void send_json(connection_t *conn, int status, const char *status_text, c
         "HTTP/1.1 %d %s\r\n"
         "Content-Type: application/json\r\n"
         "Content-Length: %zu\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
-        "Connection: close\r\n\r\n",
-        status, status_text, blen);
+        "%sConnection: close\r\n\r\n",
+        status, status_text, blen, conn->loopback ? CORS_ORIGIN : "");
     send_all(conn, hdr, (size_t)hlen);
     send_all(conn, body, blen);
 }
@@ -98,20 +94,22 @@ static void send_error_json(connection_t *conn, int status, const char *status_t
 }
 
 static void send_sse_headers(connection_t *conn) {
-    const char *hdr =
+    char hdr[256];
+    int len = snprintf(hdr, sizeof(hdr),
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: text/event-stream\r\n"
         "Cache-Control: no-cache\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
-        "Connection: close\r\n\r\n";
-    send_all(conn, hdr, strlen(hdr));
+        "%sConnection: close\r\n\r\n", conn->loopback ? CORS_ORIGIN : "");
+    send_all(conn, hdr, (size_t)len);
 }
 
-/* Escape raw bytes as JSON string contents (no surrounding quotes) */
-static size_t json_escape(const char *src, size_t slen, char *dst, size_t dcap) {
+/* Return bytes consumed. A non-final SSE chunk leaves at most three bytes
+ * of a partial UTF-8 sequence for the next token. Replace malformed input
+ * and any unfinished final character with U+FFFD. */
+static size_t json_escape(const char *src, size_t slen, char *dst, size_t dcap, bool final) {
     if (dcap == 0) return 0;
-    size_t o = 0;
-    for (size_t i = 0; i < slen && o + 8 < dcap; i++) {
+    size_t i = 0, o = 0;
+    for (; i < slen && o + 8 < dcap; i++) {
         unsigned char c = (unsigned char)src[i];
         if (c == '"')       { dst[o++] = '\\'; dst[o++] = '"'; }
         else if (c == '\\') { dst[o++] = '\\'; dst[o++] = '\\'; }
@@ -121,10 +119,32 @@ static size_t json_escape(const char *src, size_t slen, char *dst, size_t dcap) 
         else if (c == '\b') { dst[o++] = '\\'; dst[o++] = 'b'; }
         else if (c == '\f') { dst[o++] = '\\'; dst[o++] = 'f'; }
         else if (c < 0x20)  { o += (size_t)snprintf(dst + o, dcap - o, "\\u%04x", c); }
-        else                { dst[o++] = (char)c; }
+        else if (c < 0x80)  { dst[o++] = (char)c; }
+        else {
+            size_t width = c < 0xc2 || c > 0xf4 ? 0 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
+            size_t n = 1;
+            while (n < width && i + n < slen) {
+                unsigned char b = (unsigned char)src[i + n];
+                if ((b & 0xc0) != 0x80) break;
+                /* Exclude overlong encodings, surrogate halves and values above U+10FFFF. */
+                if (n == 1 && ((c == 0xe0 && b < 0xa0) || (c == 0xed && b >= 0xa0) ||
+                               (c == 0xf0 && b < 0x90) || (c == 0xf4 && b >= 0x90))) break;
+                ++n;
+            }
+            if (n == width) {
+                memcpy(dst + o, src + i, n);
+                o += n;
+            } else if (!final && n < width && i + n == slen) {
+                break;
+            } else {
+                memcpy(dst + o, "\\ufffd", 6);
+                o += 6;
+            }
+            i += n - 1;
+        }
     }
     dst[o] = '\0';
-    return o;
+    return i;
 }
 
 /* ======================================================================
@@ -699,15 +719,16 @@ static void handle_tokenize(connection_t *conn, gzla_qwen4_t *model, const char 
     free(resp);
 }
 
-static int send_sse_delta(connection_t *conn, long now_ts, const char *esc_model, bool is_chat,
-                          bool *sent_role, const char *text, size_t len) {
+static ssize_t send_sse_delta(connection_t *conn, long now_ts, const char *esc_model, bool is_chat,
+                              bool *sent_role, const char *text, size_t len, bool final) {
     if (len == 0) return 0;
     size_t ecap = len * 6u + 32u;
     size_t ccap = ecap + strlen(esc_model) + 512u;
     char *esc = (char *)malloc(ecap);
     char *chunk = (char *)malloc(ccap);
     if (!esc || !chunk) { free(esc); free(chunk); return -1; }
-    json_escape(text, len, esc, ecap);
+    size_t consumed = json_escape(text, len, esc, ecap, final);
+    if (!consumed) { free(esc); free(chunk); return 0; }
     if (is_chat) {
         if (!*sent_role) {
             *sent_role = true;
@@ -727,7 +748,7 @@ static int send_sse_delta(connection_t *conn, long now_ts, const char *esc_model
             "\"model\":\"%s\",\"choices\":[{\"index\":0,\"text\":\"%s\",\"finish_reason\":null}]}\n\n",
             now_ts, now_ts, esc_model, esc);
     }
-    int rc = (send_all(conn, chunk, strlen(chunk)) < 0) ? -1 : 0;
+    ssize_t rc = send_all(conn, chunk, strlen(chunk)) < 0 ? -1 : (ssize_t)consumed;
     free(esc);
     free(chunk);
     return rc;
@@ -835,13 +856,14 @@ static void handle_generate(connection_t *conn, gzla_qwen4_t *model, const char 
 
     long now_ts = (long)time(NULL);
     char esc_model[512];
-    json_escape(model_id, strlen(model_id), esc_model, sizeof(esc_model));
+    json_escape(model_id, strlen(model_id), esc_model, sizeof(esc_model), true);
 
     size_t out_cap = 65536;
     char *out_buf = (char *)calloc(1, out_cap);
     if (!out_buf) { send_error_json(conn, 500, "Internal Server Error", "oom", "server_error"); return; }
     size_t out_len = 0;
-    char pending[GZLA_MAX_STOP_LEN + 512];
+    char piece[256];
+    char pending[GZLA_MAX_STOP_LEN + 3 + sizeof(piece)];
     size_t pend_len = 0;
     bool sent_role = false;
     const char *finish_reason = "length";
@@ -850,56 +872,34 @@ static void handle_generate(connection_t *conn, gzla_qwen4_t *model, const char 
 
     double t_dec0 = now_sec();
     int n_gen = 0;
-    bool hit_stop = false;
     int32_t spec_buf[Q4_MTP_MAX_DRAFT + 1];
     int spec_pos = 0, spec_len = 0;
     for (int step = 0; step < max_tokens && !g_stop; step++) {
-        if (conn->peer_gone || (!stream && step % 8 == 0 && disconnected(conn))) break;
+        if (disconnected(conn)) break;
         if (next_tok == eos ||
             (im_end >= 0 && next_tok == im_end) ||
             (eot >= 0 && next_tok == eot)) {
             finish_reason = "stop";
             break;
         }
-        char piece[256];
         size_t plen = gzla_gguf_decode_token(&model->gguf, next_tok, piece, sizeof(piece));
         n_gen++;
         if (stream) {
-            if (stops.count == 0) {
-                if (send_sse_delta(conn, now_ts, esc_model, is_chat, &sent_role, piece, plen) < 0) break;
-            } else {
-                if (pend_len + plen >= sizeof(pending)) {
-                    /* Flush safe prefix if pending buffer fills */
-                    size_t hold = gzla_server_stop_holdback(pending, pend_len, &stops);
-                    size_t emit = pend_len - hold;
-                    if (emit > 0) {
-                        if (send_sse_delta(conn, now_ts, esc_model, is_chat, &sent_role, pending, emit) < 0) break;
-                        memmove(pending, pending + emit, hold);
-                        pend_len = hold;
-                    }
-                }
-                if (pend_len + plen < sizeof(pending)) {
-                    memcpy(pending + pend_len, piece, plen);
-                    pend_len += plen;
-                }
-                size_t match_pos = 0;
-                if (gzla_server_check_stop(pending, pend_len, &stops, &match_pos)) {
-                    if (match_pos > 0) {
-                        send_sse_delta(conn, now_ts, esc_model, is_chat, &sent_role, pending, match_pos);
-                    }
-                    pend_len = 0;
-                    finish_reason = "stop";
-                    hit_stop = true;
-                    break;
-                }
-                size_t hold = gzla_server_stop_holdback(pending, pend_len, &stops);
-                size_t emit = pend_len - hold;
-                if (emit > 0) {
-                    if (send_sse_delta(conn, now_ts, esc_model, is_chat, &sent_role, pending, emit) < 0) break;
-                    memmove(pending, pending + emit, hold);
-                    pend_len = hold;
-                }
+            /* Retain a possible stop prefix plus an incomplete code point. */
+            memcpy(pending + pend_len, piece, plen);
+            pend_len += plen;
+            size_t match_pos;
+            if (gzla_server_check_stop(pending, pend_len, &stops, &match_pos)) {
+                pend_len = match_pos;
+                finish_reason = "stop";
+                break;
             }
+            size_t hold = gzla_server_stop_holdback(pending, pend_len, &stops);
+            ssize_t sent = send_sse_delta(conn, now_ts, esc_model, is_chat, &sent_role,
+                                          pending, pend_len - hold, false);
+            if (sent < 0) { free(out_buf); return; }
+            pend_len -= (size_t)sent;
+            memmove(pending, pending + sent, pend_len);
         } else {
             if (out_len + plen + 1 >= out_cap) {
                 size_t ncap = out_cap * 2u;
@@ -924,7 +924,6 @@ static void handle_generate(connection_t *conn, gzla_qwen4_t *model, const char 
                     out_len = scan_off + rel_match;
                     out_buf[out_len] = '\0';
                     finish_reason = "stop";
-                    hit_stop = true;
                     break;
                 }
             }
@@ -956,7 +955,6 @@ static void handle_generate(connection_t *conn, gzla_qwen4_t *model, const char 
         }
     }
     if (g_stop || conn->peer_gone) { free(out_buf); return; }
-    (void)hit_stop;
     double t_dec = now_sec() - t_dec0;
     double pf_ms  = t_pf * 1000.0;
     double dec_ms = t_dec * 1000.0;
@@ -966,9 +964,9 @@ static void handle_generate(connection_t *conn, gzla_qwen4_t *model, const char 
     double dec_ms_per_tok = (n_gen > 1) ? (dec_ms / (double)(n_gen - 1)) : 0.0;
 
     if (stream) {
-        if (pend_len > 0) {
-            send_sse_delta(conn, now_ts, esc_model, is_chat, &sent_role, pending, pend_len);
-            pend_len = 0;
+        if (send_sse_delta(conn, now_ts, esc_model, is_chat, &sent_role, pending, pend_len, true) < 0) {
+            free(out_buf);
+            return;
         }
         char fin[1024];
         if (is_chat) {
@@ -1008,7 +1006,7 @@ static void handle_generate(connection_t *conn, gzla_qwen4_t *model, const char 
             send_error_json(conn, 500, "Internal Server Error", "oom", "server_error");
             return;
         }
-        json_escape(out_buf ? out_buf : "", out_len, esc, ecap);
+        json_escape(out_buf, out_len, esc, ecap, true);
         if (is_chat) {
             snprintf(resp, rcap,
                 "{\"id\":\"gzla-%ld\",\"object\":\"chat.completion\",\"created\":%ld,\"model\":\"%s\","
@@ -1113,7 +1111,7 @@ int gzla_server_run(gzla_qwen4_t *model, const char *model_id, const char *host,
     if (!req) { close(sfd); return -1; }
 
     char esc_model[512];
-    json_escape(model_id, strlen(model_id), esc_model, sizeof(esc_model));
+    json_escape(model_id, strlen(model_id), esc_model, sizeof(esc_model), true);
 
     int rc = 0;
     while (!g_stop && !model->kfd.faulted) {
@@ -1133,7 +1131,8 @@ int gzla_server_run(gzla_qwen4_t *model, const char *model_id, const char *host,
             }
             break;
         }
-        connection_t conn = { .fd = cfd, .send_wait_left = 15.0 };
+        connection_t conn = { .fd = cfd, .send_wait_left = 15.0,
+                              .loopback = (ntohl(addr.sin_addr.s_addr) >> 24) == 127 };
         struct timeval timeout = { .tv_sec = 15 };
         if (setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout))) {
             perror("socket timeout");
@@ -1197,7 +1196,10 @@ int gzla_server_run(gzla_qwen4_t *model, const char *model_id, const char *host,
         if (!strcmp(method, "POST") && !valid_request_json(body)) {
             send_error_json(&conn, 400, "Bad Request", "malformed JSON", "invalid_request_error");
         } else if (strcmp(method, "OPTIONS") == 0) {
-            const char *opt_resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n";
+            const char *opt_resp = conn.loopback ?
+                "HTTP/1.1 204 No Content\r\n" CORS_ORIGIN "Access-Control-Allow-Headers: *\r\n"
+                "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n" :
+                "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
             send_all(&conn, opt_resp, strlen(opt_resp));
         } else if (strcmp(method, "GET") == 0 && strcmp(path, "/health") == 0) {
             send_json(&conn, 200, "OK", "{\"status\":\"ok\",\"engine\":\"gorgonzola\",\"backend\":\"dev-kfd-baremetal\"}");

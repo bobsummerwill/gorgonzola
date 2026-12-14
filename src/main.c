@@ -63,17 +63,27 @@ static int argmax_top5(const float *logits, uint32_t n, const gzla_gguf_t *g, bo
 }
 
 static int positive_int(const char *s) {
+    if (*s < '0' || *s > '9') return -1;
     char *end;
     errno = 0;
     long n = strtol(s, &end, 10);
     return errno || *end || n < 1 || n >= INT_MAX ? -1 : (int)n;
 }
 
+static int parse_mtp_steps(const char *s) {
+    int n = positive_int(s);
+    if (n > 0 && n <= Q4_MTP_MAX_DRAFT) return n;
+    fprintf(stderr, "Invalid MTP steps (expected 1..%d): %s\n", Q4_MTP_MAX_DRAFT, s);
+    return -1;
+}
+
 static int parse_flags(int argc, char **argv, int start_idx,
                        const char **pos_out, int max_pos,
                        const char **mtp_model_out, uint32_t *mtp_steps_out, bool *dry_run) {
     const char *mtp_model = getenv("GZLA_MTP_MODEL");
-    uint32_t mtp_steps = getenv("GZLA_MTP_STEPS") ? (uint32_t)strtoul(getenv("GZLA_MTP_STEPS"), NULL, 10) : 3u;
+    const char *steps = getenv("GZLA_MTP_STEPS");
+    int mtp_steps = steps ? parse_mtp_steps(steps) : 3;
+    if (mtp_steps < 0) return -1;
     int n_pos = 0;
     for (int i = start_idx; i < argc; i++) {
         if ((!strcmp(argv[i], "--mtp-model") || !strcmp(argv[i], "--mtp-steps")) &&
@@ -82,10 +92,10 @@ static int parse_flags(int argc, char **argv, int start_idx,
             mtp_model = argv[++i];
         } else if (strncmp(argv[i], "--mtp-model=", 12) == 0) {
             mtp_model = argv[i] + 12;
-        } else if (strcmp(argv[i], "--mtp-steps") == 0) {
-            mtp_steps = (uint32_t)strtoul(argv[++i], NULL, 10);
-        } else if (strncmp(argv[i], "--mtp-steps=", 12) == 0) {
-            mtp_steps = (uint32_t)strtoul(argv[i] + 12, NULL, 10);
+        } else if (!strcmp(argv[i], "--mtp-steps")) {
+            mtp_steps = parse_mtp_steps(argv[++i]);
+        } else if (!strncmp(argv[i], "--mtp-steps=", 12)) {
+            mtp_steps = parse_mtp_steps(argv[i] + 12);
         } else if (!strcmp(argv[i], "--dry-run")) {
             *dry_run = true;
         } else if (!strncmp(argv[i], "--", 2) || n_pos == max_pos) {
@@ -94,9 +104,8 @@ static int parse_flags(int argc, char **argv, int start_idx,
         } else {
             pos_out[n_pos++] = argv[i];
         }
+        if (mtp_steps < 0) return -1;
     }
-    if (mtp_steps == 0u) mtp_steps = 3u;
-    if (mtp_steps > Q4_MTP_MAX_DRAFT) mtp_steps = Q4_MTP_MAX_DRAFT;
     *mtp_model_out = mtp_model;
     *mtp_steps_out = mtp_steps;
     return n_pos;
