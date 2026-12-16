@@ -5,154 +5,114 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "quant.h"
+
+/*
+ * Zero-copy GGUF v2/v3 reader (single file or split -0000N-of-0000M.gguf).
+ * Every shard is mmap'd read-only; tensors point straight into the mapping.
+ * Metadata is kept as typed views so model code reads what it needs.
+ */
+
 #define GZLA_GGUF_MAX_SHARDS 16
 
-/* GGML tensor types used in GGUF v3 */
-typedef enum {
-    GGML_TYPE_F32    = 0,
-    GGML_TYPE_F16    = 1,
-    GGML_TYPE_Q4_0   = 2,
-    GGML_TYPE_Q4_1   = 3,
-    GGML_TYPE_Q5_0   = 6,
-    GGML_TYPE_Q5_1   = 7,
-    GGML_TYPE_Q8_0   = 8,
-    GGML_TYPE_Q4_K   = 12,
-    GGML_TYPE_Q5_K   = 13,
-    GGML_TYPE_Q6_K   = 14,
-    GGML_TYPE_IQ4_NL = 20,
-    GGML_TYPE_BF16   = 30,
-} ggml_type_t;
+enum {
+    GGUF_TYPE_UINT8 = 0, GGUF_TYPE_INT8 = 1, GGUF_TYPE_UINT16 = 2, GGUF_TYPE_INT16 = 3,
+    GGUF_TYPE_UINT32 = 4, GGUF_TYPE_INT32 = 5, GGUF_TYPE_FLOAT32 = 6, GGUF_TYPE_BOOL = 7,
+    GGUF_TYPE_STRING = 8, GGUF_TYPE_ARRAY = 9, GGUF_TYPE_UINT64 = 10, GGUF_TYPE_INT64 = 11,
+    GGUF_TYPE_FLOAT64 = 12,
+};
 
 typedef struct {
     char        name[128];
     uint32_t    ndims;
-    uint64_t    ne[4];        /* ne[0] = inner (K), ne[1] = rows (M), ne[2] = experts */
-    uint32_t    type;
-    uint64_t    offset;       /* relative to data_start */
-    const void *data;         /* direct pointer into mmap'd file */
+    uint64_t    ne[4];        /* ne[0] = row length (K), ne[1] = rows, ne[2] = experts */
+    uint32_t    type;         /* GQ_* (ggml type id) */
+    uint32_t    shard;
+    uint64_t    offset;       /* relative to the shard data section */
+    const void *data;         /* direct pointer into the mmap'd shard */
     size_t      nbytes;
 } gzla_gguf_tensor_t;
 
+/* Array view: count elements of elem_type starting at data (strings: GGUF encoded). */
 typedef struct {
-    char     arch[64];
-    uint32_t n_layer;
-    uint32_t n_embd;
-    uint32_t n_head;
-    uint32_t n_head_kv;
-    uint32_t head_dim;
-    uint32_t n_rot;
-    uint32_t n_expert;
-    uint32_t n_expert_used;
-    uint32_t n_ff_exp;
-    uint32_t n_ff_shexp;
-    uint32_t full_attn_interval;
-    uint32_t hc_count;
-    uint32_t hc_lowrank;
-    uint32_t ssm_conv_kernel;
-    uint32_t ssm_state_size;
-    uint32_t ssm_group_count;
-    uint32_t ssm_dt_rank;
-    uint32_t ssm_inner_size;
-    float    rms_norm_eps;
-    float    rope_freq_base;
+    uint32_t       elem_type;
+    uint64_t       count;
+    const uint8_t *data;
+    size_t         bytes;
+} gzla_gguf_array_t;
 
-    /* PLE n-gram embedding params */
-    int32_t  ple_layer;              /* -1 if none */
-    uint32_t ple_ngram_size;
-    uint32_t ple_heads_per_ngram;
-    uint32_t ple_n_heads;
-    uint32_t ple_conv_kernel;
-    uint32_t ple_head_dim;
-    int32_t  ple_eos_token_id;
-    uint64_t ple_multipliers[8];
-    uint64_t ple_head_offsets[32];
-    uint64_t ple_head_vocab_sizes[32];
-
-    /* Tokenizer */
-    uint32_t vocab_size;
-    int32_t  bos_token_id;
-    int32_t  eos_token_id;
-} gzla_qwen4_hparams_t;
-
-typedef struct {
-    int                   fd;
-    void                 *map_base;
-    size_t                map_size;
-    uint64_t              data_start;
-    uint32_t              alignment;
-    uint32_t              n_shards;
+typedef struct gzla_gguf {
+    uint32_t              split_count;     /* 0 for a single file */
+    uint32_t              n_shards;        /* shards described (opened or missing) */
+    uint32_t              n_missing;
     int                   shard_fds[GZLA_GGUF_MAX_SHARDS];
     void                 *shard_bases[GZLA_GGUF_MAX_SHARDS];
     size_t                shard_sizes[GZLA_GGUF_MAX_SHARDS];
-    uint32_t              split_no;
-    uint32_t              split_count;
+    bool                  shard_missing[GZLA_GGUF_MAX_SHARDS];
+    uint64_t              data_start;      /* primary shard */
+    uint32_t              alignment;
     uint64_t              split_tensors_count;
+
     uint32_t              n_tensors;
     gzla_gguf_tensor_t   *tensors;
-    gzla_qwen4_hparams_t  hp;
+    uint32_t             *tensor_ht;       /* open addressing over tensor names */
+    uint32_t              tensor_ht_mask;
+
     struct gzla_metadata *metadata;
     size_t                metadata_cap;
+    size_t                n_metadata;
+    char                  arch[64];
 
-    /* Vocab strings (pointing into mmap or heap) */
+    /* Tokenizer (views into the mapping) */
     uint32_t              n_vocab;
-    char                **vocab_tokens;
+    const char          **vocab_tokens;
     uint32_t             *vocab_lens;
+    int32_t              *vocab_types;     /* tokenizer.ggml.token_type, 1 if absent */
     int32_t              *tok_ht_ids;
     uint32_t              tok_ht_mask;
     uint32_t              max_tok_len;
+    int32_t              *specials;        /* control / user-defined ids, longest first */
+    uint32_t              n_specials;
+    bool                  special_prefix[256];
+    struct gzla_bpe      *bpe;
+    int32_t               bos_token_id;
+    int32_t               eos_token_id;
 } gzla_gguf_t;
 
+/* Open all shards; fail if any is missing. */
 int  gzla_gguf_open(const char *path, gzla_gguf_t *g);
-/* Draft-only parser permits absent vocabulary. Pairing must validate its IDs. */
-int  gzla_gguf_open_draft(const char *path, gzla_gguf_t *g);
-bool gzla_gguf_has_key(const gzla_gguf_t *g, const char *key);
-bool gzla_gguf_valid_ids(const gzla_gguf_t *g, uint32_t vocab_size);
+/* As above, but shards whose files do not exist are skipped (their tensors are
+ * absent). Used by TP rank 1, which never reads per_layer_token_embd. */
+int  gzla_gguf_open_ex(const char *path, gzla_gguf_t *g, bool allow_missing_shards);
 void gzla_gguf_close(gzla_gguf_t *g);
 const gzla_gguf_tensor_t *gzla_gguf_find(const gzla_gguf_t *g, const char *name);
 
-/* Scalar fp16/bf16 conversion */
-float gzla_fp16_to_f32(uint16_t h);
-float gzla_bf16_to_f32(uint16_t b);
+/* Typed metadata access (primary shard). Integers accept any GGUF int type. */
+bool gzla_gguf_has_key(const gzla_gguf_t *g, const char *key);
+bool gzla_gguf_get_u64(const gzla_gguf_t *g, const char *key, uint64_t *out);
+bool gzla_gguf_get_i64(const gzla_gguf_t *g, const char *key, int64_t *out);
+bool gzla_gguf_get_f32(const gzla_gguf_t *g, const char *key, float *out);
+bool gzla_gguf_get_bool(const gzla_gguf_t *g, const char *key, bool *out);
+bool gzla_gguf_get_str(const gzla_gguf_t *g, const char *key, const char **s, size_t *len);
+bool gzla_gguf_get_arr(const gzla_gguf_t *g, const char *key, gzla_gguf_array_t *arr);
+/* Integer element i of a numeric array (signed values are sign-extended). */
+bool gzla_gguf_arr_i64(const gzla_gguf_array_t *arr, uint64_t i, int64_t *out);
+bool gzla_gguf_arr_f32(const gzla_gguf_array_t *arr, uint64_t i, float *out);
+/* First metadata key equal to "<arch>.<name>", else any key ending in ".<name>". */
+const char *gzla_gguf_find_key(const gzla_gguf_t *g, const char *name, char *buf, size_t cap);
 
-/* Dequantize a single Q4_0 row of K elements to F32 */
-void  gzla_dequant_q4_0_row(const void *src, float *dst, uint32_t K);
-/* Dequantize a single Q4_1 row of K elements to F32 */
-void  gzla_dequant_q4_1_row(const void *src, float *dst, uint32_t K);
-/* Dequantize a single Q8_0 / Q5_1 / Q4_K / Q5_K / Q6_K / IQ4_NL row of K elements to F32 */
-void   gzla_dequant_q8_0_row(const void *src, float *dst, uint32_t K);
-void   gzla_dequant_q5_1_row(const void *src, float *dst, uint32_t K);
-void   gzla_dequant_q4_k_row(const void *src, float *dst, uint32_t K);
-void   gzla_dequant_q5_k_row(const void *src, float *dst, uint32_t K);
-void   gzla_dequant_q6_k_row(const void *src, float *dst, uint32_t K);
-void   gzla_dequant_iq4_nl_row(const void *src, float *dst, uint32_t K);
-/* Generic row byte size & row dequantizer for any supported GGML type */
-size_t gzla_gguf_row_bytes(uint32_t type, uint32_t K);
-int    gzla_dequant_row(uint32_t type, const void *src, float *dst, uint32_t K);
-/* Dequantize F16/BF16 array to F32 */
-void   gzla_dequant_f16(const uint16_t *src, float *dst, size_t n);
-void   gzla_dequant_bf16(const uint16_t *src, float *dst, size_t n);
-
-/*
- * Lossless wave32-swizzled repackers (Q4_0 -> Q4_G32, Q4_1 -> Q4A_G32).
- * Layout per group-block of L lanes (L=32 if K%1024==0, L=16 if K==512, L=8 if K==256):
- *   Q4_G32  : float scales[L] + uint8 quants[L * 16]   (20 * L bytes per 32*L weights)
- *   Q4A_G32 : float scales[L] + float mins[L] + uint8 quants[L * 16] (24 * L bytes per 32*L weights)
- * Note: Q4_G32 nibbles are signed 4-bit [-8..+7]; Q4A_G32 nibbles are unsigned 4-bit [0..15].
- */
-size_t gzla_repack_q4_0_bytes(uint64_t n_rows, uint32_t K);
-void   gzla_repack_q4_0_to_g32(const void *src, uint8_t *dst, uint64_t n_rows, uint32_t K);
-
-size_t gzla_repack_q4_1_bytes(uint64_t n_rows, uint32_t K);
-void   gzla_repack_q4_1_to_g32a(const void *src, uint8_t *dst, uint64_t n_rows, uint32_t K);
-
-/* Reserve vocab_lens[tok]+1 bytes. Returns decoded byte count (may include
- * NUL) or SIZE_MAX on invalid input or insufficient space. */
-size_t gzla_gguf_decode_token(const gzla_gguf_t *g, int32_t tok, char *out, size_t cap);
-
-/* Greedy longest-match / byte-fallback encoder for testing prompts */
-/* Returns the count, zero for empty/unencodable input, or -ENOSPC if truncated. */
-int    gzla_gguf_encode_simple(const gzla_gguf_t *g, const char *text, int32_t *out, int max_toks);
-/* Exact token string lookup (for special tokens like <|im_end|>) */
+/* Tokenizer helpers (GPT-2 byte-level BPE vocabularies). */
+/* Reserve vocab_lens[tok]+1 bytes. Returns decoded byte count or SIZE_MAX. */
+size_t  gzla_gguf_decode_token(const gzla_gguf_t *g, int32_t tok, char *out, size_t cap);
+/* Special tokens (control/user-defined) are matched verbatim first; other text
+ * uses the GGUF merge ranks. Returns the count, 0 for
+ * empty/unencodable input, or -ENOSPC if max_toks is too small. */
+int     gzla_gguf_encode(const gzla_gguf_t *g, const char *text, int32_t *out, int max_toks);
+/* Literal text, including quoted control markers. Negative errno on failure. */
+int     gzla_gguf_encode_text(const gzla_gguf_t *g, const char *text, size_t len, int32_t *out, int max_toks);
+/* CLI prompt, @file:path, or @id,id,... without implicit truncation. */
+int     gzla_gguf_prompt_tokens(const gzla_gguf_t *g, const char *arg, int32_t *out, int cap);
 int32_t gzla_gguf_find_token(const gzla_gguf_t *g, const char *piece);
+bool    gzla_gguf_is_special(const gzla_gguf_t *g, int32_t tok);
 
 #endif /* GORGONZOLA_GGUF_H */

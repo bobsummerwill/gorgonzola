@@ -4,13 +4,16 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
-#include "arch.h"
 
 /*
  * Direct Linux /dev/kfd bare-metal GPU runtime.
  * Zero ROCm runtime (libhsa-runtime64), zero HIP, zero Vulkan.
  * Talks directly to amdgpu/amdkfd ioctls + user-mode AQL ring + MMIO doorbell.
+ * Single target: AMD Strix Halo gfx1151 (gfx_target_version 110501, wave32).
  */
+
+#define GZLA_GFX_TARGET_VERSION 110501u
+#define GZLA_GFX_MCPU           "gfx1151"
 
 typedef struct {
     uint32_t node_id;
@@ -131,7 +134,6 @@ typedef struct {
     uint32_t         kfd_major;
     uint32_t         kfd_minor;
     gzla_kfd_topo_t  topo;
-    const gzla_arch_profile_t *arch;
 
     uint64_t         gpuvm_base;
     uint64_t         gpuvm_limit;
@@ -178,7 +180,17 @@ int  gzla_kfd_destroy_queue(gzla_kfd_t *ctx);
 int  gzla_kfd_fault(gzla_kfd_t *ctx, int err);
 uint64_t gzla_kfd_deadline_us(uint64_t base_us, uint32_t tokens, uint32_t ctx_end);
 void gzla_kfd_set_window(gzla_kfd_t *ctx, uint64_t base_us, uint32_t tokens, uint32_t ctx_end);
-static inline void gzla_kfd_mark_cpu_write(gzla_kfd_t *ctx) { ctx->need_sys_acq = true; }
+static inline void gzla_kfd_wc_fence(void) {
+#if defined(__x86_64__)
+    __builtin_ia32_sfence();
+#else
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
+}
+static inline void gzla_kfd_mark_cpu_write(gzla_kfd_t *ctx) {
+    gzla_kfd_wc_fence();
+    ctx->need_sys_acq = true;
+}
 void gzla_kfd_close(gzla_kfd_t *ctx);
 
 /* Unified memory allocation (CPU + GPU zero-copy SVM) */

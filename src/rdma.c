@@ -259,6 +259,10 @@ static int fail(gzla_tp_t *tp, int rc) {
     return tp->error;
 }
 
+int gzla_tp_abort(gzla_tp_t *tp, int error) {
+    return tp && error ? fail(tp, error) : error;
+}
+
 static int send_all(gzla_tp_t *tp, const void *data, size_t bytes, bool more) {
     const uint8_t *p = data;
     while (bytes) {
@@ -548,12 +552,13 @@ static int tcp_chunk(gzla_tp_t *tp, const float *buf, size_t remaining, uint32_t
     return 0;
 }
 
-int gzla_tp_allreduce_f32(gzla_tp_t *tp, float *buf, size_t count) {
+static int exchange_f32(gzla_tp_t *tp, float *buf, size_t count, bool broadcast) {
     if ((!buf && count) || count > SIZE_MAX / sizeof(float)) return -EINVAL;
     if (!tp || tp->error) return tp ? tp->error : 0;
     while (count) {
         size_t n = count > CHUNK_BYTES / sizeof(float) ? CHUNK_BYTES / sizeof(float) : count;
         uint32_t bytes = n * sizeof(float), offset = 0;
+        if (broadcast && tp->rank) memset(buf, 0, bytes);
         int rc;
 #ifdef GORGONZOLA_HAVE_IBVERBS
         if (tp->qp) {
@@ -566,7 +571,11 @@ int gzla_tp_allreduce_f32(gzla_tp_t *tp, float *buf, size_t count) {
         rc = tcp_chunk(tp, buf, count, bytes);
         if (rc) return fail(tp, rc);
         const float *other = tp->rx + offset / sizeof(float);
-        for (size_t i = 0; i < n; ++i) buf[i] += other[i];
+        if (broadcast) {
+            if (tp->rank) memcpy(buf, other, bytes);
+        } else {
+            for (size_t i = 0; i < n; ++i) buf[i] += other[i];
+        }
         ++tp->seq;
         buf += n;
         count -= n;
@@ -574,11 +583,19 @@ int gzla_tp_allreduce_f32(gzla_tp_t *tp, float *buf, size_t count) {
     return 0;
 }
 
+int gzla_tp_allreduce_f32(gzla_tp_t *tp, float *buf, size_t count) {
+    return exchange_f32(tp, buf, count, false);
+}
+
+int gzla_tp_bcast_f32(gzla_tp_t *tp, float *buf, size_t count) {
+    return exchange_f32(tp, buf, count, true);
+}
+
 static bool valid_ctrl(uint32_t cmd, uint32_t n) {
     switch (cmd) {
         case GZLA_TP_RESET: case GZLA_TP_SHUTDOWN: return !n;
         case GZLA_TP_FORWARD: return n == 1;
-        case GZLA_TP_PREFILL: return n > 0;
+        case GZLA_TP_PREFILL: case GZLA_TP_VERIFY: return n > 0;
         default: return false;
     }
 }

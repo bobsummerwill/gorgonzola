@@ -319,11 +319,10 @@ int gzla_kfd_open(gzla_kfd_t *ctx) {
         fprintf(stderr, "[kfd] No AMD GPU found in /sys/class/kfd/kfd/topology/nodes\n");
         return -1;
     }
-    ctx->arch = gzla_arch_from_gfx_version(ctx->topo.gfx_target_version);
     uint32_t ctl_stack_size = ctx->topo.ctl_stack_size;
     uint32_t cwsr_size = ctx->topo.cwsr_size;
     /* kfd_queue_ctx_save_restore_size includes the control stack in cwsr_size. */
-    if (ctx->topo.gfx_target_version != 110501 || !ctl_stack_size ||
+    if (ctx->topo.gfx_target_version != GZLA_GFX_TARGET_VERSION || !ctl_stack_size ||
         cwsr_size <= ctl_stack_size || ((ctl_stack_size | cwsr_size) & 4095u)) {
         fprintf(stderr, "[kfd] Expected gfx1151 with valid CWSR topology (gfx=%u save=%u stack=%u)\n",
                 ctx->topo.gfx_target_version, cwsr_size, ctl_stack_size);
@@ -851,13 +850,19 @@ int gzla_kfd_dispatch_ex(gzla_kfd_t *ctx,
     pkt->reserved2            = 0;
     pkt->completion_signal    = sig ? (uint64_t)(uintptr_t)sig : 0;
 
-    /* Publish header LAST with release semantics so CP sees a complete packet.
+    /* ring_buf, ctrl_buf and kernarg_buf are UNCACHED (WC on x86-64). C11 release
+     * stores emit no sfence on x86-64, so explicitly fence WC buffers before
+     * publishing header_setup and again before advancing wptr. */
+    gzla_kfd_wc_fence();
+
+    /* Publish header LAST so CP never observes a torn packet body or kernarg slice.
      * Use AGENT scope for GPU->GPU pipelined ops (keeps activations hot in L2/MALL)
      * and SYSTEM scope when signaling completion back to the host CPU. */
     uint16_t scope = sig ? GZLA_HSA_FENCE_SCOPE_SYSTEM : GZLA_HSA_FENCE_SCOPE_AGENT;
     uint16_t hdr = gzla_aql_header(GZLA_HSA_PKT_TYPE_KERNEL_DISPATCH, barrier,
                                    ctx->need_sys_acq ? GZLA_HSA_FENCE_SCOPE_SYSTEM : scope, scope);
     atomic_store_explicit(&pkt->header_setup, hdr | ((uint32_t)dims << 16), memory_order_release);
+    gzla_kfd_wc_fence();
     ctx->need_sys_acq = false;
     ctx->write_idx = idx + 1;
 

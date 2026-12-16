@@ -383,67 +383,44 @@ static double json_get_num(const char *json, json_key_t key, double defv) {
     return (end != p && isfinite(v)) ? v : defv;
 }
 
-/* Parse a reasoning_effort string value: 1 = disabled ("off"/"none"), 0 = enabled, -1 = unset/unknown */
-static int parse_reasoning_effort_val(const char *p) {
-    if (!p) return -1;
-    if (*p == '"') {
+/* DS4.1-1214 in thinking mode defaults to a budget of 75. Retain the
+ * server's off/disabled aliases as well as the template's "none". */
+static int reasoning_budget(const char *body) {
+    const char *kw = json_find_key_obj(body, KEY_CHAT_TEMPLATE_KWARGS);
+    const char *p = json_find_key_obj(body, KEY_REASONING_EFFORT);
+    if (!p) p = json_find_key_obj(kw, KEY_REASONING_EFFORT);
+    int budget = 75;
+    bool enabled = true;
+    if (p && *p == '"') {
         char buf[32];
-        if (!json_parse_str(p, buf, sizeof(buf))) return -1;
-        if (strcasecmp(buf, "off") == 0 || strcasecmp(buf, "none") == 0 ||
-            strcasecmp(buf, "disabled") == 0 || strcmp(buf, "0") == 0) {
-            return 1;
+        if (json_parse_str(p, buf, sizeof(buf))) {
+            if (!strcasecmp(buf, "off") || !strcasecmp(buf, "none") ||
+                !strcasecmp(buf, "disabled") || !strcmp(buf, "0")) enabled = false;
+            if (!strcasecmp(buf, "minimal") || !strcasecmp(buf, "low")) budget = 50;
+            if (!strcasecmp(buf, "max")) budget = 100;
         }
-        if (strcasecmp(buf, "low") == 0 || strcasecmp(buf, "medium") == 0 ||
-            strcasecmp(buf, "high") == 0 || strcasecmp(buf, "on") == 0) {
-            return 0;
-        }
-        return -1;
+    } else if (p) {
+        if (!strncmp(p, "false", 5)) enabled = false;
+        char *end;
+        long n = strtol(p, &end, 10);
+        if (n >= 1 && n <= 100 && strchr(",} \r\n\t", *end)) budget = (int)n;
     }
-    if (strncmp(p, "false", 5) == 0) return 1;
-    if (strncmp(p, "true", 4) == 0) return 0;
-    return -1;
+    enabled = json_get_bool(body, KEY_ENABLE_THINKING, enabled);
+    enabled = json_get_bool(kw, KEY_ENABLE_THINKING, enabled);
+    enabled = json_get_bool(body, KEY_THINKING, enabled);
+    enabled = json_get_bool(kw, KEY_THINKING, enabled);
+    return enabled ? budget : 0;
 }
 
-/* Check whether thinking should be disabled (Qwen4 empty <think>\n\n</think>\n\n).
- * Inspects top-level reasoning_effort, chat_template_kwargs.{reasoning_effort,enable_thinking,thinking},
- * and top-level enable_thinking. */
 bool gzla_server_thinking_disabled(const char *body) {
-    if (!valid_request_json(body)) return false;
-
-    const char *re = json_find_key_obj(body, KEY_REASONING_EFFORT);
-    int top_re = parse_reasoning_effort_val(re);
-    if (top_re >= 0) return top_re == 1;
-
-    const char *ctk = json_find_key_obj(body, KEY_CHAT_TEMPLATE_KWARGS);
-    if (ctk && *ctk == '{') {
-        const char *ctk_re = json_find_key_obj(ctk, KEY_REASONING_EFFORT);
-        int v = parse_reasoning_effort_val(ctk_re);
-        if (v >= 0) return v == 1;
-
-        const char *et = json_find_key_obj(ctk, KEY_ENABLE_THINKING);
-        if (et) {
-            if (strncmp(et, "false", 5) == 0) return true;
-            if (strncmp(et, "true", 4) == 0) return false;
-        }
-        const char *th = json_find_key_obj(ctk, KEY_THINKING);
-        if (th) {
-            if (strncmp(th, "false", 5) == 0) return true;
-            if (strncmp(th, "true", 4) == 0) return false;
-        }
-    }
-
-    const char *top_et = json_find_key_obj(body, KEY_ENABLE_THINKING);
-    if (top_et) {
-        if (strncmp(top_et, "false", 5) == 0) return true;
-        if (strncmp(top_et, "true", 4) == 0) return false;
-    }
-    return false;
+    return valid_request_json(body) && !reasoning_budget(body);
 }
 
 /* Parse either a JSON string or an OpenAI multimodal content array [{"type":"text","text":"..."}] */
 static size_t parse_message_content(const char *cp, char *out, size_t cap) {
-    if (!cp || cap == 0) return 0;
+    if (!cap) return 0;
     out[0] = '\0';
+    if (!cp) return 0;
     if (*cp == '"') {
         size_t len = 0;
         json_parse_str_len(cp, out, cap, &len);
@@ -452,6 +429,7 @@ static size_t parse_message_content(const char *cp, char *out, size_t cap) {
     if (*cp == '[') {
         const char *p = cp + 1;
         size_t o = 0;
+        bool first = true;
         while (*p) {
             p = json_skip_ws(p);
             if (!*p || *p == ']') break;
@@ -459,6 +437,8 @@ static size_t parse_message_content(const char *cp, char *out, size_t cap) {
             if (*p == '{') {
                 const char *tp = json_find_key_obj(p, KEY_TEXT);
                 if (tp && *tp == '"' && o + 1 < cap) {
+                    if (!first && o + 2 < cap) { out[o++] = '\n'; out[o++] = '\n'; }
+                    first = false;
                     size_t plen = 0;
                     json_parse_str_len(tp, out + o, cap - o, &plen);
                     o += plen;
@@ -473,54 +453,107 @@ static size_t parse_message_content(const char *cp, char *out, size_t cap) {
     return 0;
 }
 
-/* Parse OpenAI messages array into ChatML prompt (dynamically sized for 262K-1M+ prompts).
- * Appends <think>\n\n</think>\n\n when reasoning_effort is "off"/"none" (or enable_thinking=false). */
-size_t gzla_server_build_chatml_prompt(const char *body, char *out, size_t cap) {
-    if (!valid_request_json(body) || !out || cap == 0) return 0;
-    out[0] = '\0';
-    const char *p = json_find_key_obj(body, KEY_MESSAGES);
-    if (!p || *p != '[') return 0;
-    p++;
-    size_t o = 0;
-    int n_msgs = 0;
-    char role[64];
-    size_t ccap = strlen(body) + 64;
-    char *content = (char *)malloc(ccap);
-    if (!content) return 0;
-    while (*p) {
-        p = json_skip_ws(p);
-        if (!*p || *p == ']') break;
-        if (*p == ',') { p++; continue; }
-        const char *obj_end = json_skip_value(p);
-        if (!obj_end) { free(content); return 0; }
-        if (*p != '{') { p = obj_end; continue; }
-        role[0] = '\0';
-        content[0] = '\0';
+#define DS_BOS  "<\xef\xbd\x9c" "begin\xe2\x96\x81of\xe2\x96\x81sentence\xef\xbd\x9c>"
+#define DS_EOS  "<\xef\xbd\x9c" "end\xe2\x96\x81of\xe2\x96\x81sentence\xef\xbd\x9c>"
+#define DS_USER "<\xef\xbd\x9c" "User\xef\xbd\x9c>"
+#define DS_ASST "<\xef\xbd\x9c" "Assistant\xef\xbd\x9c>"
+
+#define DS_SYSTEM "<｜System｜>"
+
+/* Keep literal text spans separate from template controls all the way
+ * through tokenization, as in encoding.py tokenize_prompt(). */
+typedef struct {
+    char *buf;
+    size_t cap, len, plain;
+    const gzla_gguf_t *vocab;
+    int32_t *ids;
+    int limit, n;
+} prompt_t;
+
+static bool append_text(prompt_t *w, const char *s, size_t n) {
+    if (n >= w->cap - w->len) return false;
+    memcpy(w->buf + w->len, s, n);
+    w->len += n;
+    w->buf[w->len] = '\0';
+    return true;
+}
+
+static bool append_control(prompt_t *w, const char *marker) {
+    if (w->ids) {
+        int n = gzla_gguf_encode_text(w->vocab, w->buf + w->plain, w->len - w->plain,
+                                      w->ids + w->n, w->limit - w->n);
+        if (n < 0) { w->n = n; return false; }
+        w->n += n;
+        if (w->n >= w->limit) { w->n = -ENOSPC; return false; }
+        int32_t id = gzla_gguf_find_token(w->vocab, marker);
+        if (!gzla_gguf_is_special(w->vocab, id)) return false;
+        w->ids[w->n++] = id;
+    }
+    if (!append_text(w, marker, strlen(marker))) return false;
+    w->plain = w->len;
+    return true;
+}
+
+static bool render_prompt(prompt_t *w, const char *body) {
+    if (!valid_request_json(body) || !w->buf || !w->cap) return false;
+    const char *msgs = json_find_key_obj(body, KEY_MESSAGES);
+    if (!msgs || *msgs != '[' || !append_control(w, DS_BOS)) return false;
+    int budget = reasoning_budget(body);
+    if (budget) {
+        char prefix[128];
+        int n = snprintf(prefix, sizeof(prefix),
+                         "Reasoning Effort: %d (range 1-100, the higher the value, the more thorough the reasoning)\n\n",
+                         budget);
+        if (!append_control(w, DS_SYSTEM) || !append_text(w, prefix, (size_t)n)) return false;
+    }
+
+    size_t ccap = strlen(body) + 1;
+    char *content = malloc(ccap);
+    if (!content) return false;
+    bool ok = true, first = true, prev_user = false, have_user = false;
+    const char *p = json_skip_ws(msgs + 1);
+    while (ok && *p != ']') {
+        char role[64];
         const char *rp = json_find_key_obj(p, KEY_ROLE);
-        if (rp && *rp == '"') {
-            const char *end = json_skip_value(rp);
-            if (!end || (size_t)(end - rp) > sizeof(role) + 1) { free(content); return 0; }
-            json_parse_str(rp, role, sizeof(role));
+        if (!rp || !json_parse_str(rp, role, sizeof(role)) || !role[0]) { ok = false; break; }
+        size_t len = parse_message_content(json_find_key_obj(p, KEY_CONTENT), content, ccap);
+        if (!strcmp(role, "system") || !strcmp(role, "developer")) {
+            ok = ((first && budget) || append_control(w, DS_SYSTEM)) && append_text(w, content, len);
+            prev_user = false;
+        } else if (!strcmp(role, "assistant")) {
+            const char *ans = content;
+            if (!strncmp(content, "<think>", 7)) {
+                const char *close = strstr(content + 7, "</think>");
+                if (close) ans = close + 8;
+                while (*ans == '\n' || *ans == '\r') ++ans;
+            }
+            ok = append_control(w, DS_ASST) && append_control(w, "</think>") &&
+                 append_text(w, ans, len - (size_t)(ans - content)) && append_control(w, DS_EOS);
+            prev_user = false;
+        } else {
+            ok = (prev_user ? append_text(w, "\n\n", 2) : append_control(w, DS_USER)) &&
+                 append_text(w, content, len);
+            have_user = prev_user = true;
         }
-        const char *cp = json_find_key_obj(p, KEY_CONTENT);
-        if (cp) parse_message_content(cp, content, ccap);
-        if (role[0]) {
-            int w = snprintf(out + o, cap - o, "<|im_start|>%s\n%s<|im_end|>\n", role, content);
-            if (w < 0 || (size_t)w >= cap - o) { free(content); return 0; }
-            o += (size_t)w;
-            n_msgs++;
-        }
-        p = obj_end;
+        first = false;
+        p = json_skip_ws(json_skip_value(p));
+        if (*p == ',') p = json_skip_ws(p + 1);
     }
     free(content);
-    if (n_msgs == 0) return 0;
-    bool no_think = gzla_server_thinking_disabled(body);
-    const char *asst = no_think ? "<|im_start|>assistant\n<think>\n\n</think>\n\n"
-                                : "<|im_start|>assistant\n";
-    size_t tail = strlen(asst);
-    if (tail >= cap - o) return 0;
-    memcpy(out + o, asst, tail + 1);
-    return o + tail;
+    return ok && have_user && append_control(w, DS_ASST) && append_control(w, budget ? "<think>" : "</think>");
+}
+
+size_t gzla_server_build_prompt(const char *body, char *out, size_t cap) {
+    prompt_t w = {.buf = out, .cap = cap};
+    return render_prompt(&w, body) ? w.len : 0;
+}
+
+int gzla_server_encode_chat(const gzla_gguf_t *g, const char *body, char *out, size_t cap,
+                            int32_t *ids, int limit) {
+    if (!g || !ids || limit < 0) return -EINVAL;
+    prompt_t w = {.buf = out, .cap = cap, .vocab = g, .ids = ids, .limit = limit};
+    if (!render_prompt(&w, body)) return w.n < 0 ? w.n : -EINVAL;
+    return w.n;
 }
 
 /* Parse OpenAI "stop" field (either string or array of strings) */
@@ -607,14 +640,14 @@ size_t gzla_server_stop_holdback(const char *buf, size_t len, const gzla_stop_li
 gzla_chat_phase_t gzla_server_chat_begin(const char *prompt, size_t len) {
     /* Only an open tag in the generation prefix counts, never user/history
      * text or the already closed block used by reasoning_effort=none. */
-    static const char suffix[] = "<|im_start|>assistant\n<think>";
+    static const char suffix[] = DS_ASST "<think>";
     while (len && isspace((unsigned char)prompt[len - 1])) len--;
     size_t n = sizeof(suffix) - 1;
     return len >= n && !memcmp(prompt + len - n, suffix, n)
         ? GZLA_CHAT_PREFILLED : GZLA_CHAT_START;
 }
 
-/* Parse only a leading Qwen reasoning block. Once the answer starts, tags
+/* Parse only a leading DeepSeek reasoning block. Once the answer starts, tags
  * in code, JSON or prose are literal. Work on decoded bytes so a single
  * special token and a tag split over any number of tokens behave alike. */
 size_t gzla_server_split_chat(gzla_chat_phase_t *phase, const char *buf, size_t len,
@@ -655,7 +688,7 @@ size_t gzla_server_split_chat(gzla_chat_phase_t *phase, const char *buf, size_t 
         *phase = GZLA_CHAT_AFTER_THINK;
     }
     if (*phase == GZLA_CHAT_AFTER_THINK) {
-        /* Drop ChatML separator newlines, preserving answer indentation. */
+        /* Drop separator newlines after </think>, preserving answer indentation. */
         while (pos < len && (buf[pos] == '\n' || buf[pos] == '\r')) pos++;
         if (pos == len) return pos;
         *phase = GZLA_CHAT_CONTENT;
@@ -715,43 +748,34 @@ int32_t gzla_server_sample_logits(const float *logits, uint32_t n, float temp, f
         }
         return bi;
     }
-    /* Top-64 shortlist -> softmax -> nucleus top_p */
-    cand_t top[64];
-    int k = n < 64 ? (int)n : 64;
-    for (int i = 0; i < k; i++) { top[i].id = 0; top[i].p = -INFINITY; }
-    for (uint32_t i = 0; i < n; i++) {
-        float v = logits[i];
-        if (v > top[k - 1].p) {
-            int pos = k - 1;
-            while (pos > 0 && v > top[pos - 1].p) { top[pos] = top[pos - 1]; pos--; }
-            top[pos].id = (int32_t)i; top[pos].p = v;
-        }
-    }
-    float max_l = top[0].p;
-    float inv_t = 1.0f / temp;
-    float sum = 0.0f;
-    for (int i = 0; i < k; i++) {
-        top[i].p = expf((top[i].p - max_l) * inv_t);
+    /* Nucleus mass is measured against the whole vocabulary. */
+    cand_t *top = malloc((size_t)n * sizeof(*top));
+    if (!top) return -ENOMEM;
+    float max_l = logits[0];
+    for (uint32_t i = 1; i < n; ++i) max_l = fmaxf(max_l, logits[i]);
+    double sum = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        top[i] = (cand_t){(int32_t)i, expf((logits[i] - max_l) / temp)};
         sum += top[i].p;
     }
-    for (int i = 0; i < k; i++) top[i].p /= sum;
-    qsort(top, (size_t)k, sizeof(cand_t), cmp_cand_desc);
-    float cum = 0.0f;
-    int cut = k;
-    for (int i = 0; i < k; i++) {
-        cum += top[i].p;
-        if (cum >= top_p) { cut = i + 1; break; }
+    uint32_t cut = n;
+    if (top_p < 1.0f) {
+        qsort(top, n, sizeof(*top), cmp_cand_desc);
+        double target = top_p * sum;
+        sum = 0;
+        cut = 0;
+        do { sum += top[cut++].p; } while (sum < target && cut < n);
     }
-    float r = rand_u01() * cum;
-    float acc = 0.0f;
-    for (int i = 0; i < cut; i++) {
-        acc += top[i].p;
-        if (r <= acc) return top[i].id;
-    }
-    return top[0].id;
+    double r = rand_u01() * sum;
+    uint32_t i = 0;
+    while (i + 1 < cut && r >= top[i].p) r -= top[i++].p;
+    int32_t token = top[i].id;
+    free(top);
+    return token;
 }
 
-static void handle_tokenize(connection_t *conn, gzla_qwen4_t *model, const char *body) {
+
+static void handle_tokenize(connection_t *conn, ds41_t *model, const char *body) {
     size_t body_len = strlen(body);
     const char *cp = json_find_key_obj(body, KEY_CONTENT);
     if (!cp) cp = json_find_key_obj(body, KEY_TEXT);
@@ -787,7 +811,7 @@ static void handle_tokenize(connection_t *conn, gzla_qwen4_t *model, const char 
         send_error_json(conn, 500, "Internal Server Error", "oom", "server_error");
         return;
     }
-    int n_toks = gzla_gguf_encode_simple(&model->gguf, text, toks, (int)max_toks);
+    int n_toks = gzla_gguf_encode(&model->gguf, text, toks, (int)max_toks);
     free(text);
     if (n_toks <= 0) {
         free(toks);
@@ -856,7 +880,7 @@ static int send_sse_pending(sse_writer_t *s, char *buf, size_t *len,
     return 0;
 }
 
-static void inference_failed(connection_t *conn, gzla_qwen4_t *model, bool streaming) {
+static void inference_failed(connection_t *conn, ds41_t *model, bool streaming) {
     if (streaming) {
         static const char event[] =
             "data: {\"error\":{\"message\":\"inference failed\",\"type\":\"server_error\"}}\n\n";
@@ -868,7 +892,7 @@ static void inference_failed(connection_t *conn, gzla_qwen4_t *model, bool strea
     g_stop = 1;
 }
 
-static void handle_generate(connection_t *conn, gzla_qwen4_t *model, const char *model_id,
+static void handle_generate(connection_t *conn, ds41_t *model, const char *model_id,
                             const char *body, bool is_chat) {
     size_t body_len = strlen(body);
     size_t prompt_cap = body_len + 4096;
@@ -877,15 +901,7 @@ static void handle_generate(connection_t *conn, gzla_qwen4_t *model, const char 
     if (!prompt) { send_error_json(conn, 500, "Internal Server Error", "oom", "server_error"); return; }
 
     gzla_chat_phase_t phase = GZLA_CHAT_CONTENT; /* raw /v1/completions */
-    if (is_chat) {
-        size_t len = gzla_server_build_chatml_prompt(body, prompt, prompt_cap);
-        if (len == 0) {
-            free(prompt);
-            send_error_json(conn, 400, "Bad Request", "missing or oversized messages", "invalid_request_error");
-            return;
-        }
-        phase = gzla_server_chat_begin(prompt, len);
-    } else {
+    if (!is_chat) {
         const char *pp = json_find_key_obj(body, KEY_PROMPT);
         if (!pp || !json_parse_str(pp, prompt, prompt_cap)) {
             free(prompt);
@@ -907,7 +923,6 @@ static void handle_generate(connection_t *conn, gzla_qwen4_t *model, const char 
         return;
     }
     if (top_p <= 0.0f || top_p > 1.0f) top_p = 0.95f;
-    bool use_mtp = temp <= 1e-5f && model->mtp.loaded;
     bool stream = json_get_bool(body, KEY_STREAM, false);
     bool include_usage = false;
     const char *so = json_find_key_obj(body, KEY_STREAM_OPTIONS);
@@ -923,7 +938,10 @@ static void handle_generate(connection_t *conn, gzla_qwen4_t *model, const char 
 
     int32_t *toks = (int32_t *)malloc((size_t)model->max_ctx * sizeof(int32_t));
     if (!toks) { free(prompt); send_error_json(conn, 500, "Internal Server Error", "oom", "server_error"); return; }
-    int n_prompt = gzla_gguf_encode_simple(&model->gguf, prompt, toks, (int)model->max_ctx);
+    int n_prompt = is_chat
+        ? gzla_server_encode_chat(&model->gguf, body, prompt, prompt_cap, toks, (int)model->max_ctx)
+        : gzla_gguf_encode(&model->gguf, prompt, toks, (int)model->max_ctx);
+    if (is_chat && n_prompt > 0) phase = gzla_server_chat_begin(prompt, strlen(prompt));
     free(prompt);
     if (n_prompt <= 0 && n_prompt != -ENOSPC) {
         free(toks);
@@ -939,36 +957,33 @@ static void handle_generate(connection_t *conn, gzla_qwen4_t *model, const char 
     int avail = (int)model->max_ctx - n_prompt;
     if (max_tokens > avail) max_tokens = avail;
 
-    int32_t im_end = gzla_gguf_find_token(&model->gguf, "<|im_end|>");
-    int32_t eot    = gzla_gguf_find_token(&model->gguf, "<|endoftext|>");
-    int32_t eos    = model->hp.eos_token_id;
+    const uint32_t n_vocab = model->hp.n_vocab;
+    const int32_t eos = model->hp.eos, ds_eos = gzla_gguf_find_token(&model->gguf, DS_EOS);
+    float *logits = temp > 1e-5f ? (float *)malloc((size_t)n_vocab * sizeof(float)) : NULL;
+    if (temp > 1e-5f && !logits) {
+        free(toks);
+        send_error_json(conn, 500, "Internal Server Error", "oom", "server_error");
+        return;
+    }
 
     if (conn->allow_half_close) conn->deadline = now_sec() + 600.0;
-    if (disconnected(conn)) { free(toks); return; }
+    if (disconnected(conn)) { free(toks); free(logits); return; }
     if (stream && conn->allow_half_close) send_sse_headers(conn);
-    gzla_qwen4_reset(model);
     double t_pf0 = now_sec();
     int32_t next_tok = -1;
-    const float *logits = NULL;
-    for (uint32_t off = 0; off < (uint32_t)n_prompt && !g_stop;) {
-        uint32_t chunk = (uint32_t)n_prompt - off;
-        if (disconnected(conn)) { free(toks); return; }
-        uint32_t limit = model->prefill_limit ? model->prefill_limit : Q4_BATCH_MAX;
-        if (chunk > limit) chunk = limit;
-        if (gzla_qwen4_prefill(model, toks + off, chunk, off + chunk == (uint32_t)n_prompt,
-                               &logits) != 0) break;
-        off += chunk;
-    }
-    if (logits) next_tok = gzla_server_sample_logits(logits, model->hp.vocab_size, temp, top_p);
+    int prc = ds41_reset(model);
+    if (!prc) prc = ds41_prefill(model, toks, (uint32_t)n_prompt, logits, logits ? NULL : &next_tok);
+    if (!prc && logits) next_tok = gzla_server_sample_logits(logits, n_vocab, temp, top_p);
     double t_pf = now_sec() - t_pf0;
     free(toks);
-    if (g_stop) return;
-    if (!logits || model->kfd.faulted || next_tok < 0 || (uint32_t)next_tok >= model->hp.vocab_size) {
+    if (g_stop) { free(logits); return; }
+    if (prc || model->kfd.faulted || next_tok < 0 || (uint32_t)next_tok >= n_vocab) {
+        free(logits);
         inference_failed(conn, model, conn->stream_started);
         return;
     }
 
-    if (disconnected(conn)) return;
+    if (disconnected(conn)) { free(logits); return; }
     long now_ts = (long)time(NULL);
     char esc_model[512];
     json_escape(model_id, strlen(model_id), esc_model, sizeof(esc_model), true);
@@ -985,13 +1000,9 @@ static void handle_generate(connection_t *conn, gzla_qwen4_t *model, const char 
 
     double t_dec0 = now_sec();
     int n_gen = 0;
-    int32_t spec_buf[Q4_MTP_MAX_DRAFT + 1];
-    int spec_pos = 0, spec_len = 0;
     for (int step = 0; step < max_tokens && !g_stop; step++) {
         if (disconnected(conn)) break;
-        if (next_tok == eos ||
-            (im_end >= 0 && next_tok == im_end) ||
-            (eot >= 0 && next_tok == eot)) {
+        if (next_tok == eos || (ds_eos >= 0 && next_tok == ds_eos)) {
             finish_reason = "stop";
             break;
         }
@@ -1020,35 +1031,23 @@ static void handle_generate(connection_t *conn, gzla_qwen4_t *model, const char 
         if (stream) {
             if (send_sse_pending(&sse, out_buf, &out_len, &stops, false) < 0) {
                 free(out_buf);
+                free(logits);
                 return;
             }
         }
         if (step + 1 >= max_tokens) break;
-        if (use_mtp) {
-            if (spec_pos < spec_len) {
-                next_tok = spec_buf[spec_pos++];
-            } else {
-                spec_len = gzla_qwen4_mtp_step(model, next_tok, spec_buf, NULL);
-                spec_pos = 0;
-                if (spec_len > 0) {
-                    next_tok = spec_buf[spec_pos++];
-                } else {
-                    fprintf(stderr, "[serve] MTP step failed at step=%d, ending generation\n", step);
-                    next_tok = -1;
-                }
-            }
-        } else if (temp <= 1e-5f) {
-            next_tok = gzla_qwen4_forward_argmax(model, next_tok);
-        } else {
-            const float *dlogits = gzla_qwen4_forward(model, next_tok, true);
-            next_tok = dlogits ? gzla_server_sample_logits(dlogits, model->hp.vocab_size, temp, top_p) : -1;
-        }
-        if (model->kfd.faulted || next_tok < 0 || (uint32_t)next_tok >= model->hp.vocab_size) {
+        int frc = ds41_forward(model, next_tok, logits, logits ? NULL : &next_tok);
+        if (!frc && logits) next_tok = gzla_server_sample_logits(logits, n_vocab, temp, top_p);
+        else if (frc) next_tok = -1;
+        if (model->kfd.faulted || next_tok < 0 || (uint32_t)next_tok >= n_vocab) {
             free(out_buf);
+            free(logits);
             inference_failed(conn, model, stream);
             return;
         }
     }
+    free(logits);
+    logits = NULL;
     if (g_stop || disconnected(conn)) { free(out_buf); return; }
     double t_dec = now_sec() - t_dec0;
     double pf_ms  = t_pf * 1000.0;
@@ -1139,14 +1138,13 @@ static void handle_generate(connection_t *conn, gzla_qwen4_t *model, const char 
     }
     printf("[serve] %s prompt=%d (%.1f tok/s) gen=%d (%.2f tok/s) reason=%s stream=%d\n",
            is_chat ? "chat" : "comp", n_prompt, pf_tps, n_gen, dec_tps, finish_reason, stream ? 1 : 0);
-    if (use_mtp) gzla_mtp_print_stats(&model->mtp.stats);
-    else if (model->mtp.loaded) printf("[mtp] bypassed: temperature=%g\n", temp);
     fflush(stdout);
     free(out_buf);
     return;
 
 output_error:
     free(out_buf);
+    free(logits);
     if (stream) {
         static const char event[] = "data: {\"error\":{\"message\":\"output buffer failure\"}}\n\n";
         send_all(conn, event, sizeof(event) - 1);
@@ -1187,7 +1185,7 @@ int gzla_server_body_length(const char *headers, size_t limit, size_t *length) {
     }
 }
 
-int gzla_server_run(gzla_qwen4_t *model, const char *model_id, const char *host, int port) {
+int gzla_server_run(ds41_t *model, const char *model_id, const char *host, int port) {
     g_stop = 0;
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));

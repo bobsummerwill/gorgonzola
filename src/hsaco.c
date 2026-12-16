@@ -220,11 +220,13 @@ int gzla_hsaco_load(gzla_kfd_t *kfd, const char *path, gzla_hsaco_t *out) {
     }
 
     min_va &= ~4095ULL;
-    if (max_va - min_va > SIZE_MAX - 8191u) { free(elf); return -3; }
+    const size_t guard_bytes = 16384u;
+    if (max_va - min_va > SIZE_MAX - guard_bytes - 4095u) { free(elf); return -3; }
 
-    /* Add a 4 KB trailing guard page so GFX11 SQC instruction prefetch past the last
-     * kernel in .text never faults on an unmapped page. */
-    size_t span = (size_t)(max_va - min_va) + 4096u;
+    /* Add a 16 KB s_endpgm trailing guard (> max GFX11 INST_PREF_SIZE) so SQC
+     * instruction prefetch past the last kernel in .text never faults or executes zeros. */
+    const size_t img_end = (size_t)(max_va - min_va);
+    size_t span = img_end + guard_bytes;
     if (gzla_kfd_alloc(kfd, span, true, false, &out->code_buf) != 0) {
         free(elf);
         return -4;
@@ -234,6 +236,11 @@ int gzla_hsaco_load(gzla_kfd_t *kfd, const char *path, gzla_hsaco_t *out) {
         if (phdrs[p].p_type != PT_LOAD || phdrs[p].p_filesz == 0) continue;
         uint64_t off = phdrs[p].p_vaddr - min_va;
         memcpy((uint8_t *)out->code_buf.ptr + off, elf + phdrs[p].p_offset, phdrs[p].p_filesz);
+    }
+    size_t guard_off = (img_end + 3u) & ~(size_t)3u;
+    for (size_t off = guard_off; off + 4u <= out->code_buf.size; off += 4u) {
+        uint32_t endpgm = 0xbfb00000u;
+        memcpy((uint8_t *)out->code_buf.ptr + off, &endpgm, 4);
     }
     /* Flush non-coherent GTT code_buf from CPU L1/L2/L3 to DRAM so GPU CPF/SQC never
      * reads stale/zero kernel descriptors or shader instructions. */

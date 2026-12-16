@@ -30,9 +30,20 @@ find_tool() {
 }
 
 CLANG=$(find_tool clang) || { echo "ERROR: clang not found" >&2; exit 1; }
-LLD=$(find_tool ld.lld) || { echo "ERROR: ld.lld not found (needed to link AMDGPU HSACO)" >&2; exit 1; }
+# ld.lld, else any LLD in GNU flavour (GZLA_LLD, or rustup's rust-lld).
+if [ -n "${GZLA_LLD:-}" ]; then
+    LLD=("$GZLA_LLD" -flavor gnu)
+elif tool=$(find_tool ld.lld); then
+    LLD=("$tool")
+elif tool=$(command -v rust-lld 2>/dev/null || ls "$HOME"/.rustup/toolchains/*/lib/rustlib/*/bin/rust-lld 2>/dev/null | head -n1) \
+        && [ -n "$tool" ]; then
+    LLD=("$tool" -flavor gnu)
+else
+    echo "ERROR: ld.lld not found (needed to link AMDGPU HSACO; set GZLA_LLD to an LLD binary)" >&2
+    exit 1
+fi
 
-echo "[kernels] clang=$CLANG lld=$LLD mcpu=$MCPU abi=$abi"
+echo "[kernels] clang=$CLANG lld=${LLD[0]} mcpu=$MCPU abi=$abi"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 for src in kernels/*.cl; do
@@ -41,9 +52,9 @@ for src in kernels/*.cl; do
     asm="$work/$base.s"
     hsaco="$OUT_DIR/${base}.hsaco"
     "$CLANG" --target=amdgcn-amd-amdhsa -mcpu="$MCPU" -nogpulib -O3 \
-        -DGZLA_ABI_HASH="$abi" -include kernels/entry.h -S "$src" -o "$asm"
+        -Werror -DGZLA_ABI_HASH="$abi" -include kernels/entry.h -S "$src" -o "$asm"
     "$CLANG" --target=amdgcn-amd-amdhsa -mcpu="$MCPU" -c "$asm" -o "$obj"
-    "$LLD" -shared "$obj" -o "$hsaco"
+    "${LLD[@]}" -shared "$obj" -o "$hsaco"
     echo "  built $hsaco ($(stat -c%s "$hsaco") bytes)"
 done
 
