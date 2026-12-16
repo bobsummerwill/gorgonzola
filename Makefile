@@ -30,7 +30,7 @@ build/gorgonzola: build $(SRCS) $(HDRS) src/main.c
 	$(CC) $(CFLAGS) $(SRCS) src/main.c -o $@ $(LDFLAGS)
 
 UNIT_SRCS := $(filter-out src/engine.c,$(SRCS)) tests/test_unit.c tests/test_selection.c
-build/test_unit: build $(UNIT_SRCS) $(HDRS) kernels/entry.h kernels/selection.h kernels/attention.h
+build/test_unit: build $(UNIT_SRCS) $(HDRS) kernels/entry.h kernels/selection.h kernels/attention.h kernels/tp_moe.h
 	$(CC) $(CFLAGS) $(UNIT_SRCS) -o $@ -Wl,--wrap=ioctl $(LDFLAGS)
 
 build/check_hsaco: build src/arch.c src/kfd.c src/hsaco.c $(HDRS) tools/check_hsaco.c

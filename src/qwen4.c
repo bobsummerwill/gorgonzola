@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "qwen4.h"
+#include "abi_hash.h"
 
 #include <errno.h>
 #include <math.h>
@@ -7,6 +8,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+typedef struct gzla_qwen4_tp {
+    gzla_tp_t *link;
+    uint32_t first, count;
+    gzla_hsaco_t mod;
+    gzla_kernel_t k_tp_gu_q4, k_tp_gu_q8, k_tp_gu_q4k, k_tp_gu_q5k;
+    gzla_kernel_t k_tp_dn_q4, k_tp_dn_q4a, k_tp_dn_q8, k_tp_dn_q5;
+    gzla_kernel_t k_tp_combine;
+} qwen_tp_t;
 
 static double now_sec(void) {
     struct timespec ts;
@@ -120,8 +130,8 @@ static const char *plan_weight(const gzla_gguf_t *g, const gzla_gguf_tensor_t *t
     return *bytes ? NULL : "unsupported repack size";
 }
 
-static int load_weight_tensor(gzla_kfd_t *kfd, const gzla_gguf_t *g,
-                              const char *name, gzla_gpu_weight_t *out) {
+static int upload_weight(gzla_kfd_t *kfd, const gzla_gguf_t *g, const char *name,
+                         gzla_gpu_weight_t *out, const qwen_tp_t *shard) {
     const gzla_gguf_tensor_t *t = gzla_gguf_find(g, name);
     if (!t) return -EINVAL;
     size_t bytes;
@@ -132,14 +142,34 @@ static int load_weight_tensor(gzla_kfd_t *kfd, const gzla_gguf_t *g,
     }
     uint32_t K = t->ne[0];
     size_t rows = t->nbytes / gzla_gguf_row_bytes(t->type, K);
+    const uint8_t *src = t->data;
+    if (shard) {
+        /* The GGUF and every supported native/repacked layout are contiguous
+         * in the outer expert axis. Slice before touching or repacking rows. */
+        if (t->ndims != 3 || t->ne[2] != 2u * shard->count || out->type != t->type) return -EINVAL;
+        src += (t->nbytes / t->ne[2]) * shard->first;
+        rows /= 2;
+        bytes /= 2;
+    }
     if (gzla_kfd_alloc(kfd, bytes, false, false, &out->buf)) return -1;
-    if (out->type == GGML_TYPE_Q4_0) gzla_repack_q4_0_to_g32(t->data, out->buf.ptr, rows, K);
-    else if (out->type == GGML_TYPE_Q4_1) gzla_repack_q4_1_to_g32a(t->data, out->buf.ptr, rows, K);
-    else if (out->type == t->type) memcpy(out->buf.ptr, t->data, bytes);
+    if (out->type == GGML_TYPE_Q4_0) gzla_repack_q4_0_to_g32(src, out->buf.ptr, rows, K);
+    else if (out->type == GGML_TYPE_Q4_1) gzla_repack_q4_1_to_g32a(src, out->buf.ptr, rows, K);
+    else if (out->type == t->type) memcpy(out->buf.ptr, src, bytes);
     else if (dequant_tensor_to_f32_buf(t, out->buf.ptr)) return -EINVAL;
     gzla_kfd_flush_cpu_cache(out->buf.ptr, bytes);
     gzla_kfd_mark_cpu_write(kfd);
     return 0;
+}
+
+static int load_weight_tensor(gzla_kfd_t *kfd, const gzla_gguf_t *g,
+                              const char *name, gzla_gpu_weight_t *out) {
+    return upload_weight(kfd, g, name, out, NULL);
+}
+
+static int load_experts(gzla_qwen4_t *m, uint32_t il, const char *suffix, gzla_gpu_weight_t *out) {
+    char name[128];
+    snprintf(name, sizeof(name), "blk.%u.ffn_%s_exps.weight", il, suffix);
+    return upload_weight(&m->kfd, &m->gguf, name, out, m->tp);
 }
 
 static int load_concat_pair_f32(gzla_kfd_t *kfd, const gzla_gguf_t *g,
@@ -308,12 +338,17 @@ static bool base_inventory(const gzla_gguf_t *g) {
     return true;
 }
 
-static bool validate_model_hyperparams(const gzla_qwen4_t *m) {
+static bool validate_model_hyperparams(const gzla_qwen4_t *m, bool tp) {
     const gzla_qwen4_hparams_t *h = &m->hp;
     const gzla_gguf_t *g = &m->gguf;
     uint32_t D = h->n_embd, R = h->hc_lowrank, F = h->n_ff_exp;
+    if (tp && (h->n_expert & 1u)) {
+        fprintf(stderr, "[tp] TP=2 requires an even expert count (got %u)\n", h->n_expert);
+        return false;
+    }
     /* Keep grid rounding, batch strides and checkpoint indices in uint32_t. */
-    if (strcmp(h->arch, "qwen4exp") || !base_inventory(g) || !h->n_layer || h->n_layer > Q4_MAX_LAYERS ||
+    if ((strcmp(h->arch, "qwen4exp") && !(tp && !strcmp(h->arch, "qwen4"))) ||
+        !base_inventory(g) || !h->n_layer || h->n_layer > Q4_MAX_LAYERS ||
         !h->full_attn_interval || h->hc_count != 4 || h->head_dim != 256 ||
         !h->n_head_kv || !h->n_head || h->n_head > 1024 || h->n_head % h->n_head_kv ||
         !h->n_expert_used || h->n_expert_used > h->n_expert || h->n_expert > 512 ||
@@ -379,9 +414,56 @@ static int upload_draft(gzla_qwen4_t *m, const char *path, uint32_t n_draft);
 
 int gzla_qwen4_load_pair(gzla_qwen4_t *m, const char *gguf_path, const char *kernel_dir,
                          uint32_t max_ctx, const char *draft, uint32_t n_draft) {
+    return gzla_qwen4_load_tp(m, gguf_path, kernel_dir, max_ctx, draft, n_draft, NULL);
+}
+
+static int load_tp_kernels(gzla_qwen4_t *m, const char *dir, gzla_tp_t *link) {
+    qwen_tp_t *tp = m->tp = calloc(1, sizeof(*tp));
+    if (!tp) return -ENOMEM;
+    tp->link = link;
+    tp->count = m->hp.n_expert / 2;
+    tp->first = gzla_tp_rank(link) * tp->count;
+    fprintf(stderr, "[tp] rank=%d experts=[%u,%u) shared=%s\n", gzla_tp_rank(link),
+            tp->first, tp->first + tp->count, tp->first ? "no" : "yes");
+    char path[512];
+    snprintf(path, sizeof(path), "%s/qwen4_tp.hsaco", dir);
+    if (gzla_hsaco_load(&m->kfd, path, &tp->mod) ||
+        get_kern(&tp->mod, "tp_moe_gate_up_swiglu_q4", &tp->k_tp_gu_q4) ||
+        get_kern(&tp->mod, "tp_moe_gate_up_swiglu_q8_0", &tp->k_tp_gu_q8) ||
+        get_kern(&tp->mod, "tp_moe_gate_up_swiglu_q4k", &tp->k_tp_gu_q4k) ||
+        get_kern(&tp->mod, "tp_moe_gate_up_swiglu_q5k", &tp->k_tp_gu_q5k) ||
+        get_kern(&tp->mod, "tp_moe_down_reduce_q4", &tp->k_tp_dn_q4) ||
+        get_kern(&tp->mod, "tp_moe_down_reduce_q4a", &tp->k_tp_dn_q4a) ||
+        get_kern(&tp->mod, "tp_moe_down_reduce_q8_0", &tp->k_tp_dn_q8) ||
+        get_kern(&tp->mod, "tp_moe_down_reduce_q5_1", &tp->k_tp_dn_q5) ||
+        get_kern(&tp->mod, "tp_moe_combine_batch", &tp->k_tp_combine)) return -EINVAL;
+    return 0;
+}
+
+/* Check context, kernel identity and GGUF metadata (including split tensor
+ * layouts) without paging in the other rank's expert data. */
+static uint64_t model_tag(const gzla_qwen4_t *m) {
+    const gzla_gguf_t *g = &m->gguf;
+    uint64_t hash = GZLA_ABI_HASH ^ m->max_ctx;
+    const uint8_t *p = g->map_base;
+    for (size_t i = 0; i < g->data_start; ++i) hash = (hash ^ p[i]) * 1099511628211ULL;
+    for (uint32_t i = 0; i < g->n_tensors; ++i) {
+        p = (const uint8_t *)&g->tensors[i];
+        for (size_t j = 0; j < offsetof(gzla_gguf_tensor_t, data); ++j)
+            hash = (hash ^ p[j]) * 1099511628211ULL;
+    }
+    return hash;
+}
+
+int gzla_qwen4_load_tp(gzla_qwen4_t *m, const char *gguf_path, const char *kernel_dir,
+                       uint32_t max_ctx, const char *draft, uint32_t n_draft, gzla_tp_t *tp) {
     double t0 = now_sec();
+    if (tp && draft && *draft) {
+        fprintf(stderr, "[tp] MTP is not supported with TP=2\n");
+        return -ENOTSUP;
+    }
     if (open_base(m, gguf_path, max_ctx)) return -1;
-    if (!validate_model_hyperparams(m)) {
+    if (!validate_model_hyperparams(m, tp != NULL)) {
         fprintf(stderr, "[qwen4] incompatible hyperparameters or tensor schema\n");
         gzla_gguf_close(&m->gguf);
         return -EINVAL;
@@ -389,6 +471,11 @@ int gzla_qwen4_load_pair(gzla_qwen4_t *m, const char *gguf_path, const char *ker
     if (draft && *draft && open_draft(m, draft)) {
         gzla_gguf_close(&m->gguf);
         return -EINVAL;
+    }
+    if (tp && gzla_tp_agree(tp, model_tag(m))) {
+        fprintf(stderr, "[tp] peer disconnected or GGUF metadata, context or kernel ABI differs\n");
+        gzla_gguf_close(&m->gguf);
+        return -EPROTO;
     }
     if (gzla_kfd_open(&m->kfd) != 0) {
         gzla_gguf_close(&m->mtp.gguf);
@@ -400,7 +487,8 @@ int gzla_qwen4_load_pair(gzla_qwen4_t *m, const char *gguf_path, const char *ker
     snprintf(p1, sizeof(p1), "%s/qwen4_ops.hsaco", kernel_dir);
     snprintf(p2, sizeof(p2), "%s/swiglu_f32.hsaco", kernel_dir);
     snprintf(p3, sizeof(p3), "%s/qwen4_prefill.hsaco", kernel_dir);
-    if (gzla_hsaco_load(&m->kfd, p1, &m->mod_qwen4) != 0 ||
+    if ((tp && load_tp_kernels(m, kernel_dir, tp)) ||
+        gzla_hsaco_load(&m->kfd, p1, &m->mod_qwen4) != 0 ||
         gzla_hsaco_load(&m->kfd, p2, &m->mod_swiglu) != 0 ||
         gzla_hsaco_load(&m->kfd, p3, &m->mod_prefill) != 0) {
         gzla_qwen4_free(m); return -1;
@@ -482,10 +570,13 @@ int gzla_qwen4_load_pair(gzla_qwen4_t *m, const char *gguf_path, const char *ker
         gzla_qwen4_free(m); return -1;
     }
 
-    if (load_weight_tensor(&m->kfd, &m->gguf, "output_hc_norm.weight", &m->output_hc_norm) != 0 ||
-        load_weight_tensor(&m->kfd, &m->gguf, "output_hc_down.weight", &m->output_hc_down) != 0 ||
-        load_weight_tensor(&m->kfd, &m->gguf, "output_hc_up.weight",   &m->output_hc_up)   != 0 ||
-        load_weight_tensor(&m->kfd, &m->gguf, "output.weight",         &m->output_lm_head) != 0) {
+    /* Only the coordinator computes logits and owns the shared expert. */
+    bool coordinator = gzla_tp_rank(tp) == 0;
+    if (coordinator &&
+        (load_weight_tensor(&m->kfd, &m->gguf, "output_hc_norm.weight", &m->output_hc_norm) ||
+         load_weight_tensor(&m->kfd, &m->gguf, "output_hc_down.weight", &m->output_hc_down) ||
+         load_weight_tensor(&m->kfd, &m->gguf, "output_hc_up.weight",   &m->output_hc_up) ||
+         load_weight_tensor(&m->kfd, &m->gguf, "output.weight",         &m->output_lm_head))) {
         gzla_qwen4_free(m); return -1;
     }
 
@@ -586,13 +677,14 @@ int gzla_qwen4_load_pair(gzla_qwen4_t *m, const char *gguf_path, const char *ker
         }
 
         if (load_layer_tensor(&m->kfd, &m->gguf, il, "ffn_gate_inp.weight",       &L->ffn_gate_inp)       != 0 ||
-            load_layer_tensor(&m->kfd, &m->gguf, il, "ffn_gate_exps.weight",      &L->ffn_gate_exps)      != 0 ||
-            load_layer_tensor(&m->kfd, &m->gguf, il, "ffn_up_exps.weight",        &L->ffn_up_exps)        != 0 ||
-            load_layer_tensor(&m->kfd, &m->gguf, il, "ffn_down_exps.weight",      &L->ffn_down_exps)      != 0 ||
+            load_experts(m, il, "gate", &L->ffn_gate_exps) ||
+            load_experts(m, il, "up", &L->ffn_up_exps) ||
+            load_experts(m, il, "down", &L->ffn_down_exps) ||
             load_layer_tensor(&m->kfd, &m->gguf, il, "ffn_gate_inp_shexp.weight", &L->ffn_gate_inp_shexp) != 0 ||
-            load_layer_tensor(&m->kfd, &m->gguf, il, "ffn_gate_shexp.weight",     &L->ffn_gate_shexp)     != 0 ||
-            load_layer_tensor(&m->kfd, &m->gguf, il, "ffn_up_shexp.weight",       &L->ffn_up_shexp)       != 0 ||
-            load_layer_tensor(&m->kfd, &m->gguf, il, "ffn_down_shexp.weight",     &L->ffn_down_shexp)     != 0) {
+            (coordinator &&
+             (load_layer_tensor(&m->kfd, &m->gguf, il, "ffn_gate_shexp.weight", &L->ffn_gate_shexp) ||
+              load_layer_tensor(&m->kfd, &m->gguf, il, "ffn_up_shexp.weight", &L->ffn_up_shexp) ||
+              load_layer_tensor(&m->kfd, &m->gguf, il, "ffn_down_shexp.weight", &L->ffn_down_shexp)))) {
             gzla_qwen4_free(m); return -1;
         }
         if ((il + 1) % 10 == 0 || il == m->hp.n_layer - 1) {
@@ -691,7 +783,14 @@ int gzla_qwen4_load_pair(gzla_qwen4_t *m, const char *gguf_path, const char *ker
 
     m->tok_hist = (int32_t *)calloc(m->max_ctx, sizeof(int32_t));
     if (!m->tok_hist) { gzla_qwen4_free(m); return -ENOMEM; }
-    gzla_qwen4_reset(m);
+    if (tp && gzla_tp_agree(tp, GZLA_ABI_HASH)) {
+        fprintf(stderr, "[tp] peer failed to load\n");
+        gzla_qwen4_free(m);
+        return -EIO;
+    }
+    /* The worker consumes the initial RESET from the control stream. */
+    if (coordinator) gzla_qwen4_reset(m);
+    if (m->kfd.faulted) { gzla_qwen4_free(m); return -EIO; }
     if (draft && *draft && upload_draft(m, draft, n_draft)) {
         gzla_qwen4_free(m);
         return -1;
@@ -702,6 +801,10 @@ int gzla_qwen4_load_pair(gzla_qwen4_t *m, const char *gguf_path, const char *ker
 
 void gzla_qwen4_reset(gzla_qwen4_t *m) {
     if (m->kfd.faulted) return;
+    if (m->tp && !m->tp->first) {
+        int rc = gzla_tp_bcast_ctrl(m->tp->link, GZLA_TP_RESET, NULL, 0);
+        if (rc) { gzla_kfd_fault(&m->kfd, rc); return; }
+    }
     gzla_kfd_mark_cpu_write(&m->kfd);
     m->tok_pos = 0;
     for (uint32_t il = 0; il < m->hp.n_layer; il++) {
@@ -777,6 +880,11 @@ void gzla_qwen4_free(gzla_qwen4_t *m) {
     gzla_kfd_free(&m->kfd, &m->pb_sorted); gzla_kfd_free(&m->kfd, &m->pb_exp_act); gzla_kfd_free(&m->kfd, &m->pb_exp_down);
     gzla_kfd_free(&m->kfd, &m->pb_sh_gv); gzla_kfd_free(&m->kfd, &m->pb_sh_uv); gzla_kfd_free(&m->kfd, &m->pb_sh_act);
     gzla_kfd_free(&m->kfd, &m->pb_sh_down);
+    if (m->tp) {
+        gzla_hsaco_unload(&m->kfd, &m->tp->mod);
+        free(m->tp);
+        m->tp = NULL;
+    }
     gzla_hsaco_unload(&m->kfd, &m->mod_prefill);
     gzla_hsaco_unload(&m->kfd, &m->mod_swiglu);
     gzla_hsaco_unload(&m->kfd, &m->mod_qwen4);
@@ -801,14 +909,37 @@ static int drain(gzla_qwen4_t *m, uint64_t hidden, uint32_t count, bool check_lo
                                   &args, sizeof(args), m->kfd.window_timeout_us);
 }
 
-static int prefill_drain(gzla_qwen4_t *m, uint32_t T, bool check_logits) {
-    GPU_TRY(drain(m, m->pb_res_hc.gpu_va, T * m->hp.hc_count * m->hp.n_embd, check_logits));
+static void adapt_prefill(gzla_qwen4_t *m, uint32_t T) {
     /* Halve once for this chunk, even when several layer windows are slow. */
     if (T > 1 && m->kfd.window_elapsed_us > m->kfd.window_timeout_us / 4 &&
         (!m->prefill_limit || m->prefill_limit > T / 2)) {
         m->prefill_limit = T / 2;
         fprintf(stderr, "[qwen4] reducing prefill to %u tokens per chunk\n", m->prefill_limit);
     }
+}
+
+static int tp_reduce(gzla_qwen4_t *m, const gzla_kfd_buf_t *out, uint32_t n) {
+    /* drain issues a barrier + SYSTEM-release dispatch_sync and checks KFD
+     * faults. Evict any stale CPU lines before reading non-coherent GTT. */
+    m->kfd.internal_sync = true;
+    int rc = drain(m, out->gpu_va, n, false);
+    m->kfd.internal_sync = false;
+    if (rc) return rc;
+    adapt_prefill(m, m->kfd.window_tokens);
+    gzla_kfd_flush_cpu_cache(out->ptr, (size_t)n * sizeof(float));
+    rc = gzla_tp_allreduce_f32(m->tp->link, out->ptr, n);
+    if (rc) {
+        fprintf(stderr, "[tp] MoE AllReduce failed: %s\n", strerror(-rc));
+        return gzla_kfd_fault(&m->kfd, rc);
+    }
+    gzla_kfd_flush_cpu_cache(out->ptr, (size_t)n * sizeof(float));
+    gzla_kfd_mark_cpu_write(&m->kfd);
+    return 0;
+}
+
+static int prefill_drain(gzla_qwen4_t *m, uint32_t T, bool check_logits) {
+    GPU_TRY(drain(m, m->pb_res_hc.gpu_va, T * m->hp.hc_count * m->hp.n_embd, check_logits));
+    adapt_prefill(m, T);
     return 0;
 }
 
@@ -905,9 +1036,50 @@ static int dispatch_router(gzla_qwen4_t *m, const gzla_qwen4_layer_t *L, bool ba
     return gzla_kfd_dispatch_async(&m->kfd, k, 32, T, 1, 32, 1, 1, &args, sizeof(args), NULL);
 }
 
+static int dispatch_tp_gate_up(gzla_qwen4_t *m, const gzla_qwen4_layer_t *L) {
+    const qwen_tp_t *tp = m->tp;
+    const gzla_kernel_t *k;
+    uint32_t rows = 4;
+    switch (L->ffn_gate_exps.type) {
+        case GGML_TYPE_Q4_0: k = &tp->k_tp_gu_q4; rows = 8; break;
+        case GGML_TYPE_Q4_K: k = &tp->k_tp_gu_q4k; break;
+        case GGML_TYPE_Q5_K: k = &tp->k_tp_gu_q5k; break;
+        case GGML_TYPE_Q8_0: k = &tp->k_tp_gu_q8; break;
+        default: return gzla_kfd_fault(&m->kfd, -EINVAL);
+    }
+    struct { uint64_t wg, wu, x, ids, act; uint32_t F, D, first, count; } args = {
+        L->ffn_gate_exps.buf.gpu_va, L->ffn_up_exps.buf.gpu_va, m->b_cur.gpu_va,
+        m->b_exp_ids.gpu_va, m->b_exp_act.gpu_va, m->hp.n_ff_exp, m->hp.n_embd, tp->first, tp->count
+    };
+    return gzla_kfd_dispatch_async(&m->kfd, k, (args.F / rows) * 128u, m->hp.n_expert_used, 1,
+                                   128, 1, 1, &args, sizeof(args), NULL);
+}
+
+static int dispatch_tp_down(gzla_qwen4_t *m, const gzla_qwen4_layer_t *L) {
+    const qwen_tp_t *tp = m->tp;
+    const gzla_kernel_t *k;
+    uint32_t rows = 4;
+    switch (L->ffn_down_exps.type) {
+        case GGML_TYPE_Q4_0: k = &tp->k_tp_dn_q4; rows = 8; break;
+        case GGML_TYPE_Q4_1: k = &tp->k_tp_dn_q4a; rows = 8; break;
+        case GGML_TYPE_Q5_1: k = &tp->k_tp_dn_q5; break;
+        case GGML_TYPE_Q8_0: k = &tp->k_tp_dn_q8; break;
+        default: return gzla_kfd_fault(&m->kfd, -EINVAL);
+    }
+    struct { uint64_t wd, act, ids, ew, shd, shg, out; uint32_t D, F, tk, first, count, pad; } args = {
+        L->ffn_down_exps.buf.gpu_va, m->b_exp_act.gpu_va, m->b_exp_ids.gpu_va, m->b_exp_w.gpu_va,
+        m->b_sh_down.gpu_va, m->b_sh_gate.gpu_va, m->b_block_out.gpu_va,
+        m->hp.n_embd, m->hp.n_ff_exp, m->hp.n_expert_used, tp->first, tp->count, 0
+    };
+    GPU_TRY(gzla_kfd_dispatch_async(&m->kfd, k, (args.D / rows) * 128u, 1, 1,
+                                    128, 1, 1, &args, sizeof(args), NULL));
+    return tp_reduce(m, &m->b_block_out, args.D);
+}
+
 static int dispatch_moe_gate_up_decode(gzla_qwen4_t *m, const gzla_qwen4_layer_t *L) {
     if (!expert_layout(&m->hp, L->ffn_gate_exps.type, L->ffn_up_exps.type, L->ffn_down_exps.type))
         return gzla_kfd_fault(&m->kfd, -EINVAL);
+    if (m->tp) return dispatch_tp_gate_up(m, L);
     uint32_t D = m->hp.n_embd, F = m->hp.n_ff_exp;
     struct __attribute__((packed)) {
         uint64_t wg, wu, x, eids, act; uint32_t F, K;
@@ -935,6 +1107,7 @@ static int dispatch_moe_gate_up_decode(gzla_qwen4_t *m, const gzla_qwen4_layer_t
 static int dispatch_moe_down_decode(gzla_qwen4_t *m, const gzla_qwen4_layer_t *L) {
     if (!expert_layout(&m->hp, L->ffn_gate_exps.type, L->ffn_up_exps.type, L->ffn_down_exps.type))
         return gzla_kfd_fault(&m->kfd, -EINVAL);
+    if (m->tp) return dispatch_tp_down(m, L);
     uint32_t D = m->hp.n_embd, F = m->hp.n_ff_exp;
     struct __attribute__((packed)) {
         uint64_t wd, act, eids, ew, shd, shg, out; uint32_t D, F, tk, pad;
@@ -1115,6 +1288,12 @@ static int gather_inputs(gzla_qwen4_t *m, const int32_t *tokens, uint32_t T, boo
     if (m->hp.ple_layer >= 0 && m->t_ple_embd) gzla_kfd_flush_cpu_cache(ple_out, (size_t)T * D * sizeof(float));
     gzla_kfd_flush_cpu_cache(cp, (size_t)T * half_rot * sizeof(float));
     gzla_kfd_flush_cpu_cache(sp, (size_t)T * half_rot * sizeof(float));
+    /* This is the common boundary for argmax, sampled decode and each real
+     * prefill chunk (including a one-token tail using the decode kernels). */
+    if (m->tp && !m->tp->first) {
+        int rc = gzla_tp_bcast_ctrl(m->tp->link, batch ? GZLA_TP_PREFILL : GZLA_TP_FORWARD, tokens, T);
+        if (rc) return gzla_kfd_fault(&m->kfd, rc);
+    }
     return 0;
 }
 
@@ -1136,6 +1315,7 @@ static int qwen4_forward_impl(gzla_qwen4_t *m, int32_t token_id, bool compute_lo
     #define PROF_SYNC() do { if (prof) GPU_TRY(drain(m, m->b_res_hc.gpu_va, HC_D, false)); } while (0)
 
     bool xn_ready = false;
+    bool shared = !m->tp || !m->tp->first;
     for (uint32_t il = 0; il < m->hp.n_layer; il++) {
         gzla_qwen4_layer_t *L = &m->layers[il];
 
@@ -1258,13 +1438,13 @@ static int qwen4_forward_impl(gzla_qwen4_t *m, int32_t token_id, bool compute_lo
 
         /* 4f. MoE Router + Overlapped Shared-Expert Gate+Up+SwiGLU + Fused Top-K Softmax */
         GPU_TRY(dispatch_gemv_ex(m, &L->ffn_gate_inp, m->b_cur.gpu_va, m->b_router.gpu_va, m->hp.n_expert, D, 1.0f, true));
-        if (L->ffn_gate_shexp.type == GGML_TYPE_Q4_0 && L->ffn_up_shexp.type == GGML_TYPE_Q4_0 && (D % 1024u) == 0) {
+        if (shared && L->ffn_gate_shexp.type == GGML_TYPE_Q4_0 && L->ffn_up_shexp.type == GGML_TYPE_Q4_0 && (D % 1024u) == 0) {
             struct __attribute__((packed)) { uint64_t wg, wu, x, act; uint32_t F, K; } ka_sgu = {
                 L->ffn_gate_shexp.buf.gpu_va, L->ffn_up_shexp.buf.gpu_va, m->b_cur.gpu_va, m->b_sh_act.gpu_va, F, D
             };
             GPU_TRY(gzla_kfd_dispatch_ex(&m->kfd, &m->k_sh_gate_up,
                                  ((F + 7u) / 8u) * 256u, 1, 1, 256, 1, 1, &ka_sgu, sizeof(ka_sgu), false, false, NULL));
-        } else {
+        } else if (shared) {
             GPU_TRY(dispatch_gemv_ex(m, &L->ffn_gate_shexp, m->b_cur.gpu_va, m->b_sh_gate_v.gpu_va, F, D, 1.0f, false));
             GPU_TRY(dispatch_gemv_ex(m, &L->ffn_up_shexp,   m->b_cur.gpu_va, m->b_sh_up_v.gpu_va,   F, D, 1.0f, false));
             struct __attribute__((packed)) { uint64_t g, u, o; uint32_t N, pad; } ka_sw = {
@@ -1278,7 +1458,7 @@ static int qwen4_forward_impl(gzla_qwen4_t *m, int32_t token_id, bool compute_lo
         if (prof) { PROF_SYNC(); p_moe_r += now_sec() - pt0; pt0 = now_sec(); }
         /* 4g. Fused top-K expert Gate + Up + SwiGLU overlapped with Shared Expert Down */
         GPU_TRY(dispatch_moe_gate_up_decode(m, L));
-        GPU_TRY(dispatch_gemv_ex(m, &L->ffn_down_shexp, m->b_sh_act.gpu_va, m->b_sh_down.gpu_va, D, F, 1.0f, false));
+        if (shared) GPU_TRY(dispatch_gemv_ex(m, &L->ffn_down_shexp, m->b_sh_act.gpu_va, m->b_sh_down.gpu_va, D, F, 1.0f, false));
 
         if (prof) { PROF_SYNC(); p_moe_gu += now_sec() - pt0; pt0 = now_sec(); }
         if (prof) { p_sh += 0.0; }
@@ -1299,7 +1479,9 @@ static int qwen4_forward_impl(gzla_qwen4_t *m, int32_t token_id, bool compute_lo
         }
         if (prof) { PROF_SYNC(); p_hc += now_sec() - pt0; }
 
-        if ((il + 1) % 16 == 0 && il + 1 < m->hp.n_layer) GPU_TRY(drain(m, m->b_res_hc.gpu_va, HC_D, false));
+        /* TP already drains at every MoE boundary. */
+        if (!m->tp && (il + 1) % 16 == 0 && il + 1 < m->hp.n_layer)
+            GPU_TRY(drain(m, m->b_res_hc.gpu_va, HC_D, false));
         if (dbg && (il <= 6 || il == m->hp.n_layer - 1u)) {
             GPU_TRY(drain(m, m->b_res_hc.gpu_va, HC_D, false));
             gzla_kfd_flush_cpu_cache(m->b_res_hc.ptr, (size_t)HC_D * sizeof(float));
@@ -1376,6 +1558,12 @@ static int dispatch_gemm_ex(gzla_qwen4_t *m, const gzla_gpu_weight_t *w,
                                 &ka, sizeof(ka), barrier, false, NULL);
 }
 
+/* Group all global winners once. A slice of the prefix sums indexes the
+ * local weights starting at expert zero, retaining absolute sorted slots. */
+static uint64_t expert_offsets(const gzla_qwen4_t *m) {
+    return m->pb_exp_off.gpu_va + (m->tp ? m->tp->first * sizeof(uint32_t) : 0);
+}
+
 static int dispatch_moe_gate_up_prefill(gzla_qwen4_t *m, const gzla_qwen4_layer_t *L) {
     if (!expert_layout(&m->hp, L->ffn_gate_exps.type, L->ffn_up_exps.type, L->ffn_down_exps.type))
         return gzla_kfd_fault(&m->kfd, -EINVAL);
@@ -1384,7 +1572,7 @@ static int dispatch_moe_gate_up_prefill(gzla_qwen4_t *m, const gzla_qwen4_layer_
         uint64_t wg, wu, x, eoff, sorted, act; uint32_t F, K, tk, pad;
     } ka_mgu = {
         L->ffn_gate_exps.buf.gpu_va, L->ffn_up_exps.buf.gpu_va, m->pb_cur.gpu_va,
-        m->pb_exp_off.gpu_va, m->pb_sorted.gpu_va, m->pb_exp_act.gpu_va, F, D, m->hp.n_expert_used, 0
+        expert_offsets(m), m->pb_sorted.gpu_va, m->pb_exp_act.gpu_va, F, D, m->hp.n_expert_used, 0
     };
     const gzla_kernel_t *k;
     if (L->ffn_gate_exps.type == GGML_TYPE_Q4_0) k = &m->k_pf_moe_gu;
@@ -1393,7 +1581,8 @@ static int dispatch_moe_gate_up_prefill(gzla_qwen4_t *m, const gzla_qwen4_layer_
     else if (L->ffn_gate_exps.type == GGML_TYPE_Q5_K) k = &m->k_pf_moe_gu_q5k;
     else return gzla_kfd_fault(&m->kfd, -EINVAL);
     GPU_TRY(gzla_kfd_dispatch_async(&m->kfd, k,
-                            ((F + 63u) / 64u) * 128u, m->hp.n_expert, 1, 128, 1, 1, &ka_mgu, sizeof(ka_mgu), NULL));
+                            ((F + 63u) / 64u) * 128u, m->tp ? m->tp->count : m->hp.n_expert,
+                            1, 128, 1, 1, &ka_mgu, sizeof(ka_mgu), NULL));
     return 0;
 }
 
@@ -1402,7 +1591,7 @@ static int dispatch_moe_down_prefill(gzla_qwen4_t *m, const gzla_qwen4_layer_t *
         return gzla_kfd_fault(&m->kfd, -EINVAL);
     uint32_t D = m->hp.n_embd, F = m->hp.n_ff_exp;
     struct __attribute__((packed)) { uint64_t wd, act, eoff, sorted, dout; uint32_t D, F; } ka_md = {
-        L->ffn_down_exps.buf.gpu_va, m->pb_exp_act.gpu_va, m->pb_exp_off.gpu_va,
+        L->ffn_down_exps.buf.gpu_va, m->pb_exp_act.gpu_va, expert_offsets(m),
         m->pb_sorted.gpu_va, m->pb_exp_down.gpu_va, D, F
     };
     const gzla_kernel_t *k;
@@ -1412,8 +1601,20 @@ static int dispatch_moe_down_prefill(gzla_qwen4_t *m, const gzla_qwen4_layer_t *
     else if (L->ffn_down_exps.type == GGML_TYPE_Q5_1) k = &m->k_pf_moe_dn_q5_1;
     else return gzla_kfd_fault(&m->kfd, -EINVAL);
     GPU_TRY(gzla_kfd_dispatch_async(&m->kfd, k,
-                            ((D + 63u) / 64u) * 128u, m->hp.n_expert, 1, 128, 1, 1, &ka_md, sizeof(ka_md), NULL));
+                            ((D + 63u) / 64u) * 128u, m->tp ? m->tp->count : m->hp.n_expert,
+                            1, 128, 1, 1, &ka_md, sizeof(ka_md), NULL));
     return 0;
+}
+
+static int dispatch_tp_combine(gzla_qwen4_t *m, uint32_t T) {
+    const qwen_tp_t *tp = m->tp;
+    struct { uint64_t down, ids, ew, shd, shg, out; uint32_t D, tk, first, count; } args = {
+        m->pb_exp_down.gpu_va, m->pb_exp_ids.gpu_va, m->pb_exp_w.gpu_va, m->pb_sh_down.gpu_va,
+        m->pb_sh_gate.gpu_va, m->pb_block_out.gpu_va, m->hp.n_embd, m->hp.n_expert_used, tp->first, tp->count
+    };
+    GPU_TRY(gzla_kfd_dispatch_async(&m->kfd, &tp->k_tp_combine, ((args.D + 255) / 256) * 256,
+                                    T, 1, 256, 1, 1, &args, sizeof(args), NULL));
+    return tp_reduce(m, &m->pb_block_out, T * args.D);
 }
 
 static int dispatch_hc_mix_batch(gzla_qwen4_t *m,
@@ -1468,6 +1669,7 @@ static int qwen4_prefill_chunk(gzla_qwen4_t *m, const int32_t *tokens, uint32_t 
     uint32_t down_inj_rows = m->hp.hc_lowrank + m->hp.hc_count;
 
     /* 2. Queue transformer layers in bounded batches. */
+    bool shared = !m->tp || !m->tp->first;
     for (uint32_t il = 0; il < m->hp.n_layer; il++) {
         gzla_qwen4_layer_t *L = &m->layers[il];
         if (L->is_ple) {
@@ -1569,35 +1771,43 @@ static int qwen4_prefill_chunk(gzla_qwen4_t *m, const int32_t *tokens, uint32_t 
 
         /* MoE Router + Shared Expert Gate & Up (concurrent!) */
         GPU_TRY(dispatch_gemm_ex(m, &L->ffn_gate_inp,   m->pb_cur.gpu_va, m->pb_router.gpu_va, m->hp.n_expert, D, T, 1.0f, true));
-        GPU_TRY(dispatch_gemm_ex(m, &L->ffn_gate_shexp, m->pb_cur.gpu_va, m->pb_sh_gv.gpu_va,  F,              D, T, 1.0f, false));
-        GPU_TRY(dispatch_gemm_ex(m, &L->ffn_up_shexp,   m->pb_cur.gpu_va, m->pb_sh_uv.gpu_va,  F,              D, T, 1.0f, false));
-
+        if (shared) {
+            GPU_TRY(dispatch_gemm_ex(m, &L->ffn_gate_shexp, m->pb_cur.gpu_va, m->pb_sh_gv.gpu_va, F, D, T, 1.0f, false));
+            GPU_TRY(dispatch_gemm_ex(m, &L->ffn_up_shexp, m->pb_cur.gpu_va, m->pb_sh_uv.gpu_va, F, D, T, 1.0f, false));
+        }
         GPU_TRY(dispatch_router(m, L, true, T));
-        struct __attribute__((packed)) { uint64_t g, u, o; uint32_t N, pad; } ka_sw = {
-            m->pb_sh_gv.gpu_va, m->pb_sh_uv.gpu_va, m->pb_sh_act.gpu_va, T * F, 0
-        };
-        GPU_TRY(gzla_kfd_dispatch_ex(&m->kfd, &m->k_pf_swiglu,
-                             ((T * F + 255u) / 256u) * 256u, 1, 1, 256, 1, 1, &ka_sw, sizeof(ka_sw), false, false, NULL));
+        if (shared) {
+            struct __attribute__((packed)) { uint64_t g, u, o; uint32_t N, pad; } ka_sw = {
+                m->pb_sh_gv.gpu_va, m->pb_sh_uv.gpu_va, m->pb_sh_act.gpu_va, T * F, 0
+            };
+            GPU_TRY(gzla_kfd_dispatch_ex(&m->kfd, &m->k_pf_swiglu,
+                                 ((T * F + 255u) / 256u) * 256u, 1, 1, 256, 1, 1, &ka_sw, sizeof(ka_sw), false, false, NULL));
+        }
 
         struct __attribute__((packed)) { uint64_t eids, eoff, sorted; uint32_t ns, ne; } ka_gr = {
             m->pb_exp_ids.gpu_va, m->pb_exp_off.gpu_va, m->pb_sorted.gpu_va, T * m->hp.n_expert_used, m->hp.n_expert
         };
         GPU_TRY(gzla_kfd_dispatch_async(&m->kfd, &m->k_pf_moe_group,
                                 256u, 1, 1, 256, 1, 1, &ka_gr, sizeof(ka_gr), NULL));
-        GPU_TRY(dispatch_gemm_ex(m, &L->ffn_down_shexp, m->pb_sh_act.gpu_va, m->pb_sh_down.gpu_va, D, F, T, 1.0f, false));
+        if (shared) GPU_TRY(dispatch_gemm_ex(m, &L->ffn_down_shexp, m->pb_sh_act.gpu_va, m->pb_sh_down.gpu_va, D, F, T, 1.0f, false));
 
         GPU_TRY(dispatch_moe_gate_up_prefill(m, L));
         GPU_TRY(dispatch_moe_down_prefill(m, L));
 
-        struct __attribute__((packed)) { uint64_t dout, ew, shd, shg, bout; uint32_t D, tk; } ka_mc = {
-            m->pb_exp_down.gpu_va, m->pb_exp_w.gpu_va, m->pb_sh_down.gpu_va,
-            m->pb_sh_gate.gpu_va, m->pb_block_out.gpu_va, D, m->hp.n_expert_used
-        };
-        GPU_TRY(gzla_kfd_dispatch_async(&m->kfd, &m->k_pf_moe_comb,
-                                ((D + 255u) / 256u) * 256u, T, 1, 256, 1, 1, &ka_mc, sizeof(ka_mc), NULL));
+        if (m->tp) {
+            GPU_TRY(dispatch_tp_combine(m, T));
+        } else {
+            struct __attribute__((packed)) { uint64_t dout, ew, shd, shg, bout; uint32_t D, tk; } ka_mc = {
+                m->pb_exp_down.gpu_va, m->pb_exp_w.gpu_va, m->pb_sh_down.gpu_va,
+                m->pb_sh_gate.gpu_va, m->pb_block_out.gpu_va, D, m->hp.n_expert_used
+            };
+            GPU_TRY(gzla_kfd_dispatch_async(&m->kfd, &m->k_pf_moe_comb,
+                                    ((D + 255u) / 256u) * 256u, T, 1, 256, 1, 1, &ka_mc, sizeof(ka_mc), NULL));
+        }
 
         GPU_TRY(dispatch_hc_combine_batch(m, down_inj_rows, T));
-        if ((il + 1) % 16 == 0 && il + 1 < m->hp.n_layer) GPU_TRY(prefill_drain(m, T, false));
+        if (!m->tp && (il + 1) % 16 == 0 && il + 1 < m->hp.n_layer)
+            GPU_TRY(prefill_drain(m, T, false));
     }
 
     /* 3. Final head on last token only if compute_logits */
@@ -1639,6 +1849,32 @@ int gzla_qwen4_prefill(gzla_qwen4_t *m, const int32_t *tokens, uint32_t n_tokens
         done += chunk;
     }
     return 0;
+}
+
+int gzla_qwen4_worker_loop(gzla_qwen4_t *m) {
+    if (!m || !m->tp || !m->tp->first) return -EINVAL;
+    int32_t ids[Q4_BATCH_MAX];
+    gzla_tp_t *link = m->tp->link;
+    while (!m->kfd.faulted) {
+        gzla_tp_cmd_t cmd;
+        uint32_t n;
+        const float *unused;
+        GPU_TRY(gzla_tp_recv_ctrl(link, &cmd, ids, Q4_BATCH_MAX, &n));
+        switch (cmd) {
+            case GZLA_TP_RESET: gzla_qwen4_reset(m); break;
+            case GZLA_TP_PREFILL:
+                /* Rank 0 alone chooses chunk boundaries, including any
+                 * adaptive backoff. Never re-split them on the worker. */
+                GPU_TRY(qwen4_prefill_chunk(m, ids, n, false, &unused));
+                break;
+            case GZLA_TP_FORWARD:
+                GPU_TRY(qwen4_forward_impl(m, ids[0], false, false, &unused));
+                break;
+            case GZLA_TP_SHUTDOWN: return 0;
+            default: return -EPROTO;
+        }
+    }
+    return m->kfd.last_error;
 }
 
 /* ======================================================================
@@ -2156,14 +2392,16 @@ static bool report_weights(const gzla_gguf_t *g, const char *path) {
     return ok;
 }
 
-int gzla_qwen4_dry_run(const char *path, const char *draft, uint32_t max_ctx) {
+static int dry_run(const char *path, const char *draft, uint32_t max_ctx, bool tp) {
     gzla_qwen4_t m;
     if (open_base(&m, path, max_ctx)) {
         fprintf(stderr, "[dry-run] refused %s (cannot parse GGUF)\n", path);
         return -EINVAL;
     }
-    bool ok = validate_model_hyperparams(&m);
+    bool ok = validate_model_hyperparams(&m, tp);
     if (!ok) fprintf(stderr, "[dry-run] refused base hyperparameters or tensor schema\n");
+    if (ok && tp) printf("[dry-run] TP=2: %u routed experts per rank, shared expert on rank 0\n",
+                         m.hp.n_expert / 2);
     if (!report_weights(&m.gguf, path)) ok = false;
     if (draft && *draft) {
         if (open_draft(&m, draft)) {
@@ -2179,8 +2417,20 @@ int gzla_qwen4_dry_run(const char *path, const char *draft, uint32_t max_ctx) {
     return ok ? 0 : -EINVAL;
 }
 
+int gzla_qwen4_dry_run(const char *path, const char *draft, uint32_t max_ctx) {
+    return dry_run(path, draft, max_ctx, false);
+}
+
+int gzla_qwen4_dry_run_tp(const char *path, uint32_t max_ctx) {
+    return dry_run(path, NULL, max_ctx, true);
+}
+
 int gzla_qwen4_mtp_load(gzla_qwen4_t *m, const char *mtp_gguf_path, uint32_t n_draft) {
     if (!m || !mtp_gguf_path || m->kfd.faulted) return -1;
+    if (m->tp) {
+        fprintf(stderr, "[tp] MTP is not supported with TP=2\n");
+        return -ENOTSUP;
+    }
     if (m->mtp.loaded) gzla_qwen4_mtp_free(m);
     if (open_draft(m, mtp_gguf_path)) return -EINVAL;
     return upload_draft(m, mtp_gguf_path, n_draft);

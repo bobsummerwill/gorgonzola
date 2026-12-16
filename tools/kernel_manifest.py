@@ -22,7 +22,7 @@ rows = {}
 for path in sys.argv[2:]:
     source = Path(path).read_text()
     kernels = re.findall(r"\.amdhsa_kernel\s+(\w+)(.*?)\.end_amdhsa_kernel", source, re.S)
-    if not kernels or "amdgcn-amd-amdhsa-unknown-gfx1151" not in source:
+    if not kernels or not re.search(r'\.amdgcn_target "(?:amdgcn|amdgpu11\.51)-amd-amdhsa-(?:unknown-)?gfx1151"', source):
         sys.exit(f"Unsupported kernel assembly in {path}")
     obj = Path(path).with_suffix(".o").read_bytes()
     descriptors = kernel_descriptors(obj)

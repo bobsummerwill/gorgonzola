@@ -139,6 +139,7 @@ typedef struct {
     /* User-mode AQL queue state */
     bool             queue_created;
     bool             faulted, hw_exception, trap_fault, need_sys_acq;
+    bool             internal_sync; /* suppress per-layer timing I/O, never timeout diagnostics */
     int              last_error;
     uint32_t         queue_id;
     uint32_t         ring_size;        /* bytes */

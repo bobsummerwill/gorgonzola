@@ -35,10 +35,10 @@ Verified directly on `gfx1151` (`gpu_id=25886`, 40 CUs / 80 SIMDs, 128 GB unifie
 ## Architecture
 
 ```
-  Node 0 (395 / 495 APU, 128 GB UMA)          Node 1..N (395 / 495 APU, 128 GB UMA)
+  Node 0 (395 / 495 APU, 128 GB UMA)          Node 1 (395 / 495 APU, 128 GB UMA)
   +------------------------------------+      +------------------------------------+
-  | C11 Host Control Plane             |      | TP Worker (rank 1..N-1)            |
-  | .gzla wave32 pre-swizzled weights  | E810 | .gzla weight shard (mmap)          |
+  | run / serve (rank 0)               |      | worker (rank 1)                    |
+  | GGUF experts [0,E/2) + shared      | E810 | GGUF experts [E/2,E)               |
   | Direct /dev/kfd AQL ring + doorbell|<====>| Direct /dev/kfd AQL ring + doorbell|
   | Native gfx115x HSACO (-nogpulib)   |25GbE | Native gfx115x HSACO (-nogpulib)   |
   | 32 MB MALL residency + fused ops   |SFP28 | RoCEv2 RDMA AllReduce (libibverbs) |
@@ -80,6 +80,26 @@ make kernels
 # Target Gorgon Halo (495) compile-time profile
 make clean all TARGET=495
 ```
+
+## Two-node inference (TP=2)
+
+Build the same kernels and host on both nodes (`make kernels` then `make -j4 all test`). Use identical GGUF files and context lengths. Both `--tp-peer` values name **rank 0's listening address**. Start rank 0 first for each pair; the benchmark and inference use separate connections.
+
+```bash
+# camel (rank 0)
+TP=(--tp-rank 0 --tp-peer 192.168.50.1:18515 --tp-transport rdma --tp-rdma-dev rocep101s0f0 --tp-gid-index 2)
+./build/gorgonzola rdma-bench "${TP[@]}" --floats 2560 --iters 10000
+./build/gorgonzola run "$MODEL" "The capital of France is" 64 build/kernels 8192 --tp-world-size 2 "${TP[@]}"
+
+# donkey (rank 1)
+TP=(--tp-rank 1 --tp-peer 192.168.50.1:18515 --tp-transport rdma --tp-rdma-dev irdma0 --tp-gid-index 2)
+./build/gorgonzola rdma-bench "${TP[@]}" --floats 2560 --iters 10000
+./build/gorgonzola worker --model "$MODEL" --ctx 8192 --tp-world-size 2 "${TP[@]}"
+```
+
+Set `MODEL` to the local base GGUF path on each node (the first shard for a split model). To serve multiple requests, use `./build/gorgonzola serve "$MODEL" 8080 127.0.0.1 build/kernels 8192 --tp-world-size 2 "${TP[@]}"` on rank 0. For TCP, replace the transport, device and GID options on both nodes with `--tp-transport tcp`. With those options omitted, each rank selects a matching active IPv4 RoCEv2 GID if available, otherwise TCP. Startup fails if the transports differ or an explicitly requested RDMA device or GID is unavailable.
+
+Both ranks run the full router, attention and GDN. Each loads half the routed experts and rank 0 alone runs the shared expert and output head. One FP32 sum per MoE layer exchanges the partials in chunks of up to 4 MiB. The grouping of floating-point additions can change rounding versus single-node inference. MTP requires single-node mode.
 
 ## Offline checks
 

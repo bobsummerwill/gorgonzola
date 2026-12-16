@@ -18,6 +18,78 @@ static uint64_t rptr, wptr, doorbell;
 static uint32_t fault;
 static unsigned max_window;
 
+/* Test fixtures put distinct FP16 scale markers at the two expert boundaries.
+ * Check both direct copies (Flash-Next) and row-repacked Q4_0. */
+static void check_tp_weights(const gzla_qwen4_t *m, unsigned rank) {
+    assert(m->tp && rank < 2);
+    assert(!!m->output_lm_head.buf.ptr == !rank);
+    for (unsigned il = 0; il < m->hp.n_layer; ++il) {
+        const gzla_qwen4_layer_t *l = &m->layers[il];
+        const gzla_gpu_weight_t *w[] = { &l->ffn_gate_exps, &l->ffn_up_exps, &l->ffn_down_exps };
+        const char *kind[] = {"gate", "up", "down"};
+        for (unsigned i = 0; i < 3; ++i) {
+            char name[128];
+            snprintf(name, sizeof(name), "blk.%u.ffn_%s_exps.weight", il, kind[i]);
+            const gzla_gguf_tensor_t *t = gzla_gguf_find(&m->gguf, name);
+            assert(t && w[i]->type == t->type);
+            if (t->type == GGML_TYPE_Q4_0) {
+                assert(w[i]->buf.size == gzla_repack_q4_0_bytes(t->ne[1] * t->ne[2] / 2, t->ne[0]));
+                assert(*(float *)w[i]->buf.ptr == 1.0f + rank);
+            } else {
+                assert(w[i]->buf.size == t->nbytes / 2);
+                assert(gzla_fp16_to_f32(*(uint16_t *)w[i]->buf.ptr) == 1.0f + rank);
+            }
+        }
+        assert(!!l->ffn_gate_shexp.buf.ptr == !rank);
+        assert(!!l->ffn_up_shexp.buf.ptr == !rank);
+        assert(!!l->ffn_down_shexp.buf.ptr == !rank);
+    }
+}
+
+/* Supply deterministic partials at the GPU release fence. At the next GPU
+ * acquire, both ranks must observe the sum through the HC input pointer. */
+static void check_tp_window(const gzla_qwen4_t *m, unsigned rank, const void *args) {
+    static float *pending;
+    static unsigned reductions;
+    const gzla_kfd_t *c = &m->kfd;
+    if (!rptr) check_tp_weights(m, rank);
+    if (pending) {
+        unsigned slot = rptr % SLOTS;
+        uint64_t block;
+        memcpy(&block, kernargs[slot] + 8, sizeof(block));
+        assert(block == (uintptr_t)pending);
+        assert(((ring[slot].header >> 9) & 3) == GZLA_HSA_FENCE_SCOPE_SYSTEM);
+        for (unsigned i = 0; i < c->window_tokens * m->hp.n_embd; ++i)
+            assert(pending[i] == (float)(3 + 2 * i));
+        pending = NULL;
+    }
+    if (!c->internal_sync) {
+        assert(reductions == m->hp.n_layer);
+        reductions = 0;
+        return;
+    }
+    ++reductions;
+    assert(((ring[doorbell % SLOTS].header >> 11) & 3) == GZLA_HSA_FENCE_SCOPE_SYSTEM);
+    if (c->window_tokens > 1) {
+        /* Grouped up/down operate on the local range of the global prefix
+         * sums. The two packets immediately precede combine + drain. */
+        const unsigned half = m->hp.n_expert / 2;
+        for (unsigned j = 0; j < 2; ++j) {
+            unsigned slot = (doorbell - 3 + j) % SLOTS;
+            uint64_t off;
+            memcpy(&off, kernargs[slot] + (3 - j) * sizeof(off), sizeof(off));
+            assert(off == m->pb_exp_off.gpu_va + rank * half * sizeof(uint32_t));
+            assert(ring[slot].grid_size_y == half);
+        }
+    }
+    uint64_t hidden;
+    memcpy(&hidden, args, sizeof(hidden));
+    pending = c->window_tokens == 1 ? m->b_block_out.ptr : m->pb_block_out.ptr;
+    assert(hidden == (uintptr_t)pending);
+    for (unsigned i = 0; i < c->window_tokens * m->hp.n_embd; ++i)
+        pending[i] = (float)(1 + rank + i);
+}
+
 int __wrap_gzla_kfd_open(gzla_kfd_t *c) {
     assert(!getenv("TEST_FORBID_QUEUE"));
     *c = (gzla_kfd_t){
@@ -81,6 +153,7 @@ int __wrap_gzla_kfd_dispatch_sync(gzla_kfd_t *c, const gzla_kernel_t *k,
     _Static_assert(offsetof(gzla_qwen4_t, kfd) == 0, "model begins with KFD context");
     const gzla_qwen4_t *m = (const gzla_qwen4_t *)c;
     assert(wptr == c->write_idx && doorbell == wptr - 1 && wptr > rptr);
+    if (getenv("TEST_TP_RANK")) check_tp_window(m, (unsigned)atoi(getenv("TEST_TP_RANK")), args);
     assert(wptr - rptr < SLOTS / 2);
     if (wptr - rptr > max_window) max_window = (unsigned)(wptr - rptr);
     static int captured_row = -1;

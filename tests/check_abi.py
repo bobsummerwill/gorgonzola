@@ -108,7 +108,7 @@ def host_layouts(tmp, kernels):
                 # Indirect dispatch picks k from the variants in this function.
                 start = source.rindex("\nstatic int ", 0, call.start())
                 body = source[start:call.start()]
-                fields = re.findall(r"&m->k_(\w+)", body)
+                fields = re.findall(r"&(?:m|tp)->k_(\w+)", body)
                 if "dispatch_gemv_ex(" in body:
                     # The early, fixed-K return has a shorter argument list.
                     fixed = "gzla_kfd_dispatch_ex(" not in body

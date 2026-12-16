@@ -148,7 +148,12 @@ static int read_tensors(gzla_gguf_t *g, cursor_t *c, uint64_t count) {
     uint32_t align = g->alignment;
     if (align < 4 || (align & (align - 1)) || count > UINT32_MAX - g->n_tensors ||
         count > (c->size - c->pos) / 33u) return -1;
-    if (!count) return 0;
+    if (!count) {
+        /* A split GGUF can have a metadata-only first shard. Include its
+         * header in the TP agreement even when it has no tensor table. */
+        if (c->base == g->map_base) g->data_start = c->pos;
+        return 0;
+    }
     uint32_t first = g->n_tensors, end = first + (uint32_t)count;
     gzla_gguf_tensor_t *all = reallocarray(g->tensors, end, sizeof(*all));
     if (!all) return -1;
@@ -237,6 +242,11 @@ static metadata_t *metadata_slot(const gzla_gguf_t *g, const char *k, size_t len
 
 bool gzla_gguf_has_key(const gzla_gguf_t *g, const char *key) {
     const metadata_t *m = metadata_slot(g, key, strlen(key));
+    if (m && !m->key && !strcmp(g->hp.arch, "qwen4") && !strncmp(key, "qwen4exp.", 9)) {
+        char alias[128];
+        int n = snprintf(alias, sizeof(alias), "qwen4.%s", key + 9);
+        if (n > 0 && (size_t)n < sizeof(alias)) m = metadata_slot(g, alias, n);
+    }
     return m && m->key;
 }
 
@@ -246,6 +256,22 @@ bool gzla_gguf_valid_ids(const gzla_gguf_t *g, uint32_t vocab_size) {
            (hp->eos_token_id < 0 || (uint32_t)hp->eos_token_id < vocab_size) &&
            (!gzla_gguf_has_key(g, "qwen4exp.ple.eos_token_id") ||
             (uint32_t)hp->ple_eos_token_id < vocab_size);
+}
+
+/* Only a declared qwen4 export may use the short architecture prefix.
+ * GGUF does not require general.architecture to precede model keys. */
+static bool is_qwen4(const gzla_gguf_t *g, cursor_t c, uint64_t n_kv) {
+    if (*g->hp.arch) return !strcmp(g->hp.arch, "qwen4");
+    for (uint64_t i = 0; i < n_kv; ++i) {
+        const char *k;
+        uint64_t len;
+        uint32_t vt;
+        if (!rd_str_view(&c, &k, &len) || !rd_u32(&c, &vt)) return false;
+        if (key_eq(k, len, "general.architecture"))
+            return vt == GGUF_TYPE_STRING && rd_str_view(&c, &k, &len) && key_eq(k, len, "qwen4");
+        if (!skip_val(&c, vt)) return false;
+    }
+    return false;
 }
 
 static int read_metadata(gzla_gguf_t *g, cursor_t *input, uint64_t n_kv,
@@ -264,6 +290,8 @@ static int read_metadata(gzla_gguf_t *g, cursor_t *input, uint64_t n_kv,
     g->hp.rope_freq_base = 10000000.0f;
 
     unsigned split_fields = 0;
+    bool qwen4_keys = false, exp_keys = false;
+    int short_prefix = -1;
     uint64_t ple_offsets = 0, ple_sizes = 0, ple_multipliers = 0;
     gzla_qwen4_hparams_t *hp = &g->hp;
     for (uint64_t i = 0; i < n_kv; i++) {
@@ -273,9 +301,26 @@ static int read_metadata(gzla_gguf_t *g, cursor_t *input, uint64_t n_kv,
         metadata_t *entry = metadata_slot(g, k, kl);
         if (!kl || memchr(k, 0, kl) || entry->key) return -1;
         *entry = (metadata_t){ .key = k, .key_len = kl, .value = c.base + c.pos - 4 };
+        bool short_key = kl >= 6 && !memcmp(k, "qwen4.", 6);
+        if (short_key && short_prefix < 0)
+            short_prefix = is_qwen4(primary ? primary : g, *input, n_kv);
+        short_key = short_key && short_prefix;
+        bool exp_key = kl >= 9 && !memcmp(k, "qwen4exp.", 9);
+        qwen4_keys |= short_key;
+        exp_keys |= exp_key;
+        if (qwen4_keys && exp_keys) return -1;
+        /* Canonicalize for decoding only. Keep raw keys for duplicate and
+         * inter-shard checks; oversized unknown keys remain unknown. */
+        char alias[128];
+        if (!primary && short_key && kl <= sizeof(alias) - 3) {
+            memcpy(alias, "qwen4exp.", 9);
+            memcpy(alias + 9, k + 6, kl - 6);
+            k = alias;
+            kl += 3;
+        }
         uint64_t iv = 0;
         if (primary && (key_eq(k, kl, "general.architecture") ||
-                        (kl >= 9 && !memcmp(k, "qwen4exp.", 9)) ||
+                        short_key || exp_key ||
                         (kl >= 10 && !memcmp(k, "tokenizer.", 10)))) {
             /* Subsets are allowed. A repeated field must exist in the primary
              * with identical type and bytes, including all token lengths. */

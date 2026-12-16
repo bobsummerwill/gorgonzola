@@ -905,7 +905,7 @@ int gzla_kfd_wait_signal(gzla_kfd_t *ctx, gzla_amd_signal_t *sig, uint64_t timeo
 #endif
     }
     ctx->window_elapsed_us = now_us() - t0;
-    if (ctx->window_tokens || timeout) {
+    if ((ctx->window_tokens && !ctx->internal_sync) || timeout) {
         fprintf(stderr, "[kfd] T=%u ctx_end=%u packets=%llu window=%.3fms deadline=%.3fms%s\n",
                 ctx->window_tokens, ctx->window_ctx_end,
                 (unsigned long long)(ctx->write_idx - ctx->completed_idx),

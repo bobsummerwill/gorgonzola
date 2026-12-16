@@ -4,6 +4,7 @@
 #include "gguf.h"
 #include "hsaco.h"
 #include "kfd.h"
+#include "rdma.h"
 
 #define Q4_MAX_LAYERS  64
 #define Q4_BATCH_MAX   640
@@ -347,11 +348,17 @@ typedef struct {
 
     /* Optional native MTP speculative decoding state */
     gzla_mtp_t mtp;
+    struct gzla_qwen4_tp *tp;
 } gzla_qwen4_t;
 
 int  gzla_qwen4_dry_run(const char *path, const char *draft, uint32_t max_ctx);
+int  gzla_qwen4_dry_run_tp(const char *path, uint32_t max_ctx);
 int  gzla_qwen4_load_pair(gzla_qwen4_t *m, const char *gguf_path, const char *kernel_dir,
                           uint32_t max_ctx, const char *draft, uint32_t n_draft);
+/* The caller owns the transport and keeps it open through model teardown. */
+int  gzla_qwen4_load_tp(gzla_qwen4_t *m, const char *gguf_path, const char *kernel_dir,
+                        uint32_t max_ctx, const char *draft, uint32_t n_draft, gzla_tp_t *tp);
+int  gzla_qwen4_worker_loop(gzla_qwen4_t *m);
 int  gzla_qwen4_load(gzla_qwen4_t *m, const char *gguf_path, const char *kernel_dir, uint32_t max_ctx);
 void gzla_qwen4_free(gzla_qwen4_t *m);
 void gzla_qwen4_reset(gzla_qwen4_t *m);

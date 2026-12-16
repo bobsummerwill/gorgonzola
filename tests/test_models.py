@@ -31,7 +31,7 @@ def string(text):
 def fixture(path, d=64, f=64, gate=Q8, down=Q8, layers=1, draft=False,
             vocab=("a", "b"), extra_kv=(), extra_tensors=(), arch="qwen4exp",
             draft_index=1, tail_kv=(), markers=False, flat=False, hc=True, hnorm=None,
-            flash_draft=False, draft_globals=False, indexer=None, **overrides):
+            flash_draft=False, draft_globals=False, indexer=None, tp_markers=False, **overrides):
     """Use sparse zero weights. Large dimensions are for schema checks only."""
     meta = {
         "block_count": layers, "embedding_length": d, "attention.head_count": 1,
@@ -46,8 +46,10 @@ def fixture(path, d=64, f=64, gate=Q8, down=Q8, layers=1, draft=False,
     if vocab:
         kv += [string("tokenizer.ggml.tokens") + struct.pack("<IIQ", 9, 8, len(vocab))
                + b"".join(map(string, vocab))]
-    kv += [string("qwen4exp." + k) + struct.pack("<II", 4, v) for k, v in meta.items()] + list(tail_kv)
+    prefix = "qwen4." if arch == "qwen4" else "qwen4exp."
+    kv += [string(prefix + k) + struct.pack("<II", 4, v) for k, v in meta.items()] + list(tail_kv)
     tensors, size = [], 0
+    expert_offsets = []
 
     def add(name, *shape, kind=F32):
         nonlocal size
@@ -55,7 +57,10 @@ def fixture(path, d=64, f=64, gate=Q8, down=Q8, layers=1, draft=False,
         assert shape[0] % block == 0
         tensors.append(string(name) + struct.pack("<I" + "Q" * len(shape) + "IQ",
                                                   len(shape), *shape, kind, size))
-        size += math.prod(shape) // block * stride
+        length = math.prod(shape) // block * stride
+        if tp_markers and name.endswith("_exps.weight"):
+            expert_offsets.append((size, size + length // 2))
+        size += length
         size = (size + 31) & ~31
 
     rank = meta["hyper_connection.low_rank"]
@@ -127,6 +132,10 @@ def fixture(path, d=64, f=64, gate=Q8, down=Q8, layers=1, draft=False,
         fp.write(b"".join(kv + tensors))
         start = (fp.tell() + 31) & ~31
         fp.truncate(start + size)
+        for offsets in expert_offsets:
+            for rank, offset in enumerate(offsets):
+                fp.seek(start + offset)
+                fp.write(struct.pack("<e", rank + 1))
         if markers:
             for i in range(len(vocab)):
                 fp.seek(start + i * d * 4)
@@ -378,11 +387,11 @@ def test_steps(model):
 
 
 @contextmanager
-def server(model, pass_fds=(), error=None, **env):
+def server(model, pass_fds=(), error=None, tp_args=(), **env):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    with subprocess.Popen([EXE, "serve", model, str(port), "127.0.0.1", "build/kernels", "2048"],
+    with subprocess.Popen([EXE, "serve", model, str(port), "127.0.0.1", "build/kernels", "2048", *tp_args],
                           env=ENV | env, pass_fds=pass_fds, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, text=True) as proc:
         try:
@@ -407,6 +416,74 @@ def server(model, pass_fds=(), error=None, **env):
         finally:
             if proc.poll() is None:
                 proc.kill()
+
+
+@contextmanager
+def worker(model, status=0, ctx="2048", **env):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        peer = f"127.0.0.1:{sock.getsockname()[1]}"
+    args = ["--tp-world-size", "2", "--tp-transport", "tcp", "--tp-peer", peer, "--tp-rank"]
+    with subprocess.Popen([EXE, "worker", "--model", model, "--ctx", ctx, *args, "1"],
+                          env=ENV | env | {"TEST_TP_RANK": "1"}, text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
+        try:
+            yield [*args, "0"]
+            log, _ = proc.communicate(timeout=10)
+            assert proc.returncode == status, log
+            if not status:
+                assert "shared=no" in log and "[mock] largest window" in log, log
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
+def test_tp(tmp):
+    path = tmp / "tp.gguf"
+    opts = ["--tp-world-size", "2", "--tp-transport", "tcp", "--tp-peer", "127.0.0.1:1234"]
+    for command in [["run", path, "a", "--tp-rank", "1"], ["serve", path, "--tp-rank", "1"],
+                    ["worker", "--model", path, "--ctx", "2048", "--tp-rank", "0"],
+                    ["run", path, "a", "--tp-rank", "0", "--mtp-model", "draft.gguf"]]:
+        out = run(*command, *opts, status=1, TEST_FORBID_QUEUE="1")
+        assert "[tp]" in out and "waiting for worker" not in out, out
+        if "--mtp-model" in command:
+            assert "MTP is not supported" in out
+    dry = ["--dry-run", *opts, "--tp-rank", "0"]
+    early = string("qwen4.rope.freq_base") + struct.pack("<If", 6, 1e7)
+    fixture(path, arch="qwen4", extra_kv=[early])
+    assert "compatible" in run("serve", path, *dry, TEST_FORBID_QUEUE="1")
+    mixed = string("qwen4exp.rope.freq_base") + struct.pack("<If", 6, 1e7)
+    fixture(path, arch="qwen4", extra_kv=[early, mixed])
+    assert "cannot parse GGUF" in run("run", path, *dry, status=1, TEST_FORBID_QUEUE="1")
+    fixture(path, expert_count=3)
+    assert "even expert count" in run("serve", path, *dry, status=1, TEST_FORBID_QUEUE="1")
+    assert "compatible" in run("run", path, "--dry-run", "--tp-world-size", "1", TEST_FORBID_QUEUE="1")
+    for d, f, gate, down, arch, e, k in [(2048, 512, Q4, Q4, "qwen4", 256, 8),
+                                         (2560, 640, Q4_K, Q5_1, "qwen4exp", 512, 10)]:
+        fixture(path, d, f, gate, down, arch=arch, expert_count=e, expert_used_count=k)
+        assert f"{e // 2} routed experts per rank" in run("run", path, *dry, TEST_FORBID_QUEUE="1")
+    for d, f, gate, down, arch in [(1024, 512, Q4, Q4, "qwen4"), (256, 128, Q4_K, Q5_1, "qwen4exp")]:
+        fixture(path, d, f, gate, down, layers=4, arch=arch, tp_markers=True, expert_count=4)
+        # Worker backoff must not split the second 640-token chunk.
+        with worker(path, TEST_SLOW_WINDOW="1") as args:
+            out = run("run", path, "a" * 1281, "4", "build/kernels", "2048", *args, TEST_TP_RANK="0")
+            assert "shared=yes" in out and "aaaa\n=== END" in out, out
+    with worker(path, status=1, ctx="4096") as args:
+        out = run("run", path, "aa", "2", "build/kernels", "2048", *args, status=1, TEST_FORBID_QUEUE="1")
+        assert "context or kernel ABI differs" in out, out
+    with worker(path, status=1, TEST_FAIL_DECODE="1") as args:
+        out = run("run", path, "aa", "2", "build/kernels", "2048", *args, status=1, TEST_TP_RANK="0")
+        assert "MoE AllReduce failed" in out and "inference failed at decode step 1" in out, out
+    fixture(path, layers=20, tp_markers=True)
+    with worker(path) as args, server(path, tp_args=args, TEST_TP_RANK="0") as client:
+        for temp in (0, 0.8):
+            body = {"prompt": "a" * 1100, "max_tokens": 3, "temperature": temp}
+            client.request("POST", "/v1/completions", json.dumps(body))
+            resp = client.getresponse()
+            data = json.loads(resp.read())
+            assert resp.status == 200 and len(data["choices"][0]["text"]) == 3, data
+            client.close()
+    print("[PASS] TP=2 CLI, sharded Q4/native uploads, SYSTEM fences, adaptive prefill, HTTP reset and shutdown")
 
 
 def test_server(model):
@@ -628,6 +705,7 @@ def main():
         tmp = Path(directory)
         test_canary()
         test_schema(tmp)
+        test_tp(tmp)
         test_flash_draft(tmp)
         test_draft_history(tmp)
         test_output_bytes(tmp)

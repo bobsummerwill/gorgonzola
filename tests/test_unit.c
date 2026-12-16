@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <assert.h>
 #include <elf.h>
 #include <errno.h>
@@ -22,6 +23,12 @@
 #include "kfd.h"
 #include "qwen4.h"
 #include "server.h"
+
+#define global
+#define fma fmaf
+#include "../kernels/tp_moe.h"
+#undef fma
+#undef global
 
 void test_wave_selection(void);
 void test_attention_faults(void);
@@ -1878,11 +1885,182 @@ static void test_flash_next_split_gguf_and_mtp_compat(void) {
     printf("  [PASS] test_flash_next_split_gguf_and_mtp_compat (3-shard GGUF + D=2560 L=48 MTP)\n");
 }
 
+static void test_tp_config(void) {
+    gzla_tp_config_t cfg = GZLA_TP_DEFAULTS;
+    gzla_tp_t *link;
+    float local[] = {1, -2};
+    assert(!gzla_tp_open(&link, &cfg) && !link);
+    assert(!gzla_tp_allreduce_f32(link, local, 2) && local[0] == 1 && local[1] == -2);
+    assert(!gzla_tp_option(&cfg, "--tp-rank", "1") && gzla_tp_validate(&cfg));
+    assert(!gzla_tp_option(&cfg, "--tp-world-size", "2") && gzla_tp_validate(&cfg));
+    assert(!gzla_tp_option(&cfg, "--tp-peer", "localhost:12345"));
+    assert(!gzla_tp_option(&cfg, "--tp-transport", "tcp") && !gzla_tp_validate(&cfg));
+    assert(!gzla_tp_option(&cfg, "--tp-rank", "0") && gzla_tp_validate(&cfg));
+    const char *bad[] = {":80", "127.0.0.1", "127.0.0.1:0", "127.0.0.1:65536",
+                         "127.0.0.1:80x", "127.0.0.1:-2", "300.0.0.1:80"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i) {
+        cfg.peer = bad[i];
+        assert(gzla_tp_validate(&cfg) == -EINVAL);
+    }
+    cfg.peer = "127.0.0.1:65535";
+    assert(!gzla_tp_validate(&cfg));
+    assert(gzla_tp_option(&cfg, "--tp-world-size", "3") == -EINVAL);
+    assert(gzla_tp_option(&cfg, "--tp-rank", "2") == -EINVAL);
+    assert(gzla_tp_option(&cfg, "--tp-rank", "0x") == -EINVAL);
+    assert(gzla_tp_option(&cfg, "--tp-transport", "udp") == -EINVAL);
+    assert(gzla_tp_option(&cfg, "--tp-gid-index", "-2") == -EINVAL);
+    assert(gzla_tp_option(&cfg, "--tp-gid-index", "256") == -EINVAL);
+    assert(!gzla_tp_option(&cfg, "--tp-gid-index", "-1"));
+    assert(!gzla_tp_option(&cfg, "--tp-gid-index", "2") && gzla_tp_validate(&cfg));
+    assert(!gzla_tp_option(&cfg, "--tp-rdma-dev", "irdma0"));
+    assert(!gzla_tp_option(&cfg, "--tp-transport", "rdma"));
+#ifdef GORGONZOLA_HAVE_IBVERBS
+    assert(!gzla_tp_validate(&cfg));
+#else
+    assert(gzla_tp_validate(&cfg) == -ENOTSUP);
+#endif
+    printf("  [PASS] test_tp_config (CLI bounds, explicit RDMA and single-node identity)\n");
+}
+
+static void test_tp_moe(void) {
+    /* Host-compile the actual shard mapping and masked batch combine. Use
+     * binary fractions for an exact oracle, poison every unowned slot. */
+    enum { D = 17, T = 4 };
+    for (unsigned E = 256; E <= 512; E *= 2) {
+        unsigned K = E == 256 ? 8 : 10, half = E / 2;
+        unsigned ids[T * 10];
+        float w[T * 10], gate[T] = {0.5f, 0.25f, 1.0f, 0.75f}, shared[T * D];
+        float down[2][T * 10 * D], ref[T * D];
+        for (unsigned t = 0; t < T; ++t) {
+            for (unsigned i = 0; i < D; ++i) {
+                shared[t * D + i] = (float)(i + t + 1);
+                ref[t * D + i] = shared[t * D + i] * gate[t];
+            }
+            for (unsigned k = 0; k < K; ++k) {
+                unsigned s = t * K + k;
+                /* All left, all right, interleaved and one lonely winner. */
+                unsigned right = t < 2 ? t : t == 2 ? (k & 1) : (k != 0);
+                ids[s] = right ? half + k : half - 1 - k;
+                if (k == K - 1) ids[s] = right ? E - 1 : 0;
+                w[s] = k ? 1.0f / 16.0f : (17 - K) / 16.0f;
+                for (unsigned r = 0; r < 2; ++r) {
+                    unsigned e = tp_expert(ids[s], r * half, half);
+                    assert(e == (r == right ? ids[s] % half : ~0u));
+                    for (unsigned i = 0; i < D; ++i)
+                        down[r][s * D + i] = e == ~0u ? NAN : (float)(r * half + e + i) - 128;
+                }
+                for (unsigned i = 0; i < D; ++i)
+                    ref[t * D + i] += w[s] * ((float)(ids[s] + i) - 128);
+            }
+            for (unsigned i = 0; i < D; ++i) {
+                float a = tp_combine(down[0], ids, w, shared, gate, D, K, 0, half, t, i);
+                float b = tp_combine(down[1], ids, w, NULL, NULL, D, K, half, half, t, i);
+                assert(a + b == ref[t * D + i]);
+            }
+        }
+    }
+    printf("  [PASS] test_tp_moe (256/8, 512/10, empty shards, shared expert once)\n");
+}
+
+enum { TP_OK, TP_COUNT_MISMATCH, TP_OVERSIZE_CTRL, TP_DISCONNECT };
+typedef struct { const char *peer; int rank, scenario; } tp_test_t;
+
+static void *tp_thread(void *arg) {
+    const tp_test_t *test = arg;
+    gzla_tp_config_t cfg = GZLA_TP_DEFAULTS;
+    cfg.world_size = 2;
+    cfg.peer = test->peer;
+    cfg.rank = test->rank;
+    cfg.transport = GZLA_TP_TCP;
+    gzla_tp_t *tp;
+    assert(!gzla_tp_open(&tp, &cfg));
+    assert(gzla_tp_rank(tp) == cfg.rank && !strcmp(gzla_tp_transport(tp), "tcp"));
+    assert(!gzla_tp_agree(tp, UINT64_C(0xdeadbeef12345678)));
+    if (test->scenario == TP_COUNT_MISMATCH) {
+        float x[2] = {1, 2};
+        assert(gzla_tp_allreduce_f32(tp, x, 1 + cfg.rank) < 0);
+        assert(gzla_tp_allreduce_f32(tp, x, 2) < 0);
+        gzla_tp_close(tp);
+        return NULL;
+    }
+    if (test->scenario == TP_OVERSIZE_CTRL || test->scenario == TP_DISCONNECT) {
+        int32_t ids[2] = {41, 42};
+        if (cfg.rank) {
+            gzla_tp_cmd_t cmd;
+            uint32_t n;
+            int expected = test->scenario == TP_DISCONNECT ? -ECONNRESET : -EMSGSIZE;
+            assert(gzla_tp_recv_ctrl(tp, &cmd, ids, 1, &n) == expected);
+            assert(gzla_tp_recv_ctrl(tp, &cmd, ids, 2, &n) == expected);
+        } else if (test->scenario == TP_OVERSIZE_CTRL) {
+            assert(!gzla_tp_bcast_ctrl(tp, GZLA_TP_PREFILL, ids, 2));
+        }
+        gzla_tp_close(tp);
+        return NULL;
+    }
+    const size_t sizes[] = { 1, 64, 2048, 2560, 37 * 2048, 640 * 2560, 640 * 4096 + 13 };
+    float *buf = malloc(sizes[6] * sizeof(float));
+    assert(buf);
+    assert(!gzla_tp_allreduce_f32(tp, NULL, 0));
+    assert(gzla_tp_allreduce_f32(tp, NULL, 1) == -EINVAL);
+    assert(gzla_tp_bcast_ctrl(tp, GZLA_TP_FORWARD, NULL, 0) == -EINVAL);
+    for (unsigned step = 0; step <= 135; ++step) {
+        gzla_tp_cmd_t cmd = step == 135 ? GZLA_TP_SHUTDOWN : step % 64 == 0 ? GZLA_TP_RESET :
+                            step % 64 == 1 ? GZLA_TP_PREFILL : GZLA_TP_FORWARD;
+        uint32_t n = cmd == GZLA_TP_PREFILL ? Q4_BATCH_MAX : cmd == GZLA_TP_FORWARD ? 1 : 0;
+        int32_t ids[Q4_BATCH_MAX];
+        if (!cfg.rank) {
+            for (uint32_t i = 0; i < n; ++i) ids[i] = step * 1000 + i;
+            assert(!gzla_tp_bcast_ctrl(tp, cmd, ids, n));
+        } else {
+            gzla_tp_cmd_t got;
+            uint32_t received;
+            assert(!gzla_tp_recv_ctrl(tp, &got, ids, Q4_BATCH_MAX, &received));
+            assert(got == cmd && received == n);
+            for (uint32_t i = 0; i < n; ++i) assert(ids[i] == (int32_t)(step * 1000 + i));
+        }
+        if (!n) continue;
+        for (unsigned layer = 0; layer < 4; ++layer) {
+            size_t count = step == 1 ? sizes[3 + layer] : sizes[(step + layer) % 4];
+            float base = (float)(step * 4 + layer);
+            for (size_t i = 0; i < count; ++i)
+                buf[i] = cfg.rank ? (float)(i % 257) - base : (float)(i % 101) + 2 * base;
+            assert(!gzla_tp_allreduce_f32(tp, buf, count));
+            for (size_t i = 0; i < count; ++i)
+                assert(buf[i] == (float)(i % 257 + i % 101) + base);
+        }
+    }
+    free(buf);
+    gzla_tp_close(tp);
+    return NULL;
+}
+
+static void test_tp_loopback(void) {
+    for (int scenario = TP_OK; scenario <= TP_DISCONNECT; ++scenario) {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in addr = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+        socklen_t len = sizeof(addr);
+        assert(fd >= 0 && !bind(fd, (struct sockaddr *)&addr, len));
+        assert(!getsockname(fd, (struct sockaddr *)&addr, &len));
+        char peer[32];
+        snprintf(peer, sizeof(peer), "127.0.0.1:%d", ntohs(addr.sin_port));
+        close(fd);
+        tp_test_t test[] = {{peer, 0, scenario}, {peer, 1, scenario}};
+        pthread_t worker;
+        assert(!pthread_create(&worker, NULL, tp_thread, &test[1]));
+        tp_thread(&test[0]);
+        assert(!pthread_join(worker, NULL));
+    }
+    printf("  [PASS] test_tp_loopback (control, 528 reductions, chunk tails, mismatches, disconnect)\n");
+}
+
 int main(void) {
     char dir[] = "/tmp/gorgonzola-unit-XXXXXX";
     int cwd = open(".", O_DIRECTORY | O_RDONLY);
     assert(cwd >= 0 && mkdtemp(dir) && !chdir(dir));
     printf("Running Gorgonzola C unit tests...\n");
+    test_tp_config();
+    test_tp_loopback();
+    test_tp_moe();
     test_arch_profiles();
     test_aql_packet_layout();
     test_aql_faults();

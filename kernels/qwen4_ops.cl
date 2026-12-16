@@ -6,6 +6,20 @@
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 #include "attention.h"
 
+#ifdef GZLA_TP_MOE
+#define MOE_ENTRY(name) GZLA_KERNEL void tp_##name
+#define MOE_RANGE , unsigned int first, unsigned int count
+#define MOE_ID(id) tp_expert(id, first, count)
+#define MOE_REMOTE(e) ((e) == ~0u)
+#define MOE_SHARED (first == 0u)
+#else
+#define MOE_ENTRY(name) GZLA_KERNEL void name
+#define MOE_RANGE
+#define MOE_ID(id) (id)
+#define MOE_REMOTE(e) 0
+#define MOE_SHARED 1
+#endif
+
 static __attribute__((always_inline)) float fast_sigmoid(float x) {
     return 1.0f / (1.0f + fast_exp(-x));
 }
@@ -86,6 +100,7 @@ static __attribute__((always_inline)) float sum_f4(float4 v) {
     return (v.x + v.y) + (v.z + v.w);
 }
 
+#ifndef GZLA_TP_MOE
 /* 1. High-BW Scaled Q4_G32 GEMV (K multiple of 1024, 2 rows/wave, 16 rows/WG, wg_x=256, LDS x cache) */
 static __attribute__((always_inline)) float dot_u32_s4_lds(unsigned int w, local const float *xp) {
     float acc = (float)(int)__builtin_amdgcn_sbfe(w,  0u, 4u) * xp[0];
@@ -642,15 +657,17 @@ GZLA_KERNEL void sh_gate_up_swiglu_q4(global const unsigned char *restrict w_gat
     }
 }
 
+#endif
+
 /* 8. High-Occupancy FUSED 8-Expert MoE Gate + Up + SwiGLU (Q4_G32, K=2048, F=512, 0 LDS, 0 barriers, 8 rows/WG, wg_x=128)
  * Grid: grid_x = ((F+7)/8)*128, grid_y = top_k (8), wg_x = 128 (2 rows/wave -> 4x weight reuse per x load) */
-GZLA_KERNEL void moe_gate_up_swiglu_q4(global const unsigned char *restrict w_gate_exps,
+MOE_ENTRY(moe_gate_up_swiglu_q4)(global const unsigned char *restrict w_gate_exps,
                                   global const unsigned char *restrict w_up_exps,
                                   global const float4 *restrict x,
                                   global const unsigned int *restrict exp_ids,
                                   global float *restrict act_out,
                                   unsigned int F,
-                                  unsigned int K) {
+                                  unsigned int K MOE_RANGE) {
     unsigned int tid     = __builtin_amdgcn_workitem_id_x();
     unsigned int wave_id = tid >> 5;
     unsigned int lane    = tid & 31u;
@@ -659,7 +676,8 @@ GZLA_KERNEL void moe_gate_up_swiglu_q4(global const unsigned char *restrict w_ga
     if (row0 >= F) return;
     unsigned int valid1  = (row0 + 1u < F);
 
-    unsigned int e = exp_ids[k_idx];
+    unsigned int e = MOE_ID(exp_ids[k_idx]);
+    if (MOE_REMOTE(e)) return;
     unsigned int n_sb = K >> 10;
     unsigned long row_bytes = (unsigned long)n_sb * 640ul;
     unsigned long exp_bytes = (unsigned long)F * row_bytes;
@@ -709,7 +727,7 @@ GZLA_KERNEL void moe_gate_up_swiglu_q4(global const unsigned char *restrict w_ga
 }
 
 /* 9. High-Occupancy FUSED 8-Expert MoE Down (Q4A_G32, K=512, 0 LDS -> 100% L1/L2 hit, 8 rows/WG, wg_x=128) */
-GZLA_KERNEL void moe_down_reduce_q4a(global const unsigned char *restrict w_down_exps,
+MOE_ENTRY(moe_down_reduce_q4a)(global const unsigned char *restrict w_down_exps,
                                 global const float4 *restrict act_exps,
                                 global const unsigned int *restrict exp_ids,
                                 global const float *restrict exp_weights,
@@ -718,7 +736,7 @@ GZLA_KERNEL void moe_down_reduce_q4a(global const unsigned char *restrict w_down
                                 global float *restrict out,
                                 unsigned int D,
                                 unsigned int F,
-                                unsigned int top_k) {
+                                unsigned int top_k MOE_RANGE) {
     unsigned int tid    = __builtin_amdgcn_workitem_id_x();
     unsigned int sub    = tid >> 4;   /* 0..7 */
     unsigned int lane16 = tid & 15u;  /* 0..15 */
@@ -728,7 +746,8 @@ GZLA_KERNEL void moe_down_reduce_q4a(global const unsigned char *restrict w_down
     unsigned long exp_bytes = (unsigned long)D * 384ul;
     float total = 0.0f;
     for (unsigned int k = 0; k < top_k; k++) {
-        unsigned int e = exp_ids[k];
+        unsigned int e = MOE_ID(exp_ids[k]);
+        if (MOE_REMOTE(e)) continue;
         float ew = exp_weights[k];
         global const unsigned char *rp = w_down_exps + (unsigned long)e * exp_bytes + (unsigned long)row * 384ul;
         float s = ((global const float *)rp)[lane16];
@@ -745,12 +764,12 @@ GZLA_KERNEL void moe_down_reduce_q4a(global const unsigned char *restrict w_down
         total = fma(ew, dot, total);
     }
     if (lane16 == 0u) {
-        out[row] = fma(sh_gate[0], sh_down[row], total);
+        out[row] = MOE_SHARED ? fma(sh_gate[0], sh_down[row], total) : total;
     }
 }
 
 /* 9b. High-Occupancy FUSED 8-Expert MoE Down (Q4_G32, K=512, 0 LDS -> 100% L1/L2 hit, 8 rows/WG, wg_x=128) */
-GZLA_KERNEL void moe_down_reduce_q4(global const unsigned char *restrict w_down_exps,
+MOE_ENTRY(moe_down_reduce_q4)(global const unsigned char *restrict w_down_exps,
                                global const float4 *restrict act_exps,
                                global const unsigned int *restrict exp_ids,
                                global const float *restrict exp_weights,
@@ -759,7 +778,7 @@ GZLA_KERNEL void moe_down_reduce_q4(global const unsigned char *restrict w_down_
                                global float *restrict out,
                                unsigned int D,
                                unsigned int F,
-                               unsigned int top_k) {
+                               unsigned int top_k MOE_RANGE) {
     unsigned int tid    = __builtin_amdgcn_workitem_id_x();
     unsigned int sub    = tid >> 4;   /* 0..7 */
     unsigned int lane16 = tid & 15u;  /* 0..15 */
@@ -768,6 +787,20 @@ GZLA_KERNEL void moe_down_reduce_q4(global const unsigned char *restrict w_down_
 
     unsigned long exp_bytes = (unsigned long)D * 320ul;
     float total = 0.0f;
+#ifdef GZLA_TP_MOE
+    /* Consecutive winners need not belong to the same rank. */
+    for (unsigned int k = 0; k < top_k; ++k) {
+        unsigned int e = MOE_ID(exp_ids[k]);
+        if (MOE_REMOTE(e)) continue;
+        global const unsigned char *rp = w_down_exps + (unsigned long)e * exp_bytes + (unsigned long)row * 320ul;
+        float s = ((global const float *)rp)[lane16];
+        uint4 q = ((global const uint4 *)(rp + 64u))[lane16];
+        global const float4 *xp = act_exps + (unsigned long)k * (F >> 2) + (unsigned long)lane16 * 8ul;
+        float d = dot_u32_s4(q.x, xp[0], xp[1]) + dot_u32_s4(q.y, xp[2], xp[3])
+                + dot_u32_s4(q.z, xp[4], xp[5]) + dot_u32_s4(q.w, xp[6], xp[7]);
+        total = fma(exp_weights[k], wave16_sum(d * s), total);
+    }
+#else
     /* 2x unrolled MLP: overlap 2 experts' global_load_b128s to hide DRAM latency */
     for (unsigned int k = 0; k < top_k; k += 2u) {
         unsigned int e0 = exp_ids[k], e1 = exp_ids[k + 1u];
@@ -787,11 +820,13 @@ GZLA_KERNEL void moe_down_reduce_q4(global const unsigned char *restrict w_down_
         total = fma(ew0, wave16_sum(d0 * s0), total);
         total = fma(ew1, wave16_sum(d1 * s1), total);
     }
+#endif
     if (lane16 == 0u) {
-        out[row] = fma(sh_gate[0], sh_down[row], total);
+        out[row] = MOE_SHARED ? fma(sh_gate[0], sh_down[row], total) : total;
     }
 }
 
+#ifndef GZLA_TP_MOE
 /* 10. Hyper-Connection 4-stream grouped RMSNorm (grid_x = 4*256, wg_x = 256 -> 8 waves/stream) */
 GZLA_KERNEL void hc_rmsnorm_4(global const float *restrict x,
                          global const float *restrict weight,
@@ -1329,6 +1364,8 @@ GZLA_KERNEL void buf_copy_f32(global float *restrict dst,
     if (idx < N) dst[idx] = src[idx];
 }
 
+#endif
+
 /* ======================================================================
  * 21. Qwen3.8-Flash-Next Native Quantized MoE Kernels (Q8_0, Q5_1, Q4_K, Q5_K)
  *     All 0 LDS, 0 private scratch, arbitrary D/F/top_k.
@@ -1348,13 +1385,13 @@ static __attribute__((always_inline)) void get_scale_min_k4_dev(unsigned int j,
 }
 
 /* 21a. Q8_0 MoE Gate + Up + SwiGLU (4 rows/WG, wg_x=128, grid_y=top_k) */
-GZLA_KERNEL void moe_gate_up_swiglu_q8_0(global const unsigned char *restrict w_gate_exps,
+MOE_ENTRY(moe_gate_up_swiglu_q8_0)(global const unsigned char *restrict w_gate_exps,
                                     global const unsigned char *restrict w_up_exps,
                                     global const float *restrict x,
                                     global const unsigned int *restrict exp_ids,
                                     global float *restrict act_out,
                                     unsigned int F,
-                                    unsigned int K) {
+                                    unsigned int K MOE_RANGE) {
     unsigned int tid     = __builtin_amdgcn_workitem_id_x();
     unsigned int wave_id = tid >> 5;
     unsigned int lane    = tid & 31u;
@@ -1362,7 +1399,8 @@ GZLA_KERNEL void moe_gate_up_swiglu_q8_0(global const unsigned char *restrict w_
     unsigned int k_idx   = __builtin_amdgcn_workgroup_id_y();
     if (row >= F) return;
 
-    unsigned int e  = exp_ids[k_idx];
+    unsigned int e = MOE_ID(exp_ids[k_idx]);
+    if (MOE_REMOTE(e)) return;
     unsigned int nb = K >> 5;
     unsigned long row_bytes = (unsigned long)nb * 34ul;
     unsigned long exp_bytes = (unsigned long)F * row_bytes;
@@ -1387,13 +1425,13 @@ GZLA_KERNEL void moe_gate_up_swiglu_q8_0(global const unsigned char *restrict w_
 }
 
 /* 21b. Q4_K MoE Gate + Up + SwiGLU (K multiple of 256, 4 rows/WG, wg_x=128, grid_y=top_k) */
-GZLA_KERNEL void moe_gate_up_swiglu_q4k(global const unsigned char *restrict w_gate_exps,
+MOE_ENTRY(moe_gate_up_swiglu_q4k)(global const unsigned char *restrict w_gate_exps,
                                    global const unsigned char *restrict w_up_exps,
                                    global const float *restrict x,
                                    global const unsigned int *restrict exp_ids,
                                    global float *restrict act_out,
                                    unsigned int F,
-                                   unsigned int K) {
+                                   unsigned int K MOE_RANGE) {
     unsigned int tid     = __builtin_amdgcn_workitem_id_x();
     unsigned int wave_id = tid >> 5;
     unsigned int lane    = tid & 31u;
@@ -1401,7 +1439,8 @@ GZLA_KERNEL void moe_gate_up_swiglu_q4k(global const unsigned char *restrict w_g
     unsigned int k_idx   = __builtin_amdgcn_workgroup_id_y();
     if (row >= F) return;
 
-    unsigned int e  = exp_ids[k_idx];
+    unsigned int e = MOE_ID(exp_ids[k_idx]);
+    if (MOE_REMOTE(e)) return;
     unsigned int nb = K >> 8;
     unsigned long row_bytes = (unsigned long)nb * 144ul;
     unsigned long exp_bytes = (unsigned long)F * row_bytes;
@@ -1443,13 +1482,13 @@ GZLA_KERNEL void moe_gate_up_swiglu_q4k(global const unsigned char *restrict w_g
 }
 
 /* 21c. Q5_K MoE Gate + Up + SwiGLU (K multiple of 256, 4 rows/WG, wg_x=128, grid_y=top_k) */
-GZLA_KERNEL void moe_gate_up_swiglu_q5k(global const unsigned char *restrict w_gate_exps,
+MOE_ENTRY(moe_gate_up_swiglu_q5k)(global const unsigned char *restrict w_gate_exps,
                                    global const unsigned char *restrict w_up_exps,
                                    global const float *restrict x,
                                    global const unsigned int *restrict exp_ids,
                                    global float *restrict act_out,
                                    unsigned int F,
-                                   unsigned int K) {
+                                   unsigned int K MOE_RANGE) {
     unsigned int tid     = __builtin_amdgcn_workitem_id_x();
     unsigned int wave_id = tid >> 5;
     unsigned int lane    = tid & 31u;
@@ -1457,7 +1496,8 @@ GZLA_KERNEL void moe_gate_up_swiglu_q5k(global const unsigned char *restrict w_g
     unsigned int k_idx   = __builtin_amdgcn_workgroup_id_y();
     if (row >= F) return;
 
-    unsigned int e  = exp_ids[k_idx];
+    unsigned int e = MOE_ID(exp_ids[k_idx]);
+    if (MOE_REMOTE(e)) return;
     unsigned int nb = K >> 8;
     unsigned long row_bytes = (unsigned long)nb * 176ul;
     unsigned long exp_bytes = (unsigned long)F * row_bytes;
@@ -1505,7 +1545,7 @@ GZLA_KERNEL void moe_gate_up_swiglu_q5k(global const unsigned char *restrict w_g
 }
 
 /* 21d. Q8_0 MoE Down + Weighted Sum + Shared Expert Add (4 rows/WG, wg_x=128) */
-GZLA_KERNEL void moe_down_reduce_q8_0(global const unsigned char *restrict w_down_exps,
+MOE_ENTRY(moe_down_reduce_q8_0)(global const unsigned char *restrict w_down_exps,
                                  global const float *restrict act_exps,
                                  global const unsigned int *restrict exp_ids,
                                  global const float *restrict exp_weights,
@@ -1514,7 +1554,7 @@ GZLA_KERNEL void moe_down_reduce_q8_0(global const unsigned char *restrict w_dow
                                  global float *restrict out,
                                  unsigned int D,
                                  unsigned int F,
-                                 unsigned int top_k) {
+                                 unsigned int top_k MOE_RANGE) {
     unsigned int tid     = __builtin_amdgcn_workitem_id_x();
     unsigned int wave_id = tid >> 5;
     unsigned int lane    = tid & 31u;
@@ -1526,7 +1566,8 @@ GZLA_KERNEL void moe_down_reduce_q8_0(global const unsigned char *restrict w_dow
     unsigned long exp_bytes = (unsigned long)D * row_bytes;
     float total = 0.0f;
     for (unsigned int k = 0; k < top_k; k++) {
-        unsigned int e = exp_ids[k];
+        unsigned int e = MOE_ID(exp_ids[k]);
+        if (MOE_REMOTE(e)) continue;
         float ew = exp_weights[k];
         global const unsigned char *rp = w_down_exps + (unsigned long)e * exp_bytes + (unsigned long)row * row_bytes;
         global const float *xp = act_exps + (unsigned long)k * F;
@@ -1540,12 +1581,12 @@ GZLA_KERNEL void moe_down_reduce_q8_0(global const unsigned char *restrict w_dow
         total = fma(ew, wave32_sum(acc), total);
     }
     if (lane == 0u) {
-        out[row] = fma(sh_gate[0], sh_down[row], total);
+        out[row] = MOE_SHARED ? fma(sh_gate[0], sh_down[row], total) : total;
     }
 }
 
 /* 21e. Q5_1 MoE Down + Weighted Sum + Shared Expert Add (4 rows/WG, wg_x=128) */
-GZLA_KERNEL void moe_down_reduce_q5_1(global const unsigned char *restrict w_down_exps,
+MOE_ENTRY(moe_down_reduce_q5_1)(global const unsigned char *restrict w_down_exps,
                                  global const float *restrict act_exps,
                                  global const unsigned int *restrict exp_ids,
                                  global const float *restrict exp_weights,
@@ -1554,7 +1595,7 @@ GZLA_KERNEL void moe_down_reduce_q5_1(global const unsigned char *restrict w_dow
                                  global float *restrict out,
                                  unsigned int D,
                                  unsigned int F,
-                                 unsigned int top_k) {
+                                 unsigned int top_k MOE_RANGE) {
     unsigned int tid     = __builtin_amdgcn_workitem_id_x();
     unsigned int wave_id = tid >> 5;
     unsigned int lane    = tid & 31u;
@@ -1568,7 +1609,8 @@ GZLA_KERNEL void moe_down_reduce_q5_1(global const unsigned char *restrict w_dow
     unsigned int hi  = lane >> 4;
     float total = 0.0f;
     for (unsigned int k = 0; k < top_k; k++) {
-        unsigned int e = exp_ids[k];
+        unsigned int e = MOE_ID(exp_ids[k]);
+        if (MOE_REMOTE(e)) continue;
         float ew = exp_weights[k];
         global const unsigned char *rp = w_down_exps + (unsigned long)e * exp_bytes + (unsigned long)row * row_bytes;
         global const float *xp = act_exps + (unsigned long)k * F;
@@ -1587,6 +1629,6 @@ GZLA_KERNEL void moe_down_reduce_q5_1(global const unsigned char *restrict w_dow
         total = fma(ew, wave32_sum(acc), total);
     }
     if (lane == 0u) {
-        out[row] = fma(sh_gate[0], sh_down[row], total);
+        out[row] = MOE_SHARED ? fma(sh_gate[0], sh_down[row], total) : total;
     }
 }

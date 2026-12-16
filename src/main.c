@@ -28,9 +28,14 @@ static void usage(const char *prog) {
     printf("  trap-canary <control|active|inactive|empty> [kernel_dir]  Isolated gfx1151 trap test\n");
     printf("  verify   Run GPU full transformer layer + WMMA prefill vs CPU oracle\n");
     printf("  rdma     Inspect SFP28 RoCEv2 (libibverbs) HCAs\n");
+    printf("  rdma-bench  --tp-rank 0|1 --tp-peer <ip:port> [--iters 10000] [--floats 2560] [TP options]\n");
     printf("  --dry-run   <model.gguf> [max_ctx=262144] [--mtp-model <path>]  Check tensor layouts without KFD\n");
     printf("  run         <model.gguf> <prompt|@file:path|@tok1,tok2,...> [n_predict=32] [kernel_dir=build/kernels] [max_ctx=8192] [--mtp-model <path>] [--mtp-steps <K>]\n");
     printf("  serve       <model.gguf> [port=8080] [host=127.0.0.1] [kernel_dir=build/kernels] [max_ctx=262144] [--mtp-model <path>] [--mtp-steps <K>]\n");
+    printf("  worker      --model <model.gguf> --ctx <N> [--kernel-dir build/kernels] [TP options]\n");
+    printf("  TP options (run/serve/worker/rdma-bench): --tp-world-size 2 --tp-rank 0|1 --tp-peer <ip:port>\n");
+    printf("      [--tp-transport rdma|tcp] [--tp-rdma-dev <dev>] [--tp-gid-index <-1|N>]\n");
+    printf("      Rank 0 binds (run/serve); rank 1 connects (worker). Use identical models and context sizes.\n");
     printf("  mtp-inspect <mtp.gguf>  Inspect MTP speculative draft GGUF tensor inventory & schema\n");
 }
 
@@ -84,6 +89,145 @@ static int positive_int(const char *s) {
     return errno || *end || n < 1 || n >= INT_MAX ? -1 : (int)n;
 }
 
+/* Remove only TP flags, retaining the existing positional run/serve CLI. */
+static int parse_tp(int *argc, char **argv, gzla_tp_config_t *cfg) {
+    bool bench = !strcmp(argv[1], "rdma-bench"), worker = !strcmp(argv[1], "worker");
+    bool mtp = (getenv("GZLA_MTP_MODEL") && *getenv("GZLA_MTP_MODEL")) || getenv("GZLA_MTP_STEPS");
+    if (bench) cfg->world_size = 2;
+    int keep = 2;
+    for (int i = 2; i < *argc; ++i) {
+        if (strncmp(argv[i], "--tp-", 5)) {
+            if (!strncmp(argv[i], "--mtp-", 6)) mtp = true;
+            argv[keep++] = argv[i];
+            continue;
+        }
+        const char *arg = argv[i];
+        char name[32];
+        size_t n = strcspn(arg, "=");
+        if (n >= sizeof(name)) return -EINVAL;
+        memcpy(name, arg, n);
+        name[n] = 0;
+        const char *value = arg[n] ? arg + n + 1 : ++i < *argc ? argv[i] : NULL;
+        if (gzla_tp_option(cfg, name, value)) {
+            fprintf(stderr, "[tp] invalid option or value for %s\n", name);
+            return -EINVAL;
+        }
+    }
+    *argc = keep;
+    argv[keep] = NULL;
+    if ((bench || worker) && cfg->world_size != 2) return -EINVAL;
+    if (cfg->world_size == 2 && !bench) {
+        if (cfg->rank != (int)worker) {
+            fprintf(stderr, "[tp] run/serve require --tp-rank 0; worker requires --tp-rank 1\n");
+            return -EINVAL;
+        }
+        if (mtp) {
+            fprintf(stderr, "[tp] MTP is not supported with TP=2; remove MTP flags and GZLA_MTP_* settings\n");
+            return -EINVAL;
+        }
+    }
+    return gzla_tp_validate(cfg);
+}
+
+static int open_tp(gzla_tp_t **tp, const gzla_tp_config_t *cfg) {
+    int rc = gzla_tp_open(tp, cfg);
+    if (rc) fprintf(stderr, "[tp] connection failed: %s\n", strerror(-rc));
+    else if (*tp) fprintf(stderr, "[tp] rank=%d peer=%s transport=%s\n",
+                          cfg->rank, cfg->peer, gzla_tp_transport(*tp));
+    return rc;
+}
+
+static int coordinator_done(gzla_tp_t *tp, int status) {
+    if (tp) {
+        if (gzla_tp_bcast_ctrl(tp, GZLA_TP_SHUTDOWN, NULL, 0)) status = 1;
+        gzla_tp_close(tp);
+    }
+    return status;
+}
+
+static int cmd_worker(int argc, char **argv, const gzla_tp_config_t *cfg) {
+    const char *path = NULL, *kdir = "build/kernels";
+    int ctx = -1;
+    for (int i = 2; i < argc; i += 2) {
+        if (i + 1 >= argc || !*argv[i + 1] || !strncmp(argv[i + 1], "--", 2)) return 1;
+        if (!strcmp(argv[i], "--model")) path = argv[i + 1];
+        else if (!strcmp(argv[i], "--ctx")) ctx = positive_int(argv[i + 1]);
+        else if (!strcmp(argv[i], "--kernel-dir")) kdir = argv[i + 1];
+        else { fprintf(stderr, "[worker] invalid option: %s\n", argv[i]); return 1; }
+    }
+    if (!path || ctx < 1) { fprintf(stderr, "[worker] requires --model <gguf> --ctx <N>\n"); return 1; }
+    if (ctx < 2048) ctx = 2048;
+    gzla_tp_t *tp;
+    if (open_tp(&tp, cfg)) return 1;
+    gzla_qwen4_t model;
+    int rc = gzla_qwen4_load_tp(&model, path, kdir, ctx, NULL, 0, tp);
+    if (!rc) {
+        rc = gzla_qwen4_worker_loop(&model);
+        gzla_qwen4_free(&model);
+        if (model.kfd.faulted && !rc) rc = -EIO;
+    }
+    gzla_tp_close(tp);
+    if (rc) fprintf(stderr, "[worker] stopped: %s\n", strerror(-rc));
+    return rc != 0;
+}
+
+static int cmp_latency(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+static int cmd_rdma_bench(int argc, char **argv, const gzla_tp_config_t *cfg) {
+    int iters = 10000, count = 2560;
+    for (int i = 2; i < argc; i += 2) {
+        if (i + 1 == argc) return 1;
+        int n = positive_int(argv[i + 1]);
+        if (n < 1) { fprintf(stderr, "[rdma-bench] expected a positive integer for %s\n", argv[i]); return 1; }
+        if (!strcmp(argv[i], "--iters")) iters = n;
+        else if (!strcmp(argv[i], "--floats")) count = n;
+        else { fprintf(stderr, "[rdma-bench] invalid option: %s\n", argv[i]); return 1; }
+    }
+    gzla_tp_t *tp;
+    if (open_tp(&tp, cfg)) return 1;
+    float *buf = malloc((size_t)count * sizeof(*buf));
+    double *us = malloc((size_t)iters * sizeof(*us));
+    int rc = -ENOMEM;
+    if (!buf || !us) goto done;
+    rc = gzla_tp_agree(tp, ((uint64_t)iters << 32) | (uint32_t)count);
+    if (rc) goto done;
+    for (int i = -32; i < iters; ++i) {
+        unsigned seed = (unsigned)i * 17u;
+        for (int j = 0; j < count; ++j)
+            buf[j] = (float)((seed + j) & 65535u) + (cfg->rank ? 0.75f : -0.25f);
+        double start = now_sec();
+        rc = gzla_tp_allreduce_f32(tp, buf, count);
+        double elapsed = (now_sec() - start) * 1e6;
+        if (rc) goto done;
+        if (i >= 0) us[i] = elapsed;
+        for (int j = 0; j < count; ++j) {
+            float want = 2.0f * (float)((seed + j) & 65535u) + 0.5f;
+            if (buf[j] != want) {
+                fprintf(stderr, "[rdma-bench] iteration %d index %d got %g expected %g\n", i, j, buf[j], want);
+                rc = -EIO;
+                goto done;
+            }
+        }
+    }
+    if ((rc = gzla_tp_agree(tp, 0))) goto done;
+    qsort(us, iters, sizeof(*us), cmp_latency);
+    double median = us[iters / 2];
+    printf("[rdma-bench] rank=%d transport=%s floats=%d iters=%d verified\n"
+           "  min %.3f / p50 %.3f / p95 %.3f / p99 %.3f us; effective %.2f MiB/s per direction (p50)\n",
+           cfg->rank, gzla_tp_transport(tp), count, iters, us[0], median,
+           us[(size_t)iters * 95 / 100], us[(size_t)iters * 99 / 100],
+           (double)count * sizeof(float) * 1e6 / (1048576.0 * median));
+done:
+    if (rc) fprintf(stderr, "[rdma-bench] failed: %s\n", strerror(-rc));
+    free(us);
+    free(buf);
+    gzla_tp_close(tp);
+    return rc != 0;
+}
+
 static int parse_mtp_steps(const char *s) {
     int n = positive_int(s);
     if (n > 0 && n <= Q4_MTP_MAX_DRAFT) return n;
@@ -125,7 +269,7 @@ static int parse_flags(int argc, char **argv, int start_idx,
     return n_pos;
 }
 
-static int cmd_run(int argc, char **argv) {
+static int cmd_run(int argc, char **argv, const gzla_tp_config_t *cfg, gzla_tp_t **tp) {
     const char *pos[8] = {0};
     const char *mtp_path = NULL;
     uint32_t mtp_steps = 3u;
@@ -145,9 +289,11 @@ static int cmd_run(int argc, char **argv) {
     uint32_t max_ctx = (uint32_t)ctx;
     if (max_ctx < 2048u) max_ctx = 2048u;
 
-    if (dry_run) return gzla_qwen4_dry_run(gguf_path, mtp_path, max_ctx) != 0;
+    if (dry_run) return (cfg->world_size == 2 ? gzla_qwen4_dry_run_tp(gguf_path, max_ctx) :
+                         gzla_qwen4_dry_run(gguf_path, mtp_path, max_ctx)) != 0;
     gzla_qwen4_t model;
-    if (gzla_qwen4_load_pair(&model, gguf_path, kdir, max_ctx, mtp_path, mtp_steps) != 0) {
+    if (open_tp(tp, cfg)) return 1;
+    if (gzla_qwen4_load_tp(&model, gguf_path, kdir, max_ctx, mtp_path, mtp_steps, *tp) != 0) {
         fprintf(stderr, "[qwen4] failed to load %s\n", gguf_path);
         return 1;
     }
@@ -295,8 +441,21 @@ int main(int argc, char **argv) {
         gzla_mtp_info_t info;
         return (gzla_mtp_inspect_gguf(argv[2], &info, true) == 0) ? 0 : 1;
     }
+    gzla_tp_config_t cfg = GZLA_TP_DEFAULTS;
+    gzla_tp_t *tp = NULL;
+    if (!strcmp(cmd, "run") || !strcmp(cmd, "serve") || !strcmp(cmd, "worker") || !strcmp(cmd, "rdma-bench")) {
+        int rc = parse_tp(&argc, argv, &cfg);
+        if (rc) {
+            fprintf(stderr, "[tp] %s\n", rc == -ENOTSUP ? "RDMA requires a build with libibverbs" :
+                    "invalid TP configuration (expected world size 2, rank 0|1, peer ip:port or local mode)");
+            return 1;
+        }
+    }
+    if (!strcmp(cmd, "rdma-bench")) return cmd_rdma_bench(argc, argv, &cfg);
+    if (!strcmp(cmd, "worker")) return cmd_worker(argc, argv, &cfg);
     if (strcmp(cmd, "run") == 0) {
-        return cmd_run(argc, argv);
+        int status = cmd_run(argc, argv, &cfg, &tp);
+        return coordinator_done(tp, status);
     }
     if (strcmp(cmd, "serve") == 0) {
         const char *pos[8] = {0};
@@ -324,15 +483,17 @@ int main(int argc, char **argv) {
         const char *base      = strrchr(gguf_path, '/');
         const char *model_id  = base ? (base + 1) : gguf_path;
 
-        if (dry_run) return gzla_qwen4_dry_run(gguf_path, mtp_path, max_ctx) != 0;
+        if (dry_run) return (cfg.world_size == 2 ? gzla_qwen4_dry_run_tp(gguf_path, max_ctx) :
+                             gzla_qwen4_dry_run(gguf_path, mtp_path, max_ctx)) != 0;
         gzla_qwen4_t model;
-        if (gzla_qwen4_load_pair(&model, gguf_path, skdir, max_ctx, mtp_path, mtp_steps) != 0) {
+        if (open_tp(&tp, &cfg)) return 1;
+        if (gzla_qwen4_load_tp(&model, gguf_path, skdir, max_ctx, mtp_path, mtp_steps, tp) != 0) {
             fprintf(stderr, "[serve] failed to load %s\n", gguf_path);
-            return 1;
+            return coordinator_done(tp, 1);
         }
         int rc = gzla_server_run(&model, model_id, host, port);
         gzla_qwen4_free(&model);
-        return rc == 0 && !model.kfd.faulted ? 0 : 1;
+        return coordinator_done(tp, rc == 0 && !model.kfd.faulted ? 0 : 1);
     }
 
     if (!strcmp(cmd, "trap-canary")) {

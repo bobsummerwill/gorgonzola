@@ -1,5 +1,5 @@
 /* Generated from fresh gfx1151 assembly and objects by make kernels. */
-_Static_assert(GZLA_ABI_HASH == 0x0af4fbb3df30c475UL, "stale kernel ABI manifest: run make kernels");
+_Static_assert(GZLA_ABI_HASH == 0x8586f42240ecc92eUL, "stale kernel ABI manifest: run make kernels");
 static const struct kernel_abi {
     const char *name;
     uint32_t args, group, priv, properties, rsrc1, rsrc2, rsrc3;
@@ -81,6 +81,15 @@ static const struct kernel_abi {
     {"stream_copy", 20, 0, 0, 0x0408, 0xe0af0000, 0x0084, 0x0010},
     {"swiglu_batch", 28, 0, 0, 0x0408, 0xe0af0000, 0x0084, 0x0020},
     {"swiglu_f32", 28, 0, 0, 0x0408, 0xe0af0000, 0x0084, 0x0020},
+    {"tp_moe_combine_batch", 64, 0, 0, 0x0408, 0xe0af0000, 0x0184, 0x0090},
+    {"tp_moe_down_reduce_q4", 76, 0, 0, 0x0408, 0xe0af0009, 0x0084, 0x00a0},
+    {"tp_moe_down_reduce_q4a", 76, 0, 0, 0x0408, 0xe0af000a, 0x0084, 0x00b0},
+    {"tp_moe_down_reduce_q5_1", 76, 0, 0, 0x0408, 0xe0af0005, 0x0084, 0x00d0},
+    {"tp_moe_down_reduce_q8_0", 76, 0, 0, 0x0408, 0xe0af0004, 0x0084, 0x00a0},
+    {"tp_moe_gate_up_swiglu_q4", 56, 0, 0, 0x0408, 0xe0af000f, 0x0184, 0x01c0},
+    {"tp_moe_gate_up_swiglu_q4k", 56, 0, 0, 0x0408, 0xe0af000b, 0x0184, 0x0120},
+    {"tp_moe_gate_up_swiglu_q5k", 56, 0, 0, 0x0408, 0xe0af000b, 0x0184, 0x0140},
+    {"tp_moe_gate_up_swiglu_q8_0", 56, 0, 0, 0x0408, 0xe0af0004, 0x0184, 0x00b0},
     {"trap_canary", 16, 0, 0, 0x0408, 0xe0af0000, 0x0084, 0x0010},
     {"vec_add_f32", 20, 0, 0, 0x0408, 0xe0af0000, 0x0084, 0x0020},
     {"vec_add_inplace_f32", 20, 0, 0, 0x0408, 0xe0af0000, 0x0084, 0x0020},
