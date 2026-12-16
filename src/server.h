@@ -17,12 +17,30 @@ typedef struct {
     size_t max_len;
 } gzla_stop_list_t;
 
+typedef enum {
+    GZLA_CHAT_START,
+    GZLA_CHAT_PREFILLED,
+    GZLA_CHAT_REASONING,
+    GZLA_CHAT_AFTER_THINK,
+    GZLA_CHAT_CONTENT
+} gzla_chat_phase_t;
+
+typedef struct {
+    const char *reasoning, *content;
+    size_t reasoning_len, content_len;
+} gzla_chat_parts_t;
+
 int32_t gzla_server_sample_logits(const float *logits, uint32_t n, float temp, float top_p);
 
 /* Pure parsing & formatting helpers (exposed for unit testing) */
 int    gzla_server_body_length(const char *headers, size_t limit, size_t *length);
 bool   gzla_server_thinking_disabled(const char *body);
 size_t gzla_server_build_chatml_prompt(const char *body, char *out, size_t cap);
+gzla_chat_phase_t gzla_server_chat_begin(const char *prompt, size_t len);
+/* Returns bytes consumed. Keep the unconsumed suffix until the next piece;
+ * on the last call pass final=true. Both output spans borrow buf. */
+size_t gzla_server_split_chat(gzla_chat_phase_t *phase, const char *buf, size_t len,
+                              bool final, gzla_chat_parts_t *parts);
 bool   gzla_server_parse_stops(const char *body, gzla_stop_list_t *stops);
 bool   gzla_server_check_stop(const char *buf, size_t len, const gzla_stop_list_t *stops,
                               size_t *match_pos_out);

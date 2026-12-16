@@ -360,6 +360,7 @@ void gzla_qwen4_reset(gzla_qwen4_t *m);
 int  gzla_qwen4_mtp_load(gzla_qwen4_t *m, const char *mtp_gguf_path, uint32_t n_draft);
 void gzla_qwen4_mtp_free(gzla_qwen4_t *m);
 void gzla_qwen4_mtp_reset(gzla_qwen4_t *m);
+void gzla_mtp_print_stats(const gzla_mtp_stats_t *st);
 
 /* Run one full speculative step (K autoregressive MTP drafts + batched K+1 verify + GDN/PLE rollback).
  * cur_tok: last emitted token (not yet fed to base model).

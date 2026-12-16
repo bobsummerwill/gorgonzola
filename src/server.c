@@ -570,22 +570,99 @@ bool gzla_server_check_stop(const char *buf, size_t len, const gzla_stop_list_t 
     return found;
 }
 
-/* Longest suffix of buf[0..len] that is a strict prefix of any stop sequence (for SSE holdback). */
+/* Longest suffix that could still become a complete delimiter. */
+static size_t prefix_holdback(const char *buf, size_t len, const char *seq, size_t slen) {
+    if (slen <= 1) return 0;
+    size_t h = len < slen - 1 ? len : slen - 1;
+    for (; h > 0; h--) {
+        if (memcmp(buf + len - h, seq, h) == 0) return h;
+    }
+    return 0;
+}
+
+/* A GPT-2 byte token can end partway through a UTF-8 character. */
+static size_t utf8_complete_prefix(const char *buf, size_t len) {
+    size_t i = len;
+    while (i && len - i < 3) {
+        unsigned char c = (unsigned char)buf[--i];
+        if ((c & 0xc0) == 0x80) continue;
+        if (c < 0xc2 || c > 0xf4) break;
+        size_t width = c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
+        if (len - i < width) return i;
+        break;
+    }
+    return len;
+}
+
 size_t gzla_server_stop_holdback(const char *buf, size_t len, const gzla_stop_list_t *stops) {
     if (!stops || stops->count <= 0 || len == 0) return 0;
     size_t max_hold = 0;
     for (int i = 0; i < stops->count; i++) {
-        size_t slen = stops->lens[i];
-        if (slen <= 1) continue;
-        size_t lim = (len < slen - 1) ? len : (slen - 1);
-        for (size_t h = lim; h > max_hold; h--) {
-            if (memcmp(buf + len - h, stops->seqs[i], h) == 0) {
-                max_hold = h;
-                break;
-            }
-        }
+        size_t h = prefix_holdback(buf, len, stops->seqs[i], stops->lens[i]);
+        if (h > max_hold) max_hold = h;
     }
     return max_hold;
+}
+
+gzla_chat_phase_t gzla_server_chat_begin(const char *prompt, size_t len) {
+    /* Only an open tag in the generation prefix counts, never user/history
+     * text or the already closed block used by reasoning_effort=none. */
+    static const char suffix[] = "<|im_start|>assistant\n<think>";
+    while (len && isspace((unsigned char)prompt[len - 1])) len--;
+    size_t n = sizeof(suffix) - 1;
+    return len >= n && !memcmp(prompt + len - n, suffix, n)
+        ? GZLA_CHAT_PREFILLED : GZLA_CHAT_START;
+}
+
+/* Parse only a leading Qwen reasoning block. Once the answer starts, tags
+ * in code, JSON or prose are literal. Work on decoded bytes so a single
+ * special token and a tag split over any number of tokens behave alike. */
+size_t gzla_server_split_chat(gzla_chat_phase_t *phase, const char *buf, size_t len,
+                              bool final, gzla_chat_parts_t *parts) {
+    static const char open[] = "<think>", close[] = "</think>";
+    const size_t open_len = sizeof(open) - 1, close_len = sizeof(close) - 1;
+    *parts = (gzla_chat_parts_t){0};
+    if (!final) len = utf8_complete_prefix(buf, len);
+    size_t pos = 0;
+    while (*phase == GZLA_CHAT_START || *phase == GZLA_CHAT_PREFILLED) {
+        size_t p = pos;
+        while (p < len && isspace((unsigned char)buf[p])) p++;
+        if (!final && len - p < open_len && !memcmp(buf + p, open, len - p)) {
+            /* Leading space belongs to an untagged answer, but whitespace
+             * just inside an opener can be discarded immediately. */
+            return *phase == GZLA_CHAT_PREFILLED ? p : pos;
+        }
+        if (len - p >= open_len && !memcmp(buf + p, open, open_len)) {
+            pos = p + open_len;
+            *phase = GZLA_CHAT_PREFILLED;
+            continue;
+        }
+        if (*phase == GZLA_CHAT_PREFILLED) {
+            pos = p;
+            *phase = GZLA_CHAT_REASONING;
+        } else {
+            *phase = GZLA_CHAT_CONTENT;
+        }
+    }
+    if (*phase == GZLA_CHAT_REASONING) {
+        const char *end = memmem(buf + pos, len - pos, close, close_len);
+        size_t n = end ? (size_t)(end - buf) : len;
+        if (!end && !final) n -= prefix_holdback(buf + pos, len - pos, close, close_len);
+        parts->reasoning = buf + pos;
+        parts->reasoning_len = n - pos;
+        if (!end) return n; /* Even at the token limit this is still reasoning. */
+        pos = n + close_len;
+        *phase = GZLA_CHAT_AFTER_THINK;
+    }
+    if (*phase == GZLA_CHAT_AFTER_THINK) {
+        /* Drop ChatML separator newlines, preserving answer indentation. */
+        while (pos < len && (buf[pos] == '\n' || buf[pos] == '\r')) pos++;
+        if (pos == len) return pos;
+        *phase = GZLA_CHAT_CONTENT;
+    }
+    parts->content = buf + pos;
+    parts->content_len = len - pos;
+    return len;
 }
 
 /* Format {"tokens":[...]} into a newly malloc'd string (caller frees). */
@@ -729,40 +806,54 @@ static void handle_tokenize(connection_t *conn, gzla_qwen4_t *model, const char 
     free(resp);
 }
 
-static ssize_t send_sse_delta(connection_t *conn, long now_ts, const char *esc_model, bool is_chat,
-                              bool *sent_role, const char *text, size_t len, bool final) {
+typedef struct {
+    connection_t *conn;
+    long now_ts;
+    const char *esc_model;
+    bool is_chat, sent_role;
+    gzla_chat_phase_t phase;
+} sse_writer_t;
+
+static int send_sse_delta(sse_writer_t *s, bool reasoning, const char *text, size_t len) {
     if (len == 0) return 0;
-    if (len > (SIZE_MAX - 544u - strlen(esc_model)) / 6u) return -1;
+    if (len > (SIZE_MAX - 544u - strlen(s->esc_model)) / 6u) return -1;
     size_t ecap = len * 6u + 32u;
-    size_t ccap = ecap + strlen(esc_model) + 512u;
+    size_t ccap = ecap + strlen(s->esc_model) + 512u;
     char *esc = (char *)malloc(ecap);
     char *chunk = (char *)malloc(ccap);
     if (!esc || !chunk) { free(esc); free(chunk); return -1; }
-    size_t consumed = json_escape(text, len, esc, ecap, final);
+    size_t consumed = json_escape(text, len, esc, ecap, true);
     if (!consumed) { free(esc); free(chunk); return 0; }
-    if (is_chat) {
-        if (!*sent_role) {
-            *sent_role = true;
-            snprintf(chunk, ccap,
-                "data: {\"id\":\"gzla-%ld\",\"object\":\"chat.completion.chunk\",\"created\":%ld,"
-                "\"model\":\"%s\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"%s\"},\"finish_reason\":null}]}\n\n",
-                now_ts, now_ts, esc_model, esc);
-        } else {
-            snprintf(chunk, ccap,
-                "data: {\"id\":\"gzla-%ld\",\"object\":\"chat.completion.chunk\",\"created\":%ld,"
-                "\"model\":\"%s\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"%s\"},\"finish_reason\":null}]}\n\n",
-                now_ts, now_ts, esc_model, esc);
-        }
+    if (s->is_chat) {
+        snprintf(chunk, ccap,
+            "data: {\"id\":\"gzla-%ld\",\"object\":\"chat.completion.chunk\",\"created\":%ld,"
+            "\"model\":\"%s\",\"choices\":[{\"index\":0,\"delta\":{%s\"%s\":\"%s\"},\"finish_reason\":null}]}\n\n",
+            s->now_ts, s->now_ts, s->esc_model, s->sent_role ? "" : "\"role\":\"assistant\",",
+            reasoning ? "reasoning_content" : "content", esc);
+        s->sent_role = true;
     } else {
         snprintf(chunk, ccap,
             "data: {\"id\":\"gzla-%ld\",\"object\":\"text_completion\",\"created\":%ld,"
             "\"model\":\"%s\",\"choices\":[{\"index\":0,\"text\":\"%s\",\"finish_reason\":null}]}\n\n",
-            now_ts, now_ts, esc_model, esc);
+            s->now_ts, s->now_ts, s->esc_model, esc);
     }
-    ssize_t rc = send_all(conn, chunk, strlen(chunk)) < 0 ? -1 : (ssize_t)consumed;
+    int rc = send_all(s->conn, chunk, strlen(chunk)) < 0 ? -1 : 0;
     free(esc);
     free(chunk);
     return rc;
+}
+
+static int send_sse_pending(sse_writer_t *s, char *buf, size_t *len,
+                            const gzla_stop_list_t *stops, bool final) {
+    size_t safe = *len;
+    if (!final) safe -= gzla_server_stop_holdback(buf, safe, stops);
+    gzla_chat_parts_t parts;
+    size_t used = gzla_server_split_chat(&s->phase, buf, safe, final, &parts);
+    if (send_sse_delta(s, true, parts.reasoning, parts.reasoning_len) < 0 ||
+        send_sse_delta(s, false, parts.content, parts.content_len) < 0) return -1;
+    *len -= used;
+    if (used && *len) memmove(buf, buf + used, *len);
+    return 0;
 }
 
 static void inference_failed(connection_t *conn, gzla_qwen4_t *model, bool streaming) {
@@ -785,12 +876,15 @@ static void handle_generate(connection_t *conn, gzla_qwen4_t *model, const char 
     char *prompt = (char *)calloc(1, prompt_cap);
     if (!prompt) { send_error_json(conn, 500, "Internal Server Error", "oom", "server_error"); return; }
 
+    gzla_chat_phase_t phase = GZLA_CHAT_CONTENT; /* raw /v1/completions */
     if (is_chat) {
-        if (gzla_server_build_chatml_prompt(body, prompt, prompt_cap) == 0) {
+        size_t len = gzla_server_build_chatml_prompt(body, prompt, prompt_cap);
+        if (len == 0) {
             free(prompt);
             send_error_json(conn, 400, "Bad Request", "missing or oversized messages", "invalid_request_error");
             return;
         }
+        phase = gzla_server_chat_begin(prompt, len);
     } else {
         const char *pp = json_find_key_obj(body, KEY_PROMPT);
         if (!pp || !json_parse_str(pp, prompt, prompt_cap)) {
@@ -813,6 +907,7 @@ static void handle_generate(connection_t *conn, gzla_qwen4_t *model, const char 
         return;
     }
     if (top_p <= 0.0f || top_p > 1.0f) top_p = 0.95f;
+    bool use_mtp = temp <= 1e-5f && model->mtp.loaded;
     bool stream = json_get_bool(body, KEY_STREAM, false);
     bool include_usage = false;
     const char *so = json_find_key_obj(body, KEY_STREAM_OPTIONS);
@@ -882,7 +977,8 @@ static void handle_generate(connection_t *conn, gzla_qwen4_t *model, const char 
      * character and the next token. JSON retains the entire completion. */
     size_t out_cap = 0, out_len = 0;
     char *out_buf = NULL;
-    bool sent_role = false;
+    sse_writer_t sse = { .conn = conn, .now_ts = now_ts, .esc_model = esc_model,
+                         .is_chat = is_chat, .phase = phase };
     const char *finish_reason = "length";
 
     if (stream && !conn->stream_started) send_sse_headers(conn);
@@ -922,15 +1018,13 @@ static void handle_generate(connection_t *conn, gzla_qwen4_t *model, const char 
             break;
         }
         if (stream) {
-            size_t hold = gzla_server_stop_holdback(out_buf, out_len, &stops);
-            ssize_t sent = send_sse_delta(conn, now_ts, esc_model, is_chat, &sent_role,
-                                          out_buf, out_len - hold, false);
-            if (sent < 0) { free(out_buf); return; }
-            out_len -= (size_t)sent;
-            memmove(out_buf, out_buf + sent, out_len);
+            if (send_sse_pending(&sse, out_buf, &out_len, &stops, false) < 0) {
+                free(out_buf);
+                return;
+            }
         }
         if (step + 1 >= max_tokens) break;
-        if (temp <= 1e-5f && model->mtp.loaded) {
+        if (use_mtp) {
             if (spec_pos < spec_len) {
                 next_tok = spec_buf[spec_pos++];
             } else {
@@ -965,7 +1059,7 @@ static void handle_generate(connection_t *conn, gzla_qwen4_t *model, const char 
     double dec_ms_per_tok = (n_gen > 1) ? (dec_ms / (double)(n_gen - 1)) : 0.0;
 
     if (stream) {
-        if (send_sse_delta(conn, now_ts, esc_model, is_chat, &sent_role, out_buf, out_len, true) < 0) {
+        if (send_sse_pending(&sse, out_buf, &out_len, &stops, true) < 0) {
             free(out_buf);
             return;
         }
@@ -1008,15 +1102,22 @@ static void handle_generate(connection_t *conn, gzla_qwen4_t *model, const char 
             send_error_json(conn, 500, "Internal Server Error", "oom", "server_error");
             return;
         }
-        json_escape(out_buf, out_len, esc, ecap, true);
+        gzla_chat_parts_t parts;
+        gzla_server_split_chat(&phase, out_buf ? out_buf : "", out_len, true, &parts);
+        json_escape(parts.content, parts.content_len, esc, ecap, true);
         if (is_chat) {
+            /* Disjoint spans: the two escaped strings fit in 6*out_len + slack. */
+            size_t used = strlen(esc) + 1;
+            char *reason = esc + used;
+            json_escape(parts.reasoning, parts.reasoning_len, reason, ecap - used, true);
             snprintf(resp, rcap,
                 "{\"id\":\"gzla-%ld\",\"object\":\"chat.completion\",\"created\":%ld,\"model\":\"%s\","
-                "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"%s\"},\"finish_reason\":\"%s\"}],"
+                "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"%s\"%s%s%s},\"finish_reason\":\"%s\"}],"
                 "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d},"
                 "\"timings\":{\"prompt_n\":%d,\"prompt_ms\":%.2f,\"prompt_per_token_ms\":%.3f,\"prompt_per_second\":%.2f,"
                 "\"predicted_n\":%d,\"predicted_ms\":%.2f,\"predicted_per_token_ms\":%.3f,\"predicted_per_second\":%.2f}}",
-                now_ts, now_ts, esc_model, esc, finish_reason,
+                now_ts, now_ts, esc_model, esc, parts.reasoning_len ? ",\"reasoning_content\":\"" : "",
+                reason, parts.reasoning_len ? "\"" : "", finish_reason,
                 n_prompt, n_gen, n_prompt + n_gen,
                 n_prompt, pf_ms, pf_ms_per_tok, pf_tps,
                 n_gen, dec_ms, dec_ms_per_tok, dec_tps);
@@ -1038,6 +1139,8 @@ static void handle_generate(connection_t *conn, gzla_qwen4_t *model, const char 
     }
     printf("[serve] %s prompt=%d (%.1f tok/s) gen=%d (%.2f tok/s) reason=%s stream=%d\n",
            is_chat ? "chat" : "comp", n_prompt, pf_tps, n_gen, dec_tps, finish_reason, stream ? 1 : 0);
+    if (use_mtp) gzla_mtp_print_stats(&model->mtp.stats);
+    else if (model->mtp.loaded) printf("[mtp] bypassed: temperature=%g\n", temp);
     fflush(stdout);
     free(out_buf);
     return;

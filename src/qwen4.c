@@ -2018,6 +2018,15 @@ void gzla_qwen4_mtp_reset(gzla_qwen4_t *m) {
     memset(&m->mtp.stats, 0, sizeof(m->mtp.stats));
 }
 
+void gzla_mtp_print_stats(const gzla_mtp_stats_t *st) {
+    double acc_pct = st->total_drafted ? 100.0 * st->total_accepted / st->total_drafted : 0.0;
+    double avg_tok = st->total_steps ? (double)st->total_emitted / st->total_steps : 0.0;
+    printf("[mtp] stats: steps=%llu drafted=%llu accepted=%llu (%.1f%%) avg_tok/step=%.2f rollbacks=%llu\n",
+           (unsigned long long)st->total_steps, (unsigned long long)st->total_drafted,
+           (unsigned long long)st->total_accepted, acc_pct, avg_tok,
+           (unsigned long long)st->total_rollbacks);
+}
+
 void gzla_qwen4_mtp_free(gzla_qwen4_t *m) {
     if (!m) return;
     gzla_mtp_t *mtp = &m->mtp;

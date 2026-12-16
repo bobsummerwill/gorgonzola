@@ -570,6 +570,7 @@ static void test_server_reasoning_and_chatml(void) {
     assert(gzla_server_thinking_disabled(req_off) == true);
     assert(gzla_server_build_chatml_prompt(req_off, out, sizeof(out)) > 0);
     assert(strcmp(out, "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n") == 0);
+    assert(gzla_server_chat_begin(out, strlen(out)) == GZLA_CHAT_START);
 
     const char *req_none = "{\"messages\":[{\"role\":\"user\",\"content\":\"OK\"}],\"reasoning_effort\":\"none\"}";
     assert(gzla_server_thinking_disabled(req_none) == true);
@@ -614,6 +615,103 @@ static void test_server_reasoning_and_chatml(void) {
         out, sizeof(out)));
 
     printf("  [PASS] test_server_reasoning_and_chatml\n");
+}
+
+/* Width zero is one JSON response; other widths exercise SSE including a
+ * final flush with no new bytes. Every delta must go to the right field. */
+static void check_chat_parts(gzla_chat_phase_t start, const char *raw,
+                             const char *reason, const char *answer) {
+    size_t n = strlen(raw);
+    for (size_t width = 0; width <= n; width++) {
+        gzla_chat_phase_t phase = start;
+        size_t fed = 0, used = 0, nr = 0, na = 0;
+        bool final;
+        do {
+            final = width == 0 || fed == n;
+            fed = final || width > n - fed ? n : fed + width;
+            gzla_chat_parts_t p;
+            used += gzla_server_split_chat(&phase, raw + used, fed - used, final, &p);
+            assert(used <= fed);
+            assert(((unsigned char)raw[used] & 0xc0) != 0x80); /* UTF-8 boundary */
+            if (p.reasoning_len) {
+                assert(!na && nr + p.reasoning_len <= strlen(reason));
+                assert(!memcmp(reason + nr, p.reasoning, p.reasoning_len));
+                nr += p.reasoning_len;
+            }
+            if (p.content_len) {
+                assert(na + p.content_len <= strlen(answer));
+                assert(!memcmp(answer + na, p.content, p.content_len));
+                na += p.content_len;
+            }
+        } while (!final);
+        assert(used == n && nr == strlen(reason) && na == strlen(answer));
+    }
+}
+
+static void test_server_chat_split(void) {
+    const char *normal = "<|im_start|>user\n<think><|im_end|>\n<|im_start|>assistant\n";
+    const char *prefill = "<|im_start|>assistant\n<think>\n";
+    assert(gzla_server_chat_begin(normal, strlen(normal)) == GZLA_CHAT_START);
+    assert(gzla_server_chat_begin(prefill, strlen(prefill)) == GZLA_CHAT_PREFILLED);
+
+    check_chat_parts(GZLA_CHAT_START, "<think>Use `def biggest(nums):`.</think>\n\ndef biggest(nums):\n    return max(nums)",
+                     "Use `def biggest(nums):`.", "def biggest(nums):\n    return max(nums)");
+    check_chat_parts(GZLA_CHAT_START, " \n<think>\nDraft {\"a\":0}</think>\r\n\r\n{\"a\":1}",
+                     "Draft {\"a\":0}", "{\"a\":1}");
+    check_chat_parts(GZLA_CHAT_PREFILLED, "plan</think>\n\n  answer", "plan", "  answer");
+    check_chat_parts(GZLA_CHAT_PREFILLED, "<think>\nplan</think>answer", "plan", "answer");
+    check_chat_parts(GZLA_CHAT_START, "<think>🚢</think>⛵", "🚢", "⛵");
+    check_chat_parts(GZLA_CHAT_PREFILLED, "</think>\n42", "", "42");
+    check_chat_parts(GZLA_CHAT_START, "<think>\n\n</think>\n\n42", "", "42");
+    check_chat_parts(GZLA_CHAT_START, "<think>no answer yet</thi", "no answer yet</thi", "");
+    check_chat_parts(GZLA_CHAT_PREFILLED, "no answer yet", "no answer yet", "");
+    check_chat_parts(GZLA_CHAT_START, "<think>plan</think>\n", "plan", "");
+    check_chat_parts(GZLA_CHAT_START, "  answer", "", "  answer");
+    check_chat_parts(GZLA_CHAT_START, "  <thing> <think>literal</think>", "", "  <thing> <think>literal</think>");
+    check_chat_parts(GZLA_CHAT_START, " <thi", "", " <thi");
+    check_chat_parts(GZLA_CHAT_CONTENT, "<think>raw</think>", "", "<think>raw</think>");
+    printf("  [PASS] test_server_chat_split\n");
+}
+
+static void test_chatml_control_tokens(void) {
+    /* Real GGUF lookup path with competing ordinary tokens at a turn boundary. */
+    const char *pieces[] = { ".", ".<", "|i", "m", "_end", "|", ">", "<|im_end|>",
+                             "<|im_start|>", "<think>", "</think>", "<|endoftext|>" };
+    uint64_t count = sizeof(pieces) / sizeof(pieces[0]);
+    char path[] = "/tmp/gorgonzola-vocab-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    FILE *fp = fdopen(fd, "wb");
+    assert(fp);
+    uint32_t header[] = { 0x46554747u, 3 };
+    uint64_t sizes[] = { 0, 1, strlen("tokenizer.ggml.tokens") };
+    uint32_t types[] = { 9, 8 }; /* array of strings */
+    fwrite(header, sizeof(header), 1, fp);
+    fwrite(sizes, sizeof(sizes), 1, fp);
+    fputs("tokenizer.ggml.tokens", fp);
+    fwrite(types, sizeof(types), 1, fp);
+    fwrite(&count, 8, 1, fp);
+    for (size_t i = 0; i < count; i++) {
+        uint64_t len = strlen(pieces[i]);
+        fwrite(&len, 8, 1, fp);
+        fputs(pieces[i], fp);
+    }
+    fclose(fp);
+    gzla_gguf_t g;
+    assert(gzla_gguf_open(path, &g) == 0);
+    remove(path);
+    int32_t ids[16];
+    const char *text = ".<|im_end|><|im_start|>.<think></think><|endoftext|>";
+    const int32_t expected[] = { 0, 7, 8, 0, 9, 10, 11 };
+    assert(gzla_gguf_encode_simple(&g, text, ids, 16) == 7);
+    assert(!memcmp(ids, expected, sizeof(expected)));
+    assert(gzla_gguf_encode_simple(&g, ".<", ids, 16) == 1 && ids[0] == 1);
+    assert(gzla_gguf_encode_simple(&g, text, ids, 2) == -ENOSPC && ids[1] == 7);
+    char tag[16];
+    assert(gzla_gguf_decode_token(&g, 9, tag, sizeof(tag)) == 7 && !strcmp(tag, "<think>"));
+    assert(gzla_gguf_decode_token(&g, 10, tag, sizeof(tag)) == 8 && !strcmp(tag, "</think>"));
+    gzla_gguf_close(&g);
+    printf("  [PASS] test_chatml_control_tokens\n");
 }
 
 static void test_server_stops_and_tokenize(void) {
@@ -1803,6 +1901,8 @@ int main(void) {
     test_q4_layouts();
     test_gzla_pack_unpack_gemv();
     test_server_reasoning_and_chatml();
+    test_server_chat_split();
+    test_chatml_control_tokens();
     test_server_stops_and_tokenize();
     test_q5_0_dequant();
     test_q8_0_dequant();

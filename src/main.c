@@ -266,13 +266,7 @@ static int cmd_run(int argc, char **argv) {
     printf("\n=== END (%d decode tokens in %.3fs -> %.2f tok/s) ===\n",
            gen - 1, t_dec, (gen > 1 && t_dec > 0.0) ? ((gen - 1) / t_dec) : 0.0);
     if (model.mtp.loaded && model.mtp.stats.total_steps > 0) {
-        const gzla_mtp_stats_t *st = &model.mtp.stats;
-        double acc_pct = st->total_drafted ? (100.0 * (double)st->total_accepted / (double)st->total_drafted) : 0.0;
-        double avg_tok = (double)st->total_emitted / (double)st->total_steps;
-        printf("[mtp] stats: steps=%llu drafted=%llu accepted=%llu (%.1f%%) avg_tok/step=%.2f rollbacks=%llu\n",
-               (unsigned long long)st->total_steps, (unsigned long long)st->total_drafted,
-               (unsigned long long)st->total_accepted, acc_pct, avg_tok,
-               (unsigned long long)st->total_rollbacks);
+        gzla_mtp_print_stats(&model.mtp.stats);
     }
 
     gzla_qwen4_free(&model);

@@ -1111,8 +1111,30 @@ static int32_t tok_ht_lookup(const gzla_gguf_t *g, const char *s, uint32_t len, 
     return -1;
 }
 
+/* Qwen control strings are ASCII in both raw and GPT-2 byte-encoded text.
+ * Locate them BEFORE longest-match: e.g. the ordinary ".<" token would eat
+ * the start of "<|im_end|>" after a sentence. Only reserve known vocab IDs. */
+static int32_t next_control(const gzla_gguf_t *g, const char *enc, size_t len, size_t *pos) {
+    static const char *const controls[] = {
+        "<|im_start|>", "<|im_end|>", "<|endoftext|>", "<think>", "</think>"
+    };
+    for (const char *p = strchr(enc + *pos, '<'); p; p = strchr(p + 1, '<')) {
+        for (size_t i = 0; i < sizeof(controls) / sizeof(controls[0]); i++) {
+            if (strncmp(p, controls[i], strlen(controls[i])) != 0) continue;
+            int32_t id = gzla_gguf_find_token(g, controls[i]);
+            if (id < 0) continue;
+            *pos = (size_t)(p - enc);
+            return id;
+        }
+    }
+    *pos = len;
+    return -1;
+}
+
 int gzla_gguf_encode_simple(const gzla_gguf_t *g, const char *text, int32_t *out, int max_toks) {
     /* Convert input text to GPT-2 byte-encoded UTF-8 string, then O(N) hash-table longest-match */
+    if (!*text) return 0;
+    if (max_toks <= 0) return -ENOSPC;
     size_t tlen = strlen(text);
     if (tlen > (SIZE_MAX - 4) / 2) return 0;
     char *enc = (char *)malloc(tlen * 2 + 4);
@@ -1123,14 +1145,24 @@ int gzla_gguf_encode_simple(const gzla_gguf_t *g, const char *text, int32_t *out
         byte_to_gpt2_utf8((uint8_t)text[i], enc + elen, &n);
         elen += n;
     }
+    enc[elen] = '\0';
     int ntok = 0;
     size_t pos = 0;
+    size_t boundary = 0;
+    int32_t control = next_control(g, enc, elen, &boundary);
     uint32_t max_l = g->max_tok_len ? g->max_tok_len : 128u;
     while (pos < elen && ntok < max_toks) {
+        if (pos == boundary) {
+            out[ntok++] = control;
+            pos += g->vocab_lens[control];
+            boundary = pos;
+            control = next_control(g, enc, elen, &boundary);
+            continue;
+        }
         int32_t best_id = -1;
         uint32_t best_len = 0;
         if (g->tok_ht_ids) {
-            uint32_t lim = (elen - pos < max_l) ? (uint32_t)(elen - pos) : max_l;
+            uint32_t lim = (boundary - pos < max_l) ? (uint32_t)(boundary - pos) : max_l;
             uint64_t h = 14695981039346656037ULL;
             for (uint32_t l = 1; l <= lim; l++) {
                 h ^= (uint8_t)enc[pos + l - 1];
@@ -1141,7 +1173,7 @@ int gzla_gguf_encode_simple(const gzla_gguf_t *g, const char *text, int32_t *out
         } else {
             for (uint32_t id = 0; id < g->n_vocab; id++) {
                 uint32_t vl = g->vocab_lens[id];
-                if (vl > best_len && pos + vl <= elen &&
+                if (vl > best_len && pos + vl <= boundary &&
                     memcmp(enc + pos, g->vocab_tokens[id], vl) == 0) {
                     best_len = vl;
                     best_id = (int32_t)id;
